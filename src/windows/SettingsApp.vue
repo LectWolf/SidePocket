@@ -41,6 +41,7 @@ import SpWindowBar from '@/components/ui/SpWindowBar.vue'
 import { useToast } from '@/composables/useToast'
 import { ipc } from '@/services/ipc'
 import { useAppStore } from '@/stores/app'
+import { formatBackupReason } from '@/utils/backup'
 import type {
   BackupSummary,
   DockSide,
@@ -162,13 +163,6 @@ const visibilityOptions: SelectOption<VisibilityPolicy>[] = [
     description: '不在屏幕边缘显示，仅通过快捷键使用搜索',
   },
 ]
-
-function formatBackupReason(reason: string): string {
-  if (reason === 'manual') return '手动备份'
-  if (reason === 'auto') return '自动备份'
-  if (reason === 'before-restore') return '恢复前备份'
-  return reason
-}
 
 const currentSectionTitle = computed(
   () => navItems.find((n) => n.id === activeSection.value)?.label ?? '',

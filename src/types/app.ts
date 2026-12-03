@@ -204,3 +204,39 @@ export interface ContextMenuItem {
   header?: boolean
   confirmLabel?: string
 }
+
+export interface UninstallDirInfo {
+  path: string
+  exists: boolean
+  sizeBytes: number
+}
+
+export interface UninstallInfo {
+  version: string
+  installDir: string
+  exePath: string
+  installSizeBytes: number
+  configDir: UninstallDirInfo
+  bootstrapDir: UninstallDirInfo | null
+  vaultDir: UninstallDirInfo
+  cacheDirs: UninstallDirInfo[]
+  totalCacheBytes: number
+}
+
+export interface UninstallRequest {
+  removeConfig: boolean
+  removeVault: boolean
+}
+
+export interface UninstallResult {
+  installDir: string
+  exePath: string
+  pendingCacheDirs: string[]
+  removedItems: string[]
+  warnings: string[]
+}
+
+export interface UninstallProgressEvent {
+  percent: number
+  label: string
+}

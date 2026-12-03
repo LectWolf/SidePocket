@@ -364,6 +364,22 @@ mod imp {
         }
     }
 
+    pub fn set_window_rect_physical(window: &WebviewWindow, x: i32, y: i32, w: i32, h: i32) {
+        let Ok(raw_hwnd) = window.hwnd() else {
+            return;
+        };
+        let hwnd = HWND(raw_hwnd.0);
+        let pw = w.max(1);
+        let ph = h.max(1);
+        let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+        unsafe {
+            // 1st SetWindowPos atomically lands on target monitor (triggers WM_DPICHANGED if DPI differs)
+            let _ = SetWindowPos(hwnd, None, x, y, pw, ph, flags);
+            // 2nd SetWindowPos re-applies exact physical rect under settled monitor DPI
+            let _ = SetWindowPos(hwnd, None, x, y, pw, ph, flags);
+        }
+    }
+
     pub fn is_cursor_inside_window(window: &WebviewWindow, padding_px: i32) -> bool {
         let Some((cx, cy)) = get_cursor_pos() else {
             return false;
@@ -725,6 +741,14 @@ mod imp {
 
     pub fn hide_window_immediate(_window: &WebviewWindow) {}
 
+    pub fn set_window_rect_physical(window: &WebviewWindow, x: i32, y: i32, w: i32, h: i32) {
+        let _ = window.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(x, y)));
+        let _ = window.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(
+            w.max(1) as u32,
+            h.max(1) as u32,
+        )));
+    }
+
     pub fn is_cursor_inside_window(_window: &WebviewWindow, _padding_px: i32) -> bool {
         false
     }
@@ -796,6 +820,10 @@ pub fn get_monitor_at_point(x: i32, y: i32) -> MonitorInfo {
 
 pub fn hide_window_immediate(window: &WebviewWindow) {
     imp::hide_window_immediate(window);
+}
+
+pub fn set_window_rect_physical(window: &WebviewWindow, x: i32, y: i32, w: i32, h: i32) {
+    imp::set_window_rect_physical(window, x, y, w, h);
 }
 
 pub fn is_cursor_inside_window(window: &WebviewWindow, padding_px: i32) -> bool {

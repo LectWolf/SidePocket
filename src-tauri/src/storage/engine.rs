@@ -371,7 +371,7 @@ impl StorageEngine {
         if first_run {
             let settings = SettingsData::default();
             let workspace = WorkspaceData::default();
-            let _ = self.save_all(&settings, &workspace, true, "init");
+            let _ = self.save_all(&settings, &workspace, true, "初始化备份");
             return (settings, workspace, RecoveryReport::default());
         }
 
@@ -469,7 +469,7 @@ impl StorageEngine {
         settings: &SettingsData,
         workspace: &WorkspaceData,
     ) -> Result<(), String> {
-        self.save_all(settings, workspace, false, "auto")
+        self.save_all(settings, workspace, false, "自动备份")
     }
 
     pub fn save_workspace(
@@ -477,7 +477,7 @@ impl StorageEngine {
         settings: &SettingsData,
         workspace: &WorkspaceData,
     ) -> Result<(), String> {
-        self.save_all(settings, workspace, true, "workspace-change")
+        self.save_all(settings, workspace, true, "空间变更备份")
     }
 
     fn write_snapshot(
@@ -601,7 +601,7 @@ impl StorageEngine {
             return Err("存档文件 SHA-256 校验未通过，拒绝恢复".to_string());
         }
 
-        self.save_all(&bundle.settings, &bundle.workspace, true, "post-restore")?;
+        self.save_all(&bundle.settings, &bundle.workspace, true, "恢复后备份")?;
         Ok((bundle.settings, bundle.workspace))
     }
 
@@ -616,7 +616,7 @@ impl StorageEngine {
         let bundle = BackupBundle {
             id: format!("export-{}", ts),
             created_at_ms: ts,
-            reason: "manual-export".to_string(),
+            reason: "手动导出备份".to_string(),
             settings: settings.clone(),
             workspace: workspace.clone(),
             digest,
@@ -637,7 +637,7 @@ impl StorageEngine {
         if bundle.digest != expected {
             return Err("备份包 SHA-256 校验失败，文件可能已损坏".to_string());
         }
-        self.save_all(&bundle.settings, &bundle.workspace, true, "manual-import")?;
+        self.save_all(&bundle.settings, &bundle.workspace, true, "导入恢复备份")?;
         Ok((bundle.settings, bundle.workspace))
     }
 }

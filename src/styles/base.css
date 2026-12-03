@@ -5,6 +5,8 @@
 *::before,
 *::after {
   box-sizing: border-box;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
 }
 
 html,
@@ -16,6 +18,8 @@ body,
   padding: 0;
   background: transparent;
   overflow: hidden;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
   font-family: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
   color: var(--sp-text-primary);
   user-select: none;

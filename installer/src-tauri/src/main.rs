@@ -436,12 +436,10 @@ async fn run_install(app: AppHandle, options: InstallOptions) -> Result<InstallR
                 .map_err(|e| format!("写入数据失败: {e}"))?;
         }
 
-        emit_progress(&app_clone, 72, "正在部署卸载组件...");
-        let uninstall_exe = install_dir.join("Uninstall.exe");
-        if let Ok(self_exe) = std::env::current_exe() {
-            if self_exe != uninstall_exe {
-                let _ = fs::copy(&self_exe, &uninstall_exe);
-            }
+        emit_progress(&app_clone, 76, "正在清理旧版冗余组件...");
+        let legacy_uninstall_exe = install_dir.join("Uninstall.exe");
+        if legacy_uninstall_exe.exists() {
+            let _ = fs::remove_file(&legacy_uninstall_exe);
         }
 
         emit_progress(&app_clone, 86, "正在创建快捷方式与启动项...");
@@ -459,7 +457,7 @@ async fn run_install(app: AppHandle, options: InstallOptions) -> Result<InstallR
 
         emit_progress(&app_clone, 96, "正在注册 Windows 应用信息...");
         let size_kb = ((raw_bytes.len() as u64) / 1024).max(1) as u32;
-        write_uninstall_registry(&install_dir, &exe_path, &uninstall_exe, size_kb)?;
+        write_uninstall_registry(&install_dir, &exe_path, &exe_path, size_kb)?;
 
         emit_progress(&app_clone, 100, "安装完成");
         Ok(InstallResult {
@@ -501,17 +499,32 @@ async fn run_uninstall(app: AppHandle, remove_user_data: bool) -> Result<String,
         if main_exe.exists() {
             fs::remove_file(&main_exe).map_err(|e| format!("无法删除 SidePocket.exe: {e}"))?;
         }
+        let legacy_uninstall_exe = target_dir.join("Uninstall.exe");
+        if legacy_uninstall_exe.exists() {
+            let _ = fs::remove_file(&legacy_uninstall_exe);
+        }
 
         if remove_user_data {
             emit_progress(&app_clone, 78, "正在清理个人配置与空间数据...");
             if let Some(cfg) = dirs::config_dir() {
                 let sp_cfg = cfg.join("SidePocket");
+                let ptr_path = sp_cfg.join("storage-location.json");
+                if let Ok(bytes) = fs::read(&ptr_path) {
+                    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                        if let Some(custom_dir) = val.get("dataDir").and_then(|v| v.as_str()) {
+                            let custom_path = PathBuf::from(custom_dir.trim());
+                            if custom_path.exists() && custom_path != target_dir {
+                                let _ = fs::remove_dir_all(custom_path);
+                            }
+                        }
+                    }
+                }
                 if sp_cfg.exists() {
                     let _ = fs::remove_dir_all(sp_cfg);
                 }
             }
             if let Some(local) = dirs::data_local_dir() {
-                for name in ["SidePocket", "com.lectwolf.sidepocket"] {
+                for name in ["SidePocket", "com.sidepocket.app", "com.lectwolf.sidepocket"] {
                     let p = local.join(name);
                     if p.exists() && p != target_dir {
                         let _ = fs::remove_dir_all(p);
@@ -620,14 +633,12 @@ fn run_silent_install() -> Result<(), String> {
     let raw_bytes = write_payload_with_retry(&exe_path)?;
 
     if !portable_mode {
-        let uninstall_exe = install_dir.join("Uninstall.exe");
-        if let Ok(self_exe) = std::env::current_exe() {
-            if self_exe != uninstall_exe {
-                let _ = fs::copy(&self_exe, &uninstall_exe);
-            }
+        let legacy_uninstall_exe = install_dir.join("Uninstall.exe");
+        if legacy_uninstall_exe.exists() {
+            let _ = fs::remove_file(&legacy_uninstall_exe);
         }
         let size_kb = ((raw_bytes.len() as u64) / 1024).max(1) as u32;
-        let _ = write_uninstall_registry(&install_dir, &exe_path, &uninstall_exe, size_kb);
+        let _ = write_uninstall_registry(&install_dir, &exe_path, &exe_path, size_kb);
     }
 
     if launch_after {

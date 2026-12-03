@@ -4,8 +4,7 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{
-    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Position, Size, WebviewUrl,
-    WebviewWindow, WebviewWindowBuilder, WindowEvent,
+    AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
 
 use crate::state::{AppStateSnapshot, ManagedAppState};
@@ -14,7 +13,7 @@ use crate::windows::{visibility, win32};
 
 const HANDLE_LOGICAL_WIDTH: f64 = 34.0;
 const HANDLE_LOGICAL_HEIGHT: f64 = 96.0;
-const HANDLE_MENU_LOGICAL_WIDTH: f64 = 252.0;
+const HANDLE_MENU_LOGICAL_WIDTH: f64 = 288.0;
 const LAUNCHER_LOGICAL_WIDTH: f64 = 600.0;
 const LAUNCHER_LOGICAL_HEIGHT: f64 = 430.0;
 const DRAWER_FOCUS_GRACE_MS: u128 = 240;
@@ -212,7 +211,9 @@ pub fn init_windows(app: &AppHandle) {
     };
 
     if let Some(handle_win) = app.get_webview_window("handle") {
+        let is_dark = current_is_dark(app);
         win32::apply_tool_window_style(&handle_win);
+        win32::apply_dwm_appearance(&handle_win, is_dark, false, false);
         position_handle_window(app, &handle_win);
         let suppressed = {
             let state = app.state::<ManagedAppState>();
@@ -294,8 +295,7 @@ pub fn position_handle_window(app: &AppHandle, handle_win: &WebviewWindow) {
         DockSide::Left => mon.work_left,
     };
 
-    let _ = handle_win.set_size(Size::Physical(PhysicalSize::new(w as u32, h as u32)));
-    let _ = handle_win.set_position(Position::Physical(PhysicalPosition::new(x, y)));
+    win32::set_window_rect_physical(handle_win, x, y, w, h);
 }
 
 pub fn set_handle_menu_open(
@@ -347,8 +347,7 @@ pub fn set_handle_menu_open(
     }
 
     HANDLE_MENU_OPEN.store(true, Ordering::SeqCst);
-    let _ = handle_win.set_size(Size::Physical(PhysicalSize::new(pw as u32, ph as u32)));
-    let _ = handle_win.set_position(Position::Physical(PhysicalPosition::new(wx, wy)));
+    win32::set_window_rect_physical(&handle_win, wx, wy, pw, ph);
     let _ = handle_win.set_focus();
 
     let capsule_top = ((hy - wy).max(0) as f64) / mon.scale;
@@ -386,8 +385,7 @@ pub fn position_drawer_window(app: &AppHandle, drawer_win: &WebviewWindow) {
         DockSide::Left => mon.work_left,
     };
 
-    let _ = drawer_win.set_size(Size::Physical(PhysicalSize::new(w as u32, h as u32)));
-    let _ = drawer_win.set_position(Position::Physical(PhysicalPosition::new(x, y)));
+    win32::set_window_rect_physical(drawer_win, x, y, w, h);
 }
 
 pub fn open_drawer(app: &AppHandle, triggered_by_pointer: bool) {
@@ -513,9 +511,10 @@ pub fn open_launcher(app: &AppHandle) {
     }
 
     if let Some(launcher_win) = ensure_launcher_window(app) {
-        let _ = launcher_win.set_size(Size::Physical(PhysicalSize::new(w as u32, h as u32)));
-        let _ = launcher_win.set_position(Position::Physical(PhysicalPosition::new(x, y)));
+        win32::set_window_rect_physical(&launcher_win, x, y, w, h);
         let _ = launcher_win.show();
+        // 显示后再次应用物理坐标与尺寸，防止首次跨屏显示时被系统迟到的 DPI 调整覆盖
+        win32::set_window_rect_physical(&launcher_win, x, y, w, h);
         let _ = launcher_win.set_focus();
         let _ = app.emit("launcher:opened", ());
     }
@@ -751,6 +750,9 @@ pub fn report_system_theme(app: &AppHandle, system_dark: bool) {
 }
 
 pub fn sync_dwm_theme(app: &AppHandle, is_dark: bool) {
+    if let Some(handle_win) = app.get_webview_window("handle") {
+        win32::apply_dwm_appearance(&handle_win, is_dark, false, false);
+    }
     if let Some(drawer_win) = app.get_webview_window("drawer") {
         win32::apply_dwm_appearance(&drawer_win, is_dark, false, false);
     }
@@ -759,6 +761,59 @@ pub fn sync_dwm_theme(app: &AppHandle, is_dark: bool) {
     }
     if let Some(launcher_win) = app.get_webview_window("launcher") {
         win32::apply_dwm_appearance(&launcher_win, is_dark, true, true);
+    }
+    if let Some(uninstall_win) = app.get_webview_window("uninstall") {
+        win32::apply_dwm_appearance(&uninstall_win, is_dark, true, true);
+    }
+}
+
+pub fn ensure_uninstall_window(app: &AppHandle, exit_on_close: bool) -> Option<WebviewWindow> {
+    let _build_guard = WINDOW_BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = app.get_webview_window("uninstall") {
+        return Some(existing);
+    }
+
+    let is_dark = current_is_dark(app);
+    let builder =
+        WebviewWindowBuilder::new(app, "uninstall", WebviewUrl::App("uninstall.html".into()))
+            .title("卸载 SidePocket")
+            .inner_size(560.0, 560.0)
+            .center()
+            .decorations(false)
+            .transparent(true)
+            .skip_taskbar(false)
+            .resizable(false)
+            .shadow(false)
+            .visible(false);
+
+    let Ok(uninstall_win) = builder.build() else {
+        return None;
+    };
+
+    win32::apply_dwm_appearance(&uninstall_win, is_dark, true, true);
+    let app_handle = app.clone();
+    uninstall_win.on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            if crate::uninstall::has_completed_uninstall() {
+                crate::uninstall::finish_uninstall_and_exit(&app_handle, None);
+            } else if exit_on_close {
+                app_handle.exit(0);
+            } else if let Some(w) = app_handle.get_webview_window("uninstall") {
+                let _ = w.hide();
+            }
+        }
+    });
+
+    Some(uninstall_win)
+}
+
+pub fn open_uninstall(app: &AppHandle, exit_on_close: bool) {
+    if let Some(win) = ensure_uninstall_window(app, exit_on_close) {
+        let _ = win.unminimize();
+        let _ = win.center();
+        let _ = win.show();
+        let _ = win.set_focus();
     }
 }
 

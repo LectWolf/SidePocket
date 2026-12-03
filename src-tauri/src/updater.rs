@@ -610,7 +610,7 @@ pub fn download_and_install_update(
     let cur_dir = cur_exe
         .parent()
         .ok_or_else(|| "无法确定当前安装目录".to_string())?;
-    let is_portable = !cur_dir.join("Uninstall.exe").exists();
+    let is_portable = !crate::uninstall::is_installed_at(cur_dir);
 
     let mut cmd = Command::new(&dest_path);
     cmd.arg("--silent")

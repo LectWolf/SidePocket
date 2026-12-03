@@ -12,7 +12,10 @@ const store = useAppStore()
 const hovered = ref(false)
 const dragging = ref(false)
 const capsuleTop = ref(0)
+const menuResizing = ref(false)
 const menuState = ref({ visible: false, x: 0, y: 0 })
+
+const nextFrame = () => new Promise<void>((r) => window.requestAnimationFrame(() => r()))
 
 let hoverOpenTimer: number | undefined
 let rafId: number | undefined
@@ -24,6 +27,12 @@ let activePointerId: number | null = null
 let activeCaptureEl: HTMLElement | null = null
 
 const isRight = computed(() => store.state.dockSide === 'right')
+const menuPositionStyle = computed<Record<string, string>>(() => {
+  const style: Record<string, string> = isRight.value
+    ? { right: '44px', top: '8px', maxWidth: '234px' }
+    : { left: '44px', top: '8px', maxWidth: '234px' }
+  return style
+})
 
 const menuItems = computed<ContextMenuItem[]>(() => {
   const desktopItems: ContextMenuItem[] =
@@ -144,27 +153,39 @@ function onPillClick() {
   void store.openDrawer(true)
 }
 
-function closeMenu() {
-  if (menuState.value.visible) {
-    menuState.value.visible = false
-  }
+async function closeMenu() {
+  if (!menuState.value.visible && capsuleTop.value === 0) return
+  menuState.value.visible = false
+  menuResizing.value = true
+  await ipc.setHandleMenuOpen(false, 0)
   capsuleTop.value = 0
-  void ipc.setHandleMenuOpen(false, 0)
+  await nextTick()
+  await nextFrame()
+  menuResizing.value = false
 }
 
 async function onContextMenu(e: MouseEvent) {
   e.preventDefault()
+  e.stopPropagation()
+  stopDrag()
   cancelHoverOpen()
+  if (menuResizing.value) return
+  menuResizing.value = true
+  await nextTick()
   const layout = await ipc.setHandleMenuOpen(true, menuItems.value.length)
-  if (!layout) return
+  if (!layout) {
+    menuResizing.value = false
+    return
+  }
   capsuleTop.value = layout.capsuleTop
   await nextTick()
-  await new Promise((r) => window.setTimeout(r, 24))
+  await nextFrame()
   menuState.value = {
     visible: true,
     x: layout.menuX,
     y: layout.menuY,
   }
+  menuResizing.value = false
 }
 
 function onMenuSelect(id: string) {
@@ -189,6 +210,7 @@ onMounted(async () => {
   unlistenCloseMenu = await ipc.onHandleCloseMenu(() => {
     menuState.value.visible = false
     capsuleTop.value = 0
+    menuResizing.value = false
   })
   unlistenDrop = await getCurrentWebview().onDragDropEvent((event) => {
     if (event.payload.type === 'enter' || event.payload.type === 'over') {
@@ -217,19 +239,22 @@ onBeforeUnmount(() => {
     @mouseenter="onMouseEnter"
     @mouseleave="onMouseLeave"
     @mousedown.self="closeMenu"
-    @contextmenu="onContextMenu"
+    @contextmenu.prevent.stop="onContextMenu"
   >
     <!-- 贴死显示器边缘零留白：上部大面积展开热区 + 底部紧凑抓手条 -->
     <div
-      class="flex h-[96px] w-[30px] flex-col overflow-hidden backdrop-blur-xl transition-all duration-180 ease-[cubic-bezier(0.16,1,0.3,1)]"
+      class="flex h-[96px] w-[30px] flex-col overflow-hidden backdrop-blur-xl"
       :class="[
+        menuResizing
+          ? 'opacity-0 transition-none'
+          : 'transition-[width,opacity] duration-150 ease-[cubic-bezier(0.16,1,0.3,1)]',
         isRight
           ? 'rounded-l-[13px] border-y border-l'
           : 'rounded-r-[13px] border-y border-r',
-        hovered || dragging || menuState.visible ? 'w-[34px] opacity-98' : 'opacity-65',
+        !menuResizing && (hovered || dragging || menuState.visible ? 'w-[34px] opacity-98' : 'opacity-65'),
       ]"
       :style="{
-        marginTop: menuState.visible ? `${capsuleTop}px` : '0px',
+        marginTop: `${capsuleTop}px`,
         background: 'var(--sp-handle-bg)',
         borderColor: 'var(--sp-handle-border)',
         boxShadow: 'var(--sp-shadow-sm)',
@@ -238,7 +263,7 @@ onBeforeUnmount(() => {
       <button
         type="button"
         aria-label="打开 SidePocket 侧栏"
-        class="flex flex-1 w-full items-center justify-center transition-transform duration-150 hover:scale-105 active:scale-95 cursor-pointer"
+        class="flex flex-1 w-full items-center justify-center outline-none focus:outline-none select-none transition-transform duration-150 hover:scale-105 active:scale-95 cursor-pointer"
         @mouseenter="onOpenZoneEnter"
         @mouseleave="cancelHoverOpen"
         @click="onPillClick"
@@ -247,9 +272,8 @@ onBeforeUnmount(() => {
       </button>
 
       <div
-        role="slider"
         aria-label="拖动调整胶囊位置"
-        class="flex h-[20px] w-full shrink-0 items-center justify-center border-t border-[var(--sp-handle-border)]/45 touch-none transition-colors hover:bg-[var(--sp-surface-subtle-hover)]"
+        class="flex h-[20px] w-full shrink-0 items-center justify-center border-t border-[var(--sp-handle-border)]/45 outline-none select-none touch-none transition-colors hover:bg-[var(--sp-surface-subtle-hover)]"
         :class="dragging ? 'cursor-grabbing' : 'cursor-grab'"
         @mouseenter="cancelHoverOpen"
         @pointerdown="onGripPointerDown"
@@ -272,6 +296,7 @@ onBeforeUnmount(() => {
       :visible="menuState.visible"
       :x="menuState.x"
       :y="menuState.y"
+      :custom-style="menuPositionStyle"
       :items="menuItems"
       @close="closeMenu"
       @select="onMenuSelect"

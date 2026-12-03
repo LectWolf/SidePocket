@@ -6,6 +6,7 @@ mod plugins;
 mod space;
 mod state;
 mod storage;
+mod uninstall;
 mod updater;
 mod windows;
 
@@ -19,11 +20,16 @@ use tauri_plugin_global_shortcut::ShortcutState;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let launch_args: Vec<String> = std::env::args().collect();
+    let is_uninstall_mode = uninstall::has_uninstall_flag(&launch_args);
+
     let mut initial_state = AppRuntimeState::load_initial();
-    if plugins::seed_sample_plugins_if_needed(
-        &initial_state.storage.plugins_dir(),
-        initial_state.settings.sample_plugins_seeded,
-    ) {
+    if !is_uninstall_mode
+        && plugins::seed_sample_plugins_if_needed(
+            &initial_state.storage.plugins_dir(),
+            initial_state.settings.sample_plugins_seeded,
+        )
+    {
         initial_state.settings.sample_plugins_seeded = true;
         let s = initial_state.settings.clone();
         let w = initial_state.workspace.clone();
@@ -37,7 +43,12 @@ pub fn run() {
         .manage(Arc::new(IconCache::default_root()))
         .manage(DirWatcherManager::new())
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            if !args.iter().any(|a| a == "--autostart") {
+            if uninstall::has_uninstall_flag(&args) {
+                let app_clone = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    windows::manager::open_uninstall(&app_clone, false);
+                });
+            } else if !args.iter().any(|a| a == "--autostart") {
                 windows::manager::open_drawer(app, false);
             }
         }))
@@ -58,6 +69,16 @@ pub fn run() {
         .setup(move |app| {
             app.state::<DirWatcherManager>()
                 .attach_app(app.handle().clone());
+
+            if is_uninstall_mode {
+                if let Some(handle_win) = app.get_webview_window("handle") {
+                    windows::win32::hide_window_immediate(&handle_win);
+                    let _ = handle_win.hide();
+                }
+                windows::manager::open_uninstall(app.handle(), true);
+                windows::manager::emit_state(app.handle());
+                return Ok(());
+            }
 
             let shortcut_err = hotkey::register_global_shortcut(app.handle(), &initial_shortcut).err();
             if let Some(err) = shortcut_err {
@@ -171,6 +192,10 @@ pub fn run() {
             commands::check_for_updates,
             commands::download_and_install_update,
             commands::open_external_url,
+            commands::get_uninstall_info,
+            commands::run_uninstall,
+            commands::finish_uninstall_and_exit,
+            commands::open_path_in_explorer,
         ])
         .run(tauri::generate_context!())
         .expect("error while running SidePocket");

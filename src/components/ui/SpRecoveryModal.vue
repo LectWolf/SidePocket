@@ -3,6 +3,7 @@ import { computed, ref } from 'vue'
 import { AlertTriangle, RotateCcw, ShieldAlert } from 'lucide-vue-next'
 import SpButton from './SpButton.vue'
 import SpModal from './SpModal.vue'
+import { formatBackupReason } from '@/utils/backup'
 import type { RecoveryReport } from '@/types/app'
 
 const props = defineProps<{
@@ -78,7 +79,7 @@ function formatTime(ms: number) {
           >
             <span class="font-medium">{{ formatTime(b.createdAtMs) }}</span>
             <span class="text-[11px] text-[var(--sp-text-muted)]">
-              {{ b.cardCount }} 张卡片 · {{ b.reason }}
+              {{ b.cardCount }} 张卡片 · {{ formatBackupReason(b.reason) }}
             </span>
           </button>
         </div>

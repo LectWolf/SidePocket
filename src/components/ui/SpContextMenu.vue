@@ -7,6 +7,7 @@ const props = defineProps<{
   x: number
   y: number
   items: ContextMenuItem[]
+  customStyle?: Record<string, string>
 }>()
 
 const emit = defineEmits<{
@@ -25,6 +26,9 @@ watch(
 )
 
 const positionStyle = computed(() => {
+  if (props.customStyle) {
+    return props.customStyle
+  }
   const estWidth = 196
   const estHeight = props.items.length * 32 + 16
   const maxX = Math.max(8, window.innerWidth - estWidth - 8)

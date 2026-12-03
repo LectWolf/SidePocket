@@ -19,6 +19,7 @@ use crate::storage::models::{
     RecentEntry, RecoveryReport, RunningWindowInfo, SearchableFile, SpaceTab, ThemeMode,
     UpdateChannel, VisibilityPolicy,
 };
+use crate::uninstall::{self, UninstallInfo, UninstallRequest, UninstallResult};
 use crate::updater::{self, UpdateCheckResult};
 use crate::windows::{manager, win32};
 
@@ -443,7 +444,7 @@ pub fn create_backup(app: AppHandle) -> Result<BackupSummary, String> {
         let mut guard = state.0.lock().expect("app state lock poisoned");
         let s = guard.settings.clone();
         let w = guard.workspace.clone();
-        guard.storage.create_manual_backup(&s, &w, "manual")?
+        guard.storage.create_manual_backup(&s, &w, "手动备份")?
     };
     Ok(summary)
 }
@@ -483,7 +484,7 @@ pub fn dismiss_recovery(app: AppHandle) -> Result<(), String> {
         guard.recovery = RecoveryReport::default();
         let s = guard.settings.clone();
         let w = guard.workspace.clone();
-        guard.storage.save_all(&s, &w, true, "recovery-reset")?;
+        guard.storage.save_all(&s, &w, true, "异常重置备份")?;
     }
     manager::emit_state(&app);
     Ok(())
@@ -1402,4 +1403,27 @@ pub fn open_external_url(url: String) -> Result<(), String> {
             .map_err(|e| format!("无法打开浏览器: {e}"))?;
     }
     Ok(())
+}
+
+#[tauri::command]
+pub fn get_uninstall_info(app: AppHandle) -> UninstallInfo {
+    uninstall::get_uninstall_info(&app)
+}
+
+#[tauri::command]
+pub async fn run_uninstall(app: AppHandle, req: UninstallRequest) -> Result<UninstallResult, String> {
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn_blocking(move || uninstall::run_uninstall(&app_clone, req))
+        .await
+        .map_err(|e| format!("卸载任务异常: {e}"))?
+}
+
+#[tauri::command]
+pub fn finish_uninstall_and_exit(app: AppHandle, pending_cache_dirs: Option<Vec<String>>) {
+    uninstall::finish_uninstall_and_exit(&app, pending_cache_dirs);
+}
+
+#[tauri::command]
+pub fn open_path_in_explorer(path: String) -> Result<(), String> {
+    uninstall::open_path_in_explorer(&path)
 }

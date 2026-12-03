@@ -15,6 +15,10 @@ import type {
   SearchableFile,
   SpaceTab,
   ThemeMode,
+  UninstallInfo,
+  UninstallProgressEvent,
+  UninstallRequest,
+  UninstallResult,
   UpdateChannel,
   UpdateCheckResult,
   UpdateProgressEvent,
@@ -200,4 +204,12 @@ export const ipc = {
   openExternalUrl: (url: string) => invoke<void>('open_external_url', { url }),
   onUpdaterProgress: (handler: (ev: UpdateProgressEvent) => void): Promise<UnlistenFn> =>
     listen<UpdateProgressEvent>('updater:progress', (event) => handler(event.payload)),
+
+  getUninstallInfo: () => invoke<UninstallInfo>('get_uninstall_info'),
+  runUninstall: (req: UninstallRequest) => invoke<UninstallResult>('run_uninstall', { req }),
+  finishUninstallAndExit: (pendingCacheDirs?: string[]) =>
+    invoke<void>('finish_uninstall_and_exit', { pendingCacheDirs }),
+  openPathInExplorer: (path: string) => invoke<void>('open_path_in_explorer', { path }),
+  onUninstallProgress: (handler: (ev: UninstallProgressEvent) => void): Promise<UnlistenFn> =>
+    listen<UninstallProgressEvent>('uninstall:progress', (event) => handler(event.payload)),
 }

@@ -26,6 +26,7 @@ export default defineConfig({
         drawer: resolve(__dirname, 'drawer.html'),
         settings: resolve(__dirname, 'settings.html'),
         launcher: resolve(__dirname, 'launcher.html'),
+        uninstall: resolve(__dirname, 'uninstall.html'),
       },
     },
   },
