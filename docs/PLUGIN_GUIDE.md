@@ -101,4 +101,4 @@ Shadow DOM 内部可直接继承宿主 `:root` CSS 变量，无需额外适配�
 - 边框：`--sp-card-border`、`--sp-input-border`
 - 强调与状态：`--sp-accent`、`--sp-accent-soft`、`--sp-accent-text`、`--sp-success`、`--sp-danger`、`--sp-danger-soft`
 
-完整源码可参考仓库内的 [sample.countdown](../plugins-samples/sample.countdown/index.js) 与 [sample.voice-memo](../plugins-samples/sample.voice-memo/index.js)。
+完整源码可参考仓库内的 [sample.stash](../plugins-samples/sample.stash/index.js)。

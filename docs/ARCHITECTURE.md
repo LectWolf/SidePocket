@@ -153,7 +153,7 @@ SidePocket 将「空间」直接锚定在真实本地目录，让文件天然安
 - **外部插件规范**：包含 `manifest.json`（`id`、`name`、`version`、`entry`、`style`、`permissions`、`configSchema`）、`index.js`（框架无关 ES Module，导出 `mount(container, sdk)` / `unmount()`）、`style.css`（可直接使用 `--sp-*` 主题变量）。
 - **受控 `CardSDK`**：按声明权限提供独立存储（享原子写入与备份保护）、主题订阅、系统通知、Vault 写入、麦克风录音及安全打开外部资源能力；外部插件运行在独立 Error Boundary 内，报错仅影响自身卡片。
 - **内置核心插件**：`core.pocket-group`（托管分组）、`core.folder-mirror`（文件夹映射）、`core.recent`（最近使用）。
-- **外部示例插件**：`sample.countdown`（倒计时/番茄钟）、`sample.voice-memo`（录音备忘并归档至空间）。
+- **内置示例插件**：`sample.stash`（随手暂存篮，支持图片/动图/富文本/文件暂存与拖出复用）。
 
 ---
 

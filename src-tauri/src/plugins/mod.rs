@@ -16,20 +16,6 @@ use crate::storage::engine::StorageEngine;
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-const SAMPLE_COUNTDOWN_MANIFEST: &str =
-    include_str!("../../../plugins-samples/sample.countdown/manifest.json");
-const SAMPLE_COUNTDOWN_JS: &str =
-    include_str!("../../../plugins-samples/sample.countdown/index.js");
-const SAMPLE_COUNTDOWN_CSS: &str =
-    include_str!("../../../plugins-samples/sample.countdown/style.css");
-
-const SAMPLE_VOICE_MANIFEST: &str =
-    include_str!("../../../plugins-samples/sample.voice-memo/manifest.json");
-const SAMPLE_VOICE_JS: &str =
-    include_str!("../../../plugins-samples/sample.voice-memo/index.js");
-const SAMPLE_VOICE_CSS: &str =
-    include_str!("../../../plugins-samples/sample.voice-memo/style.css");
-
 const SAMPLE_STASH_MANIFEST: &str =
     include_str!("../../../plugins-samples/sample.stash/manifest.json");
 const SAMPLE_STASH_JS: &str =
@@ -37,32 +23,15 @@ const SAMPLE_STASH_JS: &str =
 const SAMPLE_STASH_CSS: &str =
     include_str!("../../../plugins-samples/sample.stash/style.css");
 
-const LEGACY_SAMPLE_IDS: [&str; 2] = ["sample.countdown", "sample.voice-memo"];
-const SAMPLE_IDS: [&str; 3] = ["sample.countdown", "sample.voice-memo", "sample.stash"];
+const SAMPLE_IDS: [&str; 1] = ["sample.stash"];
 
-const BUILTIN_PLUGINS: [(&str, &str, &str, &str, &str); 3] = [
-    (
-        "sample.countdown",
-        "倒计时",
-        SAMPLE_COUNTDOWN_MANIFEST,
-        SAMPLE_COUNTDOWN_JS,
-        SAMPLE_COUNTDOWN_CSS,
-    ),
-    (
-        "sample.voice-memo",
-        "语音备忘",
-        SAMPLE_VOICE_MANIFEST,
-        SAMPLE_VOICE_JS,
-        SAMPLE_VOICE_CSS,
-    ),
-    (
-        "sample.stash",
-        "随手暂存篮",
-        SAMPLE_STASH_MANIFEST,
-        SAMPLE_STASH_JS,
-        SAMPLE_STASH_CSS,
-    ),
-];
+const BUILTIN_PLUGINS: [(&str, &str, &str, &str, &str); 1] = [(
+    "sample.stash",
+    "随手暂存篮",
+    SAMPLE_STASH_MANIFEST,
+    SAMPLE_STASH_JS,
+    SAMPLE_STASH_CSS,
+)];
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -217,12 +186,6 @@ pub fn seed_sample_plugins_if_needed(
     seeded_builtin_plugins: &mut Vec<String>,
 ) -> bool {
     let mut changed = false;
-    if *sample_plugins_seeded && seeded_builtin_plugins.is_empty() {
-        for legacy_id in LEGACY_SAMPLE_IDS {
-            seeded_builtin_plugins.push(legacy_id.to_string());
-        }
-        changed = true;
-    }
 
     let _ = fs::create_dir_all(plugins_dir);
     for (id, _, manifest, js, css) in BUILTIN_PLUGINS {
@@ -1028,9 +991,7 @@ mod tests {
         ));
 
         let listed = list_installed_plugins(&plugins_dir, &[]);
-        assert_eq!(listed.len(), 3);
-        assert!(listed.iter().any(|p| p.manifest.id == "sample.countdown" && p.enabled));
-        assert!(listed.iter().any(|p| p.manifest.id == "sample.voice-memo" && p.enabled));
+        assert_eq!(listed.len(), 1);
         assert!(listed.iter().any(|p| p.manifest.id == "sample.stash" && p.enabled));
 
         uninstall_plugin(&plugins_dir, "sample.stash").unwrap();
@@ -1055,7 +1016,7 @@ mod tests {
         assert_ne!(upgraded.manifest.version, "0.9.0");
         assert_ne!(upgraded.js_code, "// old");
 
-        let bundle = load_plugin_bundle(&plugins_dir, &[], "sample.countdown").unwrap();
+        let bundle = load_plugin_bundle(&plugins_dir, &[], "sample.stash").unwrap();
         assert!(!bundle.js_code.is_empty());
         assert!(!bundle.css_code.is_empty());
 
@@ -1085,21 +1046,30 @@ mod tests {
         let mut seeded_ids = Vec::new();
         seed_sample_plugins_if_needed(&plugins_dir, &mut seeded_flag, &mut seeded_ids);
 
-        // sample.countdown only declares storage + toast, NOT vault
+        // 临时插件仅声明 storage 权限，未声明 vault，应拒绝 vault 写入
+        let no_vault_dir = plugins_dir.join("temp.no-vault");
+        fs::create_dir_all(&no_vault_dir).unwrap();
+        fs::write(
+            no_vault_dir.join("manifest.json"),
+            r#"{"id":"temp.no-vault","name":"No Vault","version":"1.0.0","entry":"index.js","permissions":["storage"]}"#,
+        )
+        .unwrap();
+        fs::write(no_vault_dir.join("index.js"), "export function mount() {}").unwrap();
+
         let vault_attempt = plugin_vault_write_base64(
             &plugins_dir,
             root.to_str().unwrap(),
-            "sample.countdown",
+            "temp.no-vault",
             "test.txt",
             "SGVsbG8=",
         );
         assert!(vault_attempt.is_err());
 
-        // sample.voice-memo declares vault
+        // sample.stash declares vault
         let ok_vault = plugin_vault_write_base64(
             &plugins_dir,
             root.to_str().unwrap(),
-            "sample.voice-memo",
+            "sample.stash",
             "memo.webm",
             "SGVsbG8=",
         );
@@ -1107,7 +1077,7 @@ mod tests {
         let read_back = plugin_vault_read_base64(
             &plugins_dir,
             root.to_str().unwrap(),
-            "sample.voice-memo",
+            "sample.stash",
             "memo.webm",
         )
         .unwrap();
@@ -1171,19 +1141,19 @@ mod tests {
 
         plugin_storage_set(
             &storage,
-            "sample.countdown",
+            "sample.stash",
             "card-1::items",
             serde_json::json!([{ "title": "Release" }]),
         )
         .unwrap();
 
-        let got = plugin_storage_get(&storage, "sample.countdown", "card-1::items")
+        let got = plugin_storage_get(&storage, "sample.stash", "card-1::items")
             .unwrap()
             .unwrap();
         assert_eq!(got[0]["title"], "Release");
 
-        plugin_storage_delete(&storage, "sample.countdown", "card-1::items").unwrap();
-        let after = plugin_storage_get(&storage, "sample.countdown", "card-1::items").unwrap();
+        plugin_storage_delete(&storage, "sample.stash", "card-1::items").unwrap();
+        let after = plugin_storage_get(&storage, "sample.stash", "card-1::items").unwrap();
         assert!(after.is_none());
 
         let _ = fs::remove_dir_all(&root);
