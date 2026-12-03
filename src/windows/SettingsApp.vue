@@ -1054,8 +1054,8 @@ onBeforeUnmount(() => {
                     <FolderCog class="h-4 w-4 text-[var(--sp-accent)]" />
                     <span>收纳文件夹位置</span>
                   </div>
-                  <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
-                    {{ store.state.vaultPath }}（迁移时自动转移已有收纳文件）
+                  <div class="mt-0.5 truncate text-xs text-[var(--sp-text-muted)]" :title="store.state.vaultPath">
+                    {{ store.state.vaultPath }}
                   </div>
                 </div>
                 <div class="flex shrink-0 items-center gap-2">
