@@ -124,6 +124,7 @@ export const useAppStore = defineStore('app', () => {
   const updateCard = (
     cardId: string,
     patch: {
+      spaceId?: string
       title?: string
       viewMode?: 'grid' | 'list'
       collapsed?: boolean

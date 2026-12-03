@@ -1,11 +1,7 @@
 const STORAGE_ITEMS = 'items'
 const STORAGE_CONFIG = 'config'
 const CAPACITIES = [10, 20, 50, 100]
-const HEIGHT_MODES = [
-  { id: 'compact', label: '矮' },
-  { id: 'medium', label: '中' },
-  { id: 'tall', label: '高' },
-]
+const HEIGHT_MODES = ['compact', 'medium', 'tall']
 const MAX_UNDO_STACK = 20
 
 function escapeHtml(str) {
@@ -62,13 +58,85 @@ function extBadge(name) {
   return m ? m[1].slice(0, 4).toUpperCase() : 'FILE'
 }
 
+function extractHtmlFragment(rawHtml) {
+  const s = String(rawHtml || '').trim()
+  if (!s) return ''
+  const startMarker = '<!--StartFragment-->'
+  const endMarker = '<!--EndFragment-->'
+  const idx = s.indexOf(startMarker)
+  if (idx >= 0) {
+    const after = s.slice(idx + startMarker.length)
+    const endIdx = after.indexOf(endMarker)
+    return (endIdx >= 0 ? after.slice(0, endIdx) : after).trim()
+  }
+  return s
+}
+
+function sanitizeRichHtml(rawHtml) {
+  const frag = extractHtmlFragment(rawHtml)
+  if (!frag) return ''
+  try {
+    const parser = new DOMParser()
+    const doc = parser.parseFromString(frag, 'text/html')
+    doc
+      .querySelectorAll('script, style, iframe, object, embed, link, meta, base')
+      .forEach((el) => el.remove())
+
+    const allowedStyleProps = new Set([
+      'color',
+      'background-color',
+      'font-weight',
+      'font-style',
+      'text-decoration',
+      'text-decoration-line',
+    ])
+    doc.body.querySelectorAll('*').forEach((el) => {
+      for (const attr of Array.from(el.attributes)) {
+        const name = attr.name.toLowerCase()
+        if (name.startsWith('on')) {
+          el.removeAttribute(attr.name)
+        } else if (name === 'href' || name === 'src') {
+          if (/^\s*(javascript|data:text\/html|vbscript):/i.test(attr.value)) {
+            el.removeAttribute(attr.name)
+          }
+        } else if (name === 'style') {
+          const kept = attr.value
+            .split(';')
+            .map((part) => part.trim())
+            .filter((part) => {
+              const colon = part.indexOf(':')
+              if (colon <= 0) return false
+              const prop = part.slice(0, colon).trim().toLowerCase()
+              return allowedStyleProps.has(prop)
+            })
+            .join('; ')
+          if (kept) el.setAttribute('style', kept)
+          else el.removeAttribute('style')
+        } else if (
+          name !== 'href' &&
+          name !== 'color' &&
+          name !== 'face' &&
+          name !== 'colspan' &&
+          name !== 'rowspan'
+        ) {
+          el.removeAttribute(attr.name)
+        }
+      }
+    })
+    return doc.body.innerHTML
+  } catch {
+    return escapeHtml(frag)
+  }
+}
+
 export default {
   async mount(container, sdk) {
     let items = []
     let config = { maxItems: 20, heightMode: 'medium' }
     let undoStack = []
-    let capacityMenuOpen = false
     let contextMenu = null // { itemId, x, y }
+    let previewState = null // { itemId, x, y }
+    let previewTimer = null
     let disposed = false
 
     const previewUrls = new Map() // fileName -> objectURL
@@ -78,30 +146,39 @@ export default {
     let pendingDrag = null // { item, downX, downY, rect }
     let dragTriggered = false
     let unlistenDrop = null
+    let unlistenConfig = null
+    let unlistenAction = null
 
-    const [savedItems, savedConfig] = await Promise.all([
+    function normalizeConfig(raw) {
+      if (!raw || typeof raw !== 'object') return null
+      const cap = Number(raw.maxItems)
+      const hm = String(raw.heightMode || '')
+      return {
+        maxItems: CAPACITIES.includes(cap) ? cap : 20,
+        heightMode: HEIGHT_MODES.includes(hm) ? hm : 'medium',
+      }
+    }
+
+    const [savedItems, savedLegacyCfg] = await Promise.all([
       sdk.storage.get(STORAGE_ITEMS),
       sdk.storage.get(STORAGE_CONFIG),
     ])
     if (Array.isArray(savedItems)) {
       items = savedItems
     }
-    if (savedConfig && typeof savedConfig === 'object') {
-      const cap = Number(savedConfig.maxItems)
-      const hm = String(savedConfig.heightMode || 'medium')
-      config = {
-        maxItems: CAPACITIES.includes(cap) ? cap : 20,
-        heightMode: HEIGHT_MODES.some((m) => m.id === hm) ? hm : 'medium',
-      }
+    const cardCfgRaw = sdk.getConfig()
+    const parsedCardCfg = normalizeConfig(cardCfgRaw)
+    const parsedLegacyCfg = normalizeConfig(savedLegacyCfg)
+    if (cardCfgRaw && (cardCfgRaw.maxItems !== undefined || cardCfgRaw.heightMode !== undefined)) {
+      config = parsedCardCfg || config
+    } else if (parsedLegacyCfg) {
+      config = parsedLegacyCfg
+      void sdk.updateConfig(config)
     }
     if (disposed) return
 
     async function persistItems() {
       await sdk.storage.set(STORAGE_ITEMS, items)
-    }
-
-    async function persistConfig() {
-      await sdk.storage.set(STORAGE_CONFIG, config)
     }
 
     function revokePreview(fileName) {
@@ -151,7 +228,6 @@ export default {
       if (items.length <= config.maxItems) return 0
       const keep = []
       const evicted = []
-      // 先保留置顶，再从新到旧保留普通条目
       const pinned = items.filter((i) => i.pinned)
       const normal = items.filter((i) => !i.pinned)
       const normalLimit = Math.max(0, config.maxItems - pinned.length)
@@ -161,7 +237,6 @@ export default {
         evicted.push(...keep.slice(config.maxItems))
         items = keep.slice(0, config.maxItems)
       } else {
-        // 保持原有相对排序（置顶优先）
         const keepIds = new Set(keep.map((k) => k.id))
         items = items.filter((i) => keepIds.has(i.id))
       }
@@ -193,7 +268,11 @@ export default {
           // ignore resolve failure
         }
       }
-      if (item.kind === 'image' && !previewUrls.has(item.fileName) && !loadingPreviews.has(item.fileName)) {
+      if (
+        item.kind === 'image' &&
+        !previewUrls.has(item.fileName) &&
+        !loadingPreviews.has(item.fileName)
+      ) {
         loadingPreviews.add(item.fileName)
         try {
           const b64 = await sdk.vault.readBase64(item.fileName)
@@ -213,6 +292,14 @@ export default {
     function hydrateAll() {
       for (const it of items) {
         void hydrateItemMetadata(it)
+      }
+    }
+
+    function hideHoverPreview() {
+      clearTimeout(previewTimer)
+      if (previewState) {
+        previewState = null
+        renderPreviewEl()
       }
     }
 
@@ -245,11 +332,12 @@ export default {
       })
     }
 
-    async function copyItem(item) {
+    async function copyItem(item, plainOnly = false) {
       try {
         if (item.kind === 'text') {
-          await sdk.clipboard.copyText(item.text || '')
-          sdk.toast.show('已复制文本到剪贴板', 'success')
+          const htmlToCopy = !plainOnly && item.html ? item.html : undefined
+          await sdk.clipboard.copyText(item.text || '', htmlToCopy)
+          sdk.toast.show(htmlToCopy ? '已复制文本（含格式）' : '已复制文本', 'success')
           return
         }
         if (item.kind === 'image') {
@@ -329,17 +417,16 @@ export default {
             await addItemAndSave({
               id: `st-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
               kind: 'image',
-              title: rawName.slice(0, 48) || `网页图片 ${formatTime(Date.now())}`,
+              title: rawName.slice(0, 48) || `图片 ${formatTime(Date.now())}`,
               fileName: info.fileName,
               mime: info.mime,
               sizeBytes: info.sizeBytes,
               pinned: false,
               createdAt: Date.now(),
             })
-            sdk.toast.show('已保存网页图片', 'success')
+            sdk.toast.show('已暂存图片', 'success')
             return
           } catch (fetchErr) {
-            // 若目标图床防盗链导致下载失败，优雅降级为暂存图片链接
             const fallbackText = payload.imageSrc || payload.url || ''
             if (fallbackText) {
               await addItemAndSave({
@@ -350,7 +437,7 @@ export default {
                 pinned: false,
                 createdAt: Date.now(),
               })
-              sdk.toast.show(`图片抓取受限，已暂存图片链接`, 'warning')
+              sdk.toast.show('图片下载受限，已暂存链接', 'warning')
               return
             }
             throw fetchErr
@@ -360,15 +447,18 @@ export default {
         const rawText = (payload.text || payload.url || '').trim()
         if (rawText) {
           const firstLine = rawText.split(/\r?\n/).find((l) => l.trim()) || rawText
+          const rawHtml =
+            payload.html && String(payload.html).trim().length > 0 ? String(payload.html) : undefined
           await addItemAndSave({
             id: `st-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
             kind: 'text',
             title: firstLine.trim().slice(0, 48),
             text: rawText,
+            html: rawHtml,
             pinned: false,
             createdAt: Date.now(),
           })
-          sdk.toast.show('已暂存文本', 'success')
+          sdk.toast.show(rawHtml ? '已暂存富文本' : '已暂存文本', 'success')
         }
       } catch (err) {
         sdk.toast.show(`暂存失败: ${String(err)}`, 'danger')
@@ -387,6 +477,7 @@ export default {
           kind: clip.kind,
           paths: clip.paths || [],
           text: clip.text,
+          html: clip.html,
           imageBase64: clip.imageBase64,
         })
       } catch (err) {
@@ -395,6 +486,7 @@ export default {
     }
 
     async function startItemDrag(item, clientX, clientY, rect) {
+      hideHoverPreview()
       const offsetX = Math.max(10, Math.min(rect.width - 10, clientX - rect.left))
       const offsetY = Math.max(8, Math.min(rect.height - 8, clientY - rect.top))
       if (item.kind === 'text') {
@@ -402,12 +494,13 @@ export default {
           dragKind: 'text',
           title: item.title,
           textContent: item.text || '',
+          htmlContent: item.html || undefined,
           clientX,
           clientY,
           offsetX,
           offsetY,
-          width: rect.width,
-          height: rect.height,
+          width: Math.max(rect.width, 132),
+          height: 44,
         })
         return
       }
@@ -432,8 +525,8 @@ export default {
         clientY,
         offsetX,
         offsetY,
-        width: rect.width,
-        height: rect.height,
+        width: Math.max(rect.width, 132),
+        height: 44,
       })
     }
 
@@ -459,16 +552,11 @@ export default {
     }
 
     function onDocPointerDownOutside() {
-      let changed = false
-      if (capacityMenuOpen) {
-        capacityMenuOpen = false
-        changed = true
-      }
+      hideHoverPreview()
       if (contextMenu) {
         contextMenu = null
-        changed = true
+        render()
       }
-      if (changed) render()
     }
 
     function onDocKeyDown(e) {
@@ -478,61 +566,129 @@ export default {
           e.preventDefault()
           void undoLastDelete()
         }
-      } else if (e.key === 'Escape' && (contextMenu || capacityMenuOpen)) {
+      } else if (e.key === 'Escape' && contextMenu) {
         contextMenu = null
-        capacityMenuOpen = false
         render()
       }
     }
 
+    function renderPreviewEl() {
+      const prevEl = container.querySelector('.sp-stash-preview')
+      if (prevEl) prevEl.remove()
+      if (!previewState) return
+      const item = items.find((i) => i.id === previewState.itemId)
+      if (!item) return
+
+      let bodyHtml = ''
+      if (item.kind === 'image') {
+        const thumbUrl = previewUrls.get(item.fileName)
+        bodyHtml = thumbUrl
+          ? `<img class="sp-stash-preview-img" src="${escapeHtml(thumbUrl)}" alt="" />`
+          : `<div class="sp-stash-preview-rich">正在加载图片预览...</div>`
+      } else if (item.kind === 'text') {
+        const inner = item.html
+          ? sanitizeRichHtml(item.html)
+          : escapeHtml(item.text || '').replace(/\r?\n/g, '<br>')
+        bodyHtml = `<div class="sp-stash-preview-rich">${inner}</div>`
+      } else {
+        bodyHtml = `<div class="sp-stash-preview-rich">${escapeHtml(item.title)}</div>`
+      }
+
+      const rightMeta =
+        item.kind === 'text'
+          ? `${(item.text || '').length} 字${item.html ? ' · 含格式' : ''}`
+          : `${formatSize(item.sizeBytes)}${item.sizeBytes ? ' · ' : ''}${formatTime(item.createdAt)}`
+
+      const box = document.createElement('div')
+      box.className = 'sp-stash-preview'
+      box.style.left = `${previewState.x}px`
+      box.style.top = `${previewState.y}px`
+      box.innerHTML = `${bodyHtml}
+        <div class="sp-stash-preview-meta">
+          <span class="sp-stash-preview-title">${escapeHtml(item.title)}</span>
+          <span>${escapeHtml(rightMeta)}</span>
+        </div>`
+
+      const root = container.querySelector('.sp-stash')
+      if (root) {
+        root.appendChild(box)
+        // 根据渲染后的真实宽高防止溢出右侧或底部窗口边界
+        const r = box.getBoundingClientRect()
+        const maxX = Math.max(8, window.innerWidth - r.width - 8)
+        const maxY = Math.max(8, window.innerHeight - r.height - 8)
+        box.style.left = `${Math.min(Math.max(8, previewState.x), maxX)}px`
+        box.style.top = `${Math.min(Math.max(8, previewState.y), maxY)}px`
+      }
+    }
+
     function render() {
-      const currentHeight = HEIGHT_MODES.find((m) => m.id === config.heightMode) || HEIGHT_MODES[1]
       const ctxItem = contextMenu ? items.find((i) => i.id === contextMenu.itemId) : null
       const unpinnedCount = items.filter((i) => !i.pinned).length
 
       const listHtml =
         items.length === 0
           ? `<div class="sp-stash-empty">
-              <div>从浏览器直接拖入图片、文字或本地文件</div>
-              <div>点击条目直接复制 · 拖出到桌面或其他分组不销毁</div>
+              <div>拖入图片、文字或文件暂存</div>
+              <div>点击即复制 · 拖出可放到桌面或其它分组</div>
+              <div>右键卡片可调整保留上限与窗口高度</div>
             </div>`
-          : items
+          : `<div class="sp-stash-grid">${items
               .map((item) => {
-                const thumbUrl = item.kind === 'image' ? previewUrls.get(item.fileName) : null
-                const thumbHtml =
-                  item.kind === 'image'
-                    ? `<div class="sp-stash-thumb">${
-                        thumbUrl
-                          ? `<img src="${escapeHtml(thumbUrl)}" alt="" draggable="false" />`
-                          : `<span style="font-size:10px;color:var(--sp-text-muted)">IMG</span>`
-                      }</div>`
-                    : item.kind === 'text'
-                      ? `<div class="sp-stash-badge is-text">TXT</div>`
-                      : `<div class="sp-stash-badge">${escapeHtml(extBadge(item.title))}</div>`
-
-                const subText =
-                  item.kind === 'text'
-                    ? item.text || ''
-                    : `${formatSize(item.sizeBytes)}${item.sizeBytes ? ' · ' : ''}${formatTime(item.createdAt)}`
-
-                return `<button type="button" class="sp-stash-item${item.pinned ? ' is-pinned' : ''}" data-item-id="${escapeHtml(item.id)}" title="点击复制 · 拖出存放">
-                  ${thumbHtml}
-                  <div class="sp-stash-body">
-                    <div class="sp-stash-title-row">
-                      <span class="sp-stash-title">${escapeHtml(item.title)}</span>
-                      ${item.pinned ? '<span class="sp-stash-pin">置顶</span>' : ''}
+                const pinHtml = item.pinned ? '<span class="sp-stash-tile-pin">钉</span>' : ''
+                if (item.kind === 'image') {
+                  const thumbUrl = previewUrls.get(item.fileName)
+                  return `<button type="button" class="sp-stash-tile is-image${
+                    item.pinned ? ' is-pinned' : ''
+                  }" data-item-id="${escapeHtml(item.id)}">
+                    ${pinHtml}
+                    ${
+                      thumbUrl
+                        ? `<img class="sp-stash-tile-img" src="${escapeHtml(thumbUrl)}" alt="" draggable="false" />`
+                        : '<div class="sp-stash-tile-img-placeholder">IMG</div>'
+                    }
+                  </button>`
+                }
+                if (item.kind === 'text') {
+                  return `<button type="button" class="sp-stash-tile${
+                    item.pinned ? ' is-pinned' : ''
+                  }" data-item-id="${escapeHtml(item.id)}">
+                    ${pinHtml}
+                    <div class="sp-stash-tile-snippet">${escapeHtml(item.text || item.title)}</div>
+                    <div class="sp-stash-tile-foot">
+                      <span class="sp-stash-pill ${item.html ? 'is-rich' : 'is-text'}">${
+                        item.html ? '富文本' : '文本'
+                      }</span>
                     </div>
-                    <div class="sp-stash-sub">${escapeHtml(subText)}</div>
+                  </button>`
+                }
+                return `<button type="button" class="sp-stash-tile${
+                  item.pinned ? ' is-pinned' : ''
+                }" data-item-id="${escapeHtml(item.id)}">
+                  ${pinHtml}
+                  <div class="sp-stash-file-box">
+                    <span class="sp-stash-ext">${escapeHtml(extBadge(item.title))}</span>
+                    <span class="sp-stash-fname">${escapeHtml(item.title)}</span>
                   </div>
                 </button>`
               })
-              .join('')
+              .join('')}</div>`
 
       const ctxMenuHtml = ctxItem
         ? `<div class="sp-stash-ctx" style="left:${contextMenu.x}px;top:${contextMenu.y}px;">
-            <button type="button" class="sp-stash-ctx-btn" data-ctx="copy">复制${
-              ctxItem.kind === 'image' ? '图片' : ctxItem.kind === 'text' ? '文本' : '文件'
+            <button type="button" class="sp-stash-ctx-btn" data-ctx="copy">${
+              ctxItem.kind === 'image'
+                ? '复制图片'
+                : ctxItem.kind === 'text'
+                  ? ctxItem.html
+                    ? '复制（含格式）'
+                    : '复制文本'
+                  : '复制文件'
             }</button>
+            ${
+              ctxItem.kind === 'text' && ctxItem.html
+                ? '<button type="button" class="sp-stash-ctx-btn" data-ctx="copy-plain">仅复制纯文本</button>'
+                : ''
+            }
             <button type="button" class="sp-stash-ctx-btn" data-ctx="pin">${
               ctxItem.pinned ? '取消置顶' : '置顶保护'
             }</button>
@@ -556,35 +712,11 @@ export default {
         <div class="sp-stash-bar">
           <div class="sp-stash-meta">
             <span class="sp-stash-count">${items.length} / ${config.maxItems}</span>
-            ${
-              undoStack.length > 0
-                ? '<button type="button" class="sp-stash-btn is-accent" data-act="undo">撤回</button>'
-                : ''
-            }
+            <span class="sp-stash-hint">右键卡片可调设置</span>
           </div>
-          <div class="sp-stash-actions">
-            <button type="button" class="sp-stash-btn is-accent" data-act="paste" title="从系统剪贴板读取图片、文件或文本">粘贴存入</button>
-            <button type="button" class="sp-stash-btn" data-act="height" title="切换滚动区高度">高·${currentHeight.label}</button>
-            <div class="sp-stash-cap-wrap">
-              <button type="button" class="sp-stash-btn" data-act="cap-toggle" title="设置最多保留条数">上限 ${config.maxItems}</button>
-              ${
-                capacityMenuOpen
-                  ? `<div class="sp-stash-popover">
-                      ${CAPACITIES.map(
-                        (cap) =>
-                          `<button type="button" class="sp-stash-pop-item${
-                            config.maxItems === cap ? ' is-active' : ''
-                          }" data-cap="${cap}"><span>保留 ${cap} 条</span>${
-                            config.maxItems === cap ? '<span>✓</span>' : ''
-                          }</button>`,
-                      ).join('')}
-                    </div>`
-                  : ''
-              }
-            </div>
-          </div>
+          <button type="button" class="sp-stash-btn" data-act="paste">粘贴存入</button>
         </div>
-        <div class="sp-stash-scroll is-${currentHeight.id}">${listHtml}</div>
+        <div class="sp-stash-scroll is-${config.heightMode}">${listHtml}</div>
         ${ctxMenuHtml}
       </div>`
 
@@ -592,50 +724,34 @@ export default {
         e.stopPropagation()
         void pasteFromClipboard()
       })
-      container.querySelector('[data-act="undo"]')?.addEventListener('click', (e) => {
-        e.stopPropagation()
-        void undoLastDelete()
-      })
-      container.querySelector('[data-act="height"]')?.addEventListener('click', async (e) => {
-        e.stopPropagation()
-        const idx = HEIGHT_MODES.findIndex((m) => m.id === config.heightMode)
-        const next = HEIGHT_MODES[(idx + 1) % HEIGHT_MODES.length]
-        config.heightMode = next.id
-        await persistConfig()
-        render()
-      })
-      container.querySelector('[data-act="cap-toggle"]')?.addEventListener('click', (e) => {
-        e.stopPropagation()
-        capacityMenuOpen = !capacityMenuOpen
-        contextMenu = null
-        render()
-      })
-      container.querySelectorAll('[data-cap]').forEach((btn) => {
-        btn.addEventListener('click', async (e) => {
-          e.stopPropagation()
-          const cap = Number(btn.getAttribute('data-cap'))
-          if (CAPACITIES.includes(cap)) {
-            config.maxItems = cap
-            capacityMenuOpen = false
-            const evicted = await enforceCapacity()
-            await persistConfig()
-            if (evicted > 0) await persistItems()
-            render()
-            sdk.toast.show(
-              evicted > 0 ? `上限已调为 ${cap} 条，旧条目可点击撤回` : `上限已设为 ${cap} 条`,
-            )
-          }
-        })
-      })
 
       container.querySelectorAll('[data-item-id]').forEach((btn) => {
         const id = btn.getAttribute('data-item-id')
         const item = items.find((i) => i.id === id)
         if (!item) return
 
+        btn.addEventListener('mouseenter', () => {
+          if (pendingDrag || dragTriggered || contextMenu) return
+          clearTimeout(previewTimer)
+          previewTimer = setTimeout(() => {
+            if (disposed || pendingDrag || dragTriggered || contextMenu) return
+            const rect = btn.getBoundingClientRect()
+            previewState = {
+              itemId: item.id,
+              x: rect.left,
+              y: rect.bottom + 6,
+            }
+            renderPreviewEl()
+          }, 220)
+        })
+
+        btn.addEventListener('mouseleave', () => {
+          hideHoverPreview()
+        })
+
         btn.addEventListener('pointerdown', (e) => {
+          hideHoverPreview()
           if (e.button !== 0) return
-          capacityMenuOpen = false
           contextMenu = null
           dragTriggered = false
           pendingDrag = {
@@ -649,10 +765,10 @@ export default {
         btn.addEventListener('contextmenu', (e) => {
           e.preventDefault()
           e.stopPropagation()
+          hideHoverPreview()
           pendingDrag = null
-          capacityMenuOpen = false
-          const menuW = 156
-          const menuH = item.kind === 'text' ? 148 : 206
+          const menuW = 166
+          const menuH = item.kind === 'text' ? (item.html ? 182 : 148) : 206
           const x = Math.min(Math.max(8, e.clientX), Math.max(8, window.innerWidth - menuW - 8))
           const y = Math.min(Math.max(8, e.clientY), Math.max(8, window.innerHeight - menuH - 8))
           contextMenu = { itemId: item.id, x, y }
@@ -669,7 +785,10 @@ export default {
             contextMenu = null
             if (act === 'copy') {
               render()
-              await copyItem(ctxItem)
+              await copyItem(ctxItem, false)
+            } else if (act === 'copy-plain') {
+              render()
+              await copyItem(ctxItem, true)
             } else if (act === 'pin') {
               items = items.map((i) =>
                 i.id === ctxItem.id ? { ...i, pinned: !i.pinned } : i,
@@ -692,10 +811,49 @@ export default {
           })
         })
       }
+
+      if (previewState) {
+        renderPreviewEl()
+      }
     }
 
     unlistenDrop = sdk.drag.onExternalDrop(async (payload) => {
       await ingestExternalPayload(payload)
+    })
+
+    unlistenConfig = sdk.onConfigChange(async (rawCfg) => {
+      const nextCfg = normalizeConfig(rawCfg)
+      if (!nextCfg) return
+      const capChanged = nextCfg.maxItems !== config.maxItems
+      const hChanged = nextCfg.heightMode !== config.heightMode
+      if (!capChanged && !hChanged) return
+      config = nextCfg
+      if (capChanged) {
+        const evicted = await enforceCapacity()
+        if (evicted > 0) {
+          await persistItems()
+          sdk.toast.show(`已调整上限为 ${config.maxItems} 条`, 'info', 5500, {
+            label: '撤回',
+            onClick: () => {
+              void undoLastDelete()
+            },
+          })
+        }
+      }
+      render()
+    })
+
+    unlistenAction = sdk.onCardAction(async (actionId) => {
+      if (actionId === 'stash:paste') {
+        await pasteFromClipboard()
+      } else if (actionId === 'stash:clear-unpinned') {
+        const targetIds = items.filter((i) => !i.pinned).map((i) => i.id)
+        if (targetIds.length === 0) {
+          sdk.toast.show('暂无可清空的未置顶条目')
+          return
+        }
+        await deleteItemsWithUndo(targetIds, `已清空 ${targetIds.length} 条未置顶内容`)
+      }
     })
 
     window.addEventListener('pointermove', onDocPointerMove)
@@ -709,7 +867,10 @@ export default {
 
     this._cleanup = () => {
       disposed = true
+      clearTimeout(previewTimer)
       unlistenDrop?.()
+      unlistenConfig?.()
+      unlistenAction?.()
       window.removeEventListener('pointermove', onDocPointerMove)
       window.removeEventListener('pointerup', onDocPointerUp)
       window.removeEventListener('pointercancel', onDocPointerUp)

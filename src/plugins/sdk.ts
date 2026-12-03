@@ -30,7 +30,7 @@ export interface CardSDK {
     openFile: (fileName: string, revealInExplorer?: boolean) => Promise<void>
   }
   clipboard: {
-    copyText: (text: string) => Promise<void>
+    copyText: (text: string, html?: string) => Promise<void>
     copyFiles: (paths: string[]) => Promise<void>
     copyImage: (pngBase64: string, filePath?: string) => Promise<void>
     read: () => Promise<ClipboardPayload>
@@ -47,6 +47,10 @@ export interface CardSDK {
       action?: ToastAction,
     ) => void
   }
+  getConfig: () => Record<string, unknown>
+  onConfigChange: (cb: (config: Record<string, unknown>) => void) => () => void
+  updateConfig: (patch: Record<string, unknown>) => Promise<void>
+  onCardAction: (cb: (actionId: string) => void | Promise<void>) => () => void
   getTheme: () => EffectiveTheme
   onThemeChange: (cb: (theme: EffectiveTheme) => void) => () => void
 }
@@ -62,6 +66,10 @@ export function createCardSdk(opts: {
   permissions: string[]
   getTheme: () => EffectiveTheme
   subscribeTheme: (cb: (theme: EffectiveTheme) => void) => () => void
+  getConfig: () => Record<string, unknown>
+  subscribeConfig: (cb: (config: Record<string, unknown>) => void) => () => void
+  patchConfig: (patch: Record<string, unknown>) => Promise<void>
+  registerCardAction: (cb: (actionId: string) => void | Promise<void>) => () => void
   showToast: (
     message: string,
     tone?: 'info' | 'success' | 'warning' | 'danger',
@@ -152,11 +160,11 @@ export function createCardSdk(opts: {
       },
     },
     clipboard: {
-      async copyText(text: string): Promise<void> {
+      async copyText(text: string, html?: string): Promise<void> {
         if (!hasPerm('clipboard')) {
           throw new Error(`插件 ${opts.pluginId} 未声明 clipboard 权限`)
         }
-        await ipc.copyTextToClipboard(text)
+        await ipc.copyTextToClipboard(text, html)
       },
       async copyFiles(paths: string[]): Promise<void> {
         if (!hasPerm('clipboard')) {
@@ -202,6 +210,10 @@ export function createCardSdk(opts: {
         opts.showToast(message, tone, durationMs, action)
       },
     },
+    getConfig: opts.getConfig,
+    onConfigChange: opts.subscribeConfig,
+    updateConfig: opts.patchConfig,
+    onCardAction: opts.registerCardAction,
     getTheme: opts.getTheme,
     onThemeChange: opts.subscribeTheme,
   }

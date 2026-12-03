@@ -421,7 +421,8 @@ onBeforeUnmount(() => {
       :css="Boolean(draggingPath)"
       :name="draggingPath ? 'sp-sort' : undefined"
       tag="div"
-      class="grid grid-cols-5 gap-1"
+      class="grid gap-1"
+      style="grid-template-columns: repeat(auto-fill, minmax(56px, 1fr))"
       :class="{ 'sp-sort-active': Boolean(draggingPath) }"
     >
       <button

@@ -5,6 +5,7 @@ import {
   ArrowLeft,
   Check,
   ChevronDown,
+  ClipboardPaste,
   Clock,
   ExternalLink,
   FileText,
@@ -113,6 +114,7 @@ const dragTargetCardId = ref<string | null>(null)
 const externalHoverSpaceId = ref<string | null>(null)
 const ctrlHeld = ref(false)
 const pluginDropHandlers = new Map<string, (payload: RichDropPayload) => void | Promise<void>>()
+const pluginActionHandlers = new Map<string, (actionId: string) => void | Promise<void>>()
 const pluginDropCapableIds = ref<Set<string>>(new Set())
 const internalFileDrag = ref<{
   sourceCardId: string
@@ -128,6 +130,7 @@ const internalFileDrag = ref<{
   defaultCopy: boolean
   dragKind?: 'file' | 'text'
   textContent?: string
+  htmlContent?: string
   previewUrl?: string
   targetCardId: string | null
   hoverSpaceId: string | null
@@ -306,8 +309,9 @@ watch(
   { immediate: true },
 )
 
-// 长按拖动卡片排序状态 + 浮动跟随幽灵卡片
+// 长按拖动卡片排序/跨空间移动状态 + 浮动跟随幽灵卡片
 const draggingCardId = ref<string | null>(null)
+const cardDragHoverSpaceId = ref<string | null>(null)
 const previewOrderIds = ref<string[] | null>(null)
 const cardGhost = ref<{
   title: string
@@ -322,6 +326,7 @@ let dragArmTimer: number | undefined
 let pendingCard: CardInstance | null = null
 let dragStartX = 0
 let dragStartY = 0
+let cardGhostOffsetX = 0
 let cardGhostOffsetY = 0
 
 function setCardRef(cardId: string, el: unknown) {
@@ -663,6 +668,47 @@ const cardMenuItems = computed<ContextMenuItem[]>(() => {
         icon: card.viewMode === 'grid' ? List : LayoutGrid,
       })
     }
+    if (card.pluginId === 'sample.stash') {
+      const maxItems = Number(card.config?.maxItems ?? 20)
+      const heightMode = String(card.config?.heightMode ?? 'medium')
+      items.push({
+        id: 'stash:paste',
+        label: '粘贴剪贴板内容',
+        icon: ClipboardPaste,
+      })
+      items.push({ id: 'div-stash-cap', label: '', divider: true })
+      items.push({ id: 'hdr-stash-cap', label: '最多保留条数', header: true })
+      for (const cap of [10, 20, 50, 100]) {
+        items.push({
+          id: `stash-cap:${cap}`,
+          label: `保留 ${cap} 条`,
+          icon: maxItems === cap ? Check : undefined,
+        })
+      }
+      items.push({ id: 'div-stash-h', label: '', divider: true })
+      items.push({ id: 'hdr-stash-h', label: '滚动窗口高度', header: true })
+      const heightLabels: Array<[string, string]> = [
+        ['compact', '紧凑窗口'],
+        ['medium', '标准窗口'],
+        ['tall', '加高窗口'],
+      ]
+      for (const [hid, hlabel] of heightLabels) {
+        items.push({
+          id: `stash-height:${hid}`,
+          label: hlabel,
+          icon: heightMode === hid ? Check : undefined,
+        })
+      }
+      items.push({ id: 'div-stash-clear', label: '', divider: true })
+      items.push({
+        id: 'stash:clear-unpinned',
+        label: '清空未置顶条目',
+        confirmLabel: '再次点击确认清空',
+        icon: Trash2,
+        danger: true,
+      })
+      items.push({ id: 'div-stash-rename', label: '', divider: true })
+    }
     items.push({ id: 'rename', label: '重命名卡片', icon: Pencil })
     if (card.pluginId === 'core.recent') {
       items.push({
@@ -832,6 +878,32 @@ async function onCardMenuSelect(actionId: string) {
     await changeMirrorDirectory(card)
   } else if (actionId === 'reset-order') {
     await resetCardFileOrder(card)
+  } else if (actionId.startsWith('stash-cap:')) {
+    const cap = Number(actionId.slice('stash-cap:'.length))
+    if ([10, 20, 50, 100].includes(cap)) {
+      await store.updateCard(card.id, {
+        config: { ...(card.config ?? {}), maxItems: cap },
+      })
+      toast.show(`已将「${card.title}」上限设为 ${cap} 条`, 'success')
+    }
+  } else if (actionId.startsWith('stash-height:')) {
+    const hm = actionId.slice('stash-height:'.length)
+    const names: Record<string, string> = {
+      compact: '紧凑窗口',
+      medium: '标准窗口',
+      tall: '加高窗口',
+    }
+    if (names[hm]) {
+      await store.updateCard(card.id, {
+        config: { ...(card.config ?? {}), heightMode: hm },
+      })
+      toast.show(`已切换为${names[hm]}`)
+    }
+  } else if (actionId === 'stash:paste' || actionId === 'stash:clear-unpinned') {
+    const handler = pluginActionHandlers.get(card.id)
+    if (handler) {
+      await handler(actionId)
+    }
   } else if (actionId === 'clear-recent') {
     const prevSnapshot = [...recentItems.value]
     await ipc.clearRecentItems()
@@ -1192,6 +1264,17 @@ function registerPluginDropHandler(
   pluginDropCapableIds.value = next
 }
 
+function registerPluginActionHandler(
+  cardId: string,
+  handler: ((actionId: string) => void | Promise<void>) | null,
+) {
+  if (handler) {
+    pluginActionHandlers.set(cardId, handler)
+  } else {
+    pluginActionHandlers.delete(cardId)
+  }
+}
+
 function hitTestPluginDropAtLogical(x: number, y: number): string | null {
   const el = document.elementFromPoint(x, y)
   const pluginEl = el?.closest('[data-plugin-drop-id]') as HTMLElement | null
@@ -1319,6 +1402,7 @@ function onPluginDragStart(cardId: string, payload: PluginDragStartPayload) {
     defaultCopy: true,
     dragKind: payload.dragKind,
     textContent: payload.textContent,
+    htmlContent: payload.htmlContent,
     previewUrl: payload.previewUrl,
     targetCardId: null,
     hoverSpaceId: null,
@@ -1369,8 +1453,8 @@ function triggerExternalFileDrag(paths: string[]) {
     })
 }
 
-function triggerExternalTextDrag(text: string) {
-  void ipc.startExternalTextDrag(text).catch((err) => {
+function triggerExternalTextDrag(text: string, html?: string) {
+  void ipc.startExternalTextDrag(text, html).catch((err) => {
     toast.show(String(err), 'danger')
   })
 }
@@ -1416,16 +1500,18 @@ function onCardHeaderPointerDown(e: PointerEvent, card: CardInstance) {
   window.clearTimeout(dragArmTimer)
   dragArmTimer = window.setTimeout(() => {
     if (!pendingCard) return
-    activateCardDrag(pendingCard, dragStartY)
+    activateCardDrag(pendingCard, dragStartX, dragStartY)
   }, 190)
 }
 
-function activateCardDrag(card: CardInstance, clientY: number) {
+function activateCardDrag(card: CardInstance, clientX: number, clientY: number) {
   const el = cardElMap.get(card.id)
   draggingCardId.value = card.id
+  cardDragHoverSpaceId.value = null
   previewOrderIds.value = activeSpaceCards.value.map((c) => c.id)
   if (el) {
     const rect = el.getBoundingClientRect()
+    cardGhostOffsetX = clientX - rect.left
     cardGhostOffsetY = clientY - rect.top
     cardGhost.value = {
       title: card.title,
@@ -1494,12 +1580,13 @@ function onGlobalPointerMove(e: PointerEvent) {
       const dragKind = drag.dragKind ?? 'file'
       const dragPaths = [drag.entry.path]
       const dragText = drag.textContent ?? ''
+      const dragHtml = drag.htmlContent
       scheduleSpaceAutoSwitch(null)
       internalFileDrag.value = { ...drag, handedOffToOs: true }
       internalFileDrag.value = null
       fileDragging.value = false
       if (dragKind === 'text') {
-        triggerExternalTextDrag(dragText)
+        triggerExternalTextDrag(dragText, dragHtml)
       } else {
         triggerExternalFileDrag(dragPaths)
       }
@@ -1578,7 +1665,7 @@ function onGlobalPointerMove(e: PointerEvent) {
     const dist = Math.hypot(e.clientX - dragStartX, e.clientY - dragStartY)
     if (dist > 6) {
       window.clearTimeout(dragArmTimer)
-      activateCardDrag(pendingCard, e.clientY)
+      activateCardDrag(pendingCard, e.clientX, e.clientY)
     }
     return
   }
@@ -1590,9 +1677,17 @@ function onGlobalPointerMove(e: PointerEvent) {
   if (cardGhost.value) {
     cardGhost.value = {
       ...cardGhost.value,
+      x: e.clientX - cardGhostOffsetX,
       y: e.clientY - cardGhostOffsetY,
     }
   }
+
+  const hoveredSpace = hitTestSpaceTabAtLogical(e.clientX, e.clientY)
+  if (hoveredSpace && hoveredSpace !== activeSpaceId.value) {
+    cardDragHoverSpaceId.value = hoveredSpace
+    return
+  }
+  cardDragHoverSpaceId.value = null
 
   const withoutActive = currentIds.filter((id) => id !== activeId)
   let insertIdx = withoutActive.length
@@ -1629,6 +1724,7 @@ async function onGlobalPointerUp() {
       kind: drag.dragKind === 'text' ? 'text' : 'files',
       paths: drag.dragKind === 'text' ? [] : [drag.entry.path],
       text: drag.textContent ?? null,
+      html: drag.htmlContent ?? null,
       url: null,
       imageSrc: null,
       imageBase64: null,
@@ -1699,11 +1795,33 @@ async function onGlobalPointerUp() {
 
   window.clearTimeout(dragArmTimer)
   const draggedId = draggingCardId.value
+  const targetSpaceId = cardDragHoverSpaceId.value
   const finalOrder = previewOrderIds.value
 
   pendingCard = null
   draggingCardId.value = null
+  cardDragHoverSpaceId.value = null
   cardGhost.value = null
+
+  if (draggedId && targetSpaceId && targetSpaceId !== activeSpaceId.value) {
+    const movedCard = store.state.workspace.cards.find((c) => c.id === draggedId)
+    const prevSpaceId = movedCard?.spaceId ?? activeSpaceId.value
+    const targetSpace = store.state.workspace.spaces.find((s) => s.id === targetSpaceId)
+    previewOrderIds.value = null
+    if (movedCard && targetSpace) {
+      await store.updateCard(draggedId, { spaceId: targetSpaceId })
+      void refreshAllVisibleCards()
+      toast.show(`已将「${movedCard.title}」移入「${targetSpace.name}」`, 'success', 5000, {
+        label: '撤回',
+        onClick: async () => {
+          await store.updateCard(draggedId, { spaceId: prevSpaceId })
+          void refreshAllVisibleCards()
+          toast.show(`已撤回移入「${targetSpace.name}」`, 'success')
+        },
+      })
+    }
+    return
+  }
 
   if (draggedId && finalOrder) {
     const originalOrder = store.state.workspace.cards
@@ -1994,7 +2112,9 @@ onBeforeUnmount(() => {
               :class="[
                 draggingSpaceId === space.id
                   ? 'border border-dashed border-[var(--sp-accent)] bg-[var(--sp-accent-soft)] text-[var(--sp-accent-text)] opacity-45'
-                  : internalFileDrag?.hoverSpaceId === space.id || externalHoverSpaceId === space.id
+                  : internalFileDrag?.hoverSpaceId === space.id ||
+                      externalHoverSpaceId === space.id ||
+                      cardDragHoverSpaceId === space.id
                     ? 'bg-[var(--sp-accent-soft)] text-[var(--sp-accent-text)] ring-1 ring-[var(--sp-accent)]'
                     : activeSpaceId === space.id
                       ? 'bg-[var(--sp-surface-elevated)] text-[var(--sp-text-primary)] shadow-sm'
@@ -2382,6 +2502,7 @@ onBeforeUnmount(() => {
                   :theme="store.state.effectiveTheme"
                   :disabled="store.state.disabledPlugins.includes(card.pluginId)"
                   :register-drop-handler="registerPluginDropHandler"
+                  :register-action-handler="registerPluginActionHandler"
                   @plugin-drag-start="onPluginDragStart"
                 />
               </template>
@@ -2509,8 +2630,14 @@ onBeforeUnmount(() => {
             {{ cardGhost.title }}
           </span>
         </div>
-        <div class="text-[10.5px] text-[var(--sp-text-muted)]">
-          拖动调整卡片顺序...
+        <div class="text-[10.5px] text-[var(--sp-accent-text)]" v-if="cardDragHoverSpaceId">
+          松手移入「{{
+            store.state.workspace.spaces.find((s) => s.id === cardDragHoverSpaceId)?.name ??
+            '目标空间'
+          }}」
+        </div>
+        <div v-else class="text-[10.5px] text-[var(--sp-text-muted)]">
+          拖动调整顺序，或拖到上方空间标签切换所属空间
         </div>
       </div>
     </Teleport>

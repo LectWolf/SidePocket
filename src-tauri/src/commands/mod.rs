@@ -295,6 +295,7 @@ pub fn add_card(
 pub fn update_card(
     app: AppHandle,
     card_id: String,
+    space_id: Option<String>,
     title: Option<String>,
     view_mode: Option<String>,
     collapsed: Option<bool>,
@@ -303,7 +304,13 @@ pub fn update_card(
     {
         let state = app.state::<ManagedAppState>();
         let mut guard = state.0.lock().expect("app state lock poisoned");
+        let valid_space_id = space_id.filter(|sid| {
+            guard.workspace.spaces.iter().any(|sp| &sp.id == sid)
+        });
         if let Some(card) = guard.workspace.cards.iter_mut().find(|c| c.id == card_id) {
+            if let Some(sid) = valid_space_id {
+                card.space_id = sid;
+            }
             if let Some(t) = title {
                 let trimmed = t.trim().to_string();
                 if !trimmed.is_empty() {
@@ -1464,7 +1471,11 @@ pub async fn start_external_file_drag(
 }
 
 #[tauri::command]
-pub async fn start_external_text_drag(app: AppHandle, text: String) -> Result<String, String> {
+pub async fn start_external_text_drag(
+    app: AppHandle,
+    text: String,
+    html: Option<String>,
+) -> Result<String, String> {
     let Some(drawer_win) = app.get_webview_window("drawer") else {
         return Err("抽屉窗口未初始化".to_string());
     };
@@ -1473,7 +1484,7 @@ pub async fn start_external_text_drag(app: AppHandle, text: String) -> Result<St
     let (tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
     let win_for_ui = drawer_win.clone();
     if let Err(err) = app.run_on_main_thread(move || {
-        let res = win32::start_external_text_drag(&win_for_ui, &text);
+        let res = win32::start_external_text_drag(&win_for_ui, &text, html.as_deref());
         let _ = tx.send(res);
     }) {
         manager::set_drawer_interaction_locked(&app, false);
@@ -1524,8 +1535,8 @@ pub fn restore_builtin_plugins(
 }
 
 #[tauri::command]
-pub fn copy_text_to_clipboard(text: String) -> Result<(), String> {
-    win32::copy_text_to_clipboard(&text)
+pub fn copy_text_to_clipboard(text: String, html: Option<String>) -> Result<(), String> {
+    win32::copy_text_to_clipboard(&text, html.as_deref())
 }
 
 #[tauri::command]

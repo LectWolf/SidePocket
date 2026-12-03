@@ -83,6 +83,7 @@ export const ipc = {
   updateCard: (
     cardId: string,
     patch: {
+      spaceId?: string
       title?: string
       viewMode?: 'grid' | 'list'
       collapsed?: boolean
@@ -193,8 +194,8 @@ export const ipc = {
     }),
   pluginVaultResolvePath: (pluginId: string, fileName: string) =>
     invoke<string>('plugin_vault_resolve_path', { pluginId, fileName }),
-  copyTextToClipboard: (text: string) =>
-    invoke<void>('copy_text_to_clipboard', { text }),
+  copyTextToClipboard: (text: string, html?: string) =>
+    invoke<void>('copy_text_to_clipboard', { text, html: html ?? null }),
   copyFilesToClipboard: (paths: string[]) =>
     invoke<void>('copy_files_to_clipboard', { paths }),
   copyImageToClipboard: (pngBase64: string, filePath?: string) =>
@@ -242,8 +243,8 @@ export const ipc = {
   openPathInExplorer: (path: string) => invoke<void>('open_path_in_explorer', { path }),
   startExternalFileDrag: (paths: string[]) =>
     invoke<string>('start_external_file_drag', { paths }),
-  startExternalTextDrag: (text: string) =>
-    invoke<string>('start_external_text_drag', { text }),
+  startExternalTextDrag: (text: string, html?: string) =>
+    invoke<string>('start_external_text_drag', { text, html: html ?? null }),
   onUninstallProgress: (handler: (ev: UninstallProgressEvent) => void): Promise<UnlistenFn> =>
     listen<UninstallProgressEvent>('uninstall:progress', (event) => handler(event.payload)),
 }

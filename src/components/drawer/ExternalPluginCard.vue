@@ -20,6 +20,10 @@ const props = defineProps<{
     cardId: string,
     handler: ((payload: RichDropPayload) => void | Promise<void>) | null,
   ) => void
+  registerActionHandler?: (
+    cardId: string,
+    handler: ((actionId: string) => void | Promise<void>) | null,
+  ) => void
 }>()
 
 const emit = defineEmits<{
@@ -34,10 +38,13 @@ const loading = ref(true)
 let shadowRoot: ShadowRoot | null = null
 let activeMod: PluginModule | null = null
 let themeListeners = new Set<(t: EffectiveTheme) => void>()
+let configListeners = new Set<(cfg: Record<string, unknown>) => void>()
 
 async function cleanupActiveModule() {
   themeListeners.clear()
+  configListeners.clear()
   props.registerDropHandler?.(props.card.id, null)
+  props.registerActionHandler?.(props.card.id, null)
   if (activeMod?.unmount) {
     try {
       await activeMod.unmount()
@@ -93,6 +100,21 @@ async function mountPlugin() {
         themeListeners.add(cb)
         return () => themeListeners.delete(cb)
       },
+      getConfig: () => props.card.config ?? {},
+      subscribeConfig: (cb) => {
+        configListeners.add(cb)
+        return () => configListeners.delete(cb)
+      },
+      patchConfig: async (patch) => {
+        const nextCfg = { ...(props.card.config ?? {}), ...patch }
+        await ipc.updateCard(props.card.id, { config: nextCfg })
+      },
+      registerCardAction: (cb) => {
+        props.registerActionHandler?.(props.card.id, cb)
+        return () => {
+          props.registerActionHandler?.(props.card.id, null)
+        }
+      },
       showToast: (msg, tone, durationMs, action) =>
         toast.show(msg, tone, durationMs, action),
       startDrag: (payload) => emit('plugin-drag-start', props.card.id, payload),
@@ -129,6 +151,21 @@ watch(
       }
     }
   },
+)
+
+watch(
+  () => props.card.config,
+  (nextCfg) => {
+    const cfg = nextCfg ?? {}
+    for (const cb of configListeners) {
+      try {
+        cb(cfg)
+      } catch {
+        // ignore listener failure
+      }
+    }
+  },
+  { deep: true },
 )
 
 watch(

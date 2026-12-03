@@ -184,7 +184,30 @@ fn write_sample_plugin(
     Ok(())
 }
 
-/// 按内置插件 ID 一次性初始化目录；升级引入新内置插件时会补齐未初始化过的新项，并尊重用户已卸载过的旧内置插件
+fn parse_semver_tuple(v: &str) -> (u64, u64, u64) {
+    let mut parts = v.trim().trim_start_matches('v').split('.');
+    let p = |s: Option<&str>| -> u64 {
+        s.and_then(|x| x.split('-').next())
+            .and_then(|x| x.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    (p(parts.next()), p(parts.next()), p(parts.next()))
+}
+
+fn should_upgrade_builtin(existing_manifest_path: &Path, embedded_manifest: &str) -> bool {
+    let Ok(embedded) = serde_json::from_str::<PluginManifest>(embedded_manifest) else {
+        return false;
+    };
+    let Ok(disk_bytes) = fs::read(existing_manifest_path) else {
+        return true;
+    };
+    let Ok(disk) = serde_json::from_slice::<PluginManifest>(&disk_bytes) else {
+        return true;
+    };
+    parse_semver_tuple(&embedded.version) > parse_semver_tuple(&disk.version)
+}
+
+/// 按内置插件 ID 一次性初始化目录；升级引入新内置插件或内置版本更新时会补齐/升级已存在内置插件，并尊重用户已卸载过的内置插件
 pub fn seed_sample_plugins_if_needed(
     plugins_dir: &Path,
     sample_plugins_seeded: &mut bool,
@@ -200,10 +223,13 @@ pub fn seed_sample_plugins_if_needed(
 
     let _ = fs::create_dir_all(plugins_dir);
     for (id, _, manifest, js, css) in BUILTIN_PLUGINS {
+        let disk_manifest = plugins_dir.join(id).join("manifest.json");
         if !seeded_builtin_plugins.iter().any(|s| s == id) {
             let _ = write_sample_plugin(plugins_dir, id, manifest, js, css, false);
             seeded_builtin_plugins.push(id.to_string());
             changed = true;
+        } else if disk_manifest.exists() && should_upgrade_builtin(&disk_manifest, manifest) {
+            let _ = write_sample_plugin(plugins_dir, id, manifest, js, css, true);
         }
     }
 
@@ -808,6 +834,19 @@ mod tests {
         let restored = restore_builtin_plugins(&plugins_dir, Some("sample.stash")).unwrap();
         assert_eq!(restored, vec!["sample.stash".to_string()]);
         assert!(list_missing_builtin_plugins(&plugins_dir).is_empty());
+
+        // 模拟旧版本 0.9.0 已存在于磁盘，应自动升级到内嵌新版而不影响已卸载项
+        let old_stash_dir = plugins_dir.join("sample.stash");
+        fs::write(
+            old_stash_dir.join("manifest.json"),
+            r#"{"id":"sample.stash","name":"随手暂存篮","version":"0.9.0","entry":"index.js"}"#,
+        )
+        .unwrap();
+        fs::write(old_stash_dir.join("index.js"), "// old").unwrap();
+        seed_sample_plugins_if_needed(&plugins_dir, &mut seeded_flag, &mut seeded_ids);
+        let upgraded = load_plugin_bundle(&plugins_dir, &[], "sample.stash").unwrap();
+        assert_ne!(upgraded.manifest.version, "0.9.0");
+        assert_ne!(upgraded.js_code, "// old");
 
         let bundle = load_plugin_bundle(&plugins_dir, &[], "sample.countdown").unwrap();
         assert!(!bundle.js_code.is_empty());

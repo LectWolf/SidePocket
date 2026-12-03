@@ -8,6 +8,7 @@ use crate::storage::models::{MonitorDescriptor, RunningWindowInfo};
 pub struct ClipboardPayload {
     pub kind: String,
     pub text: Option<String>,
+    pub html: Option<String>,
     pub paths: Vec<String>,
     pub image_base64: Option<String>,
 }
@@ -21,6 +22,7 @@ pub struct RichDropPayload {
     pub kind: String,
     pub paths: Vec<String>,
     pub text: Option<String>,
+    pub html: Option<String>,
     pub url: Option<String>,
     pub image_src: Option<String>,
     pub image_base64: Option<String>,
@@ -1138,12 +1140,44 @@ mod imp {
         windows::Win32::Foundation::HANDLE(h.0)
     }
 
-    pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
+    pub fn build_cf_html_bytes(raw_or_fragment: &str) -> Vec<u8> {
+        let trimmed = raw_or_fragment.trim_matches('\0').trim();
+        let fragment = if let Some(s) = trimmed.find("<!--StartFragment-->") {
+            let after = &trimmed[s + "<!--StartFragment-->".len()..];
+            after.split("<!--EndFragment-->").next().unwrap_or(after)
+        } else {
+            trimmed
+        };
+
+        let header_placeholder = "Version:0.9\r\nStartHTML:0000000000\r\nEndHTML:0000000000\r\nStartFragment:0000000000\r\nEndFragment:0000000000\r\n";
+        let prefix = "<html><body>\r\n<!--StartFragment-->";
+        let suffix = "<!--EndFragment-->\r\n</body></html>";
+
+        let start_html = header_placeholder.len();
+        let start_fragment = start_html + prefix.len();
+        let end_fragment = start_fragment + fragment.len();
+        let end_html = end_fragment + suffix.len();
+
+        let full = format!(
+            "Version:0.9\r\nStartHTML:{start_html:010}\r\nEndHTML:{end_html:010}\r\nStartFragment:{start_fragment:010}\r\nEndFragment:{end_fragment:010}\r\n{prefix}{fragment}{suffix}\0"
+        );
+        full.into_bytes()
+    }
+
+    pub fn copy_text_to_clipboard(text: &str, html: Option<&str>) -> Result<(), String> {
         let _guard = open_clipboard_with_retry()?;
         unsafe {
             EmptyClipboard().map_err(|e| format!("清空剪贴板失败: {e}"))?;
             let bytes = utf16_z_bytes(text);
-            set_clipboard_bytes(CF_UNICODETEXT.0 as u32, &bytes)
+            set_clipboard_bytes(CF_UNICODETEXT.0 as u32, &bytes)?;
+            if let Some(h) = html.map(str::trim).filter(|s| !s.is_empty()) {
+                let html_fmt = RegisterClipboardFormatW(w!("HTML Format"));
+                if html_fmt != 0 {
+                    let cf_html = build_cf_html_bytes(h);
+                    let _ = set_clipboard_bytes(html_fmt, &cf_html);
+                }
+            }
+            Ok(())
         }
     }
 
@@ -1204,6 +1238,7 @@ mod imp {
                         return Ok(ClipboardPayload {
                             kind: "files".to_string(),
                             text: None,
+                            html: None,
                             paths,
                             image_base64: None,
                         });
@@ -1219,6 +1254,7 @@ mod imp {
                             return Ok(ClipboardPayload {
                                 kind: "image".to_string(),
                                 text: None,
+                                html: None,
                                 paths: Vec::new(),
                                 image_base64: Some(BASE64.encode(&bytes)),
                             });
@@ -1234,6 +1270,7 @@ mod imp {
                             return Ok(ClipboardPayload {
                                 kind: "image".to_string(),
                                 text: None,
+                                html: None,
                                 paths: Vec::new(),
                                 image_base64: Some(BASE64.encode(&png_bytes)),
                             });
@@ -1247,9 +1284,25 @@ mod imp {
                     if let Some(bytes) = read_hglobal_bytes(HGLOBAL(handle.0)) {
                         let text = decode_utf16_bytes(&bytes);
                         if !text.trim().is_empty() {
+                            let mut html: Option<String> = None;
+                            let html_fmt = RegisterClipboardFormatW(w!("HTML Format"));
+                            if html_fmt != 0 && IsClipboardFormatAvailable(html_fmt).is_ok() {
+                                if let Ok(h_handle) = GetClipboardData(html_fmt) {
+                                    if let Some(h_bytes) = read_hglobal_bytes(HGLOBAL(h_handle.0)) {
+                                        let h_str = String::from_utf8_lossy(&h_bytes)
+                                            .trim_matches('\0')
+                                            .trim()
+                                            .to_string();
+                                        if !h_str.is_empty() {
+                                            html = Some(h_str);
+                                        }
+                                    }
+                                }
+                            }
                             return Ok(ClipboardPayload {
                                 kind: "text".to_string(),
                                 text: Some(text),
+                                html,
                                 paths: Vec::new(),
                                 image_base64: None,
                             });
@@ -1262,6 +1315,7 @@ mod imp {
         Ok(ClipboardPayload {
             kind: "empty".to_string(),
             text: None,
+            html: None,
             paths: Vec::new(),
             image_base64: None,
         })
@@ -1270,12 +1324,24 @@ mod imp {
     #[implement(IDataObject)]
     struct TextDataObject {
         utf16_bytes: Vec<u8>,
+        html_format_id: u16,
+        html_bytes: Option<Vec<u8>>,
     }
 
     impl TextDataObject {
         fn text_format() -> FORMATETC {
             FORMATETC {
                 cfFormat: CF_UNICODETEXT.0,
+                ptd: std::ptr::null_mut(),
+                dwAspect: DVASPECT_CONTENT.0,
+                lindex: -1,
+                tymed: TYMED_HGLOBAL.0 as u32,
+            }
+        }
+
+        fn html_format(cf: u16) -> FORMATETC {
+            FORMATETC {
+                cfFormat: cf,
                 ptd: std::ptr::null_mut(),
                 dwAspect: DVASPECT_CONTENT.0,
                 lindex: -1,
@@ -1296,6 +1362,20 @@ mod imp {
                         u: STGMEDIUM_0 { hGlobal: hmem },
                         pUnkForRelease: std::mem::ManuallyDrop::new(None),
                     })
+                } else if self.html_format_id != 0
+                    && fmt.cfFormat == self.html_format_id
+                    && (fmt.tymed & TYMED_HGLOBAL.0 as u32) != 0
+                {
+                    if let Some(ref html_bytes) = self.html_bytes {
+                        let hmem = alloc_hglobal_bytes(html_bytes)
+                            .map_err(|_| windows::core::Error::from(DV_E_FORMATETC))?;
+                        return Ok(STGMEDIUM {
+                            tymed: TYMED_HGLOBAL.0 as u32,
+                            u: STGMEDIUM_0 { hGlobal: hmem },
+                            pUnkForRelease: std::mem::ManuallyDrop::new(None),
+                        });
+                    }
+                    Err(DV_E_FORMATETC.into())
                 } else {
                     Err(DV_E_FORMATETC.into())
                 }
@@ -1316,7 +1396,13 @@ mod imp {
                     return DV_E_FORMATETC;
                 }
                 let fmt = &*pformatetc;
-                if fmt.cfFormat == CF_UNICODETEXT.0 && (fmt.tymed & TYMED_HGLOBAL.0 as u32) != 0 {
+                let want_hglobal = (fmt.tymed & TYMED_HGLOBAL.0 as u32) != 0;
+                if want_hglobal
+                    && (fmt.cfFormat == CF_UNICODETEXT.0
+                        || (self.html_format_id != 0
+                            && self.html_bytes.is_some()
+                            && fmt.cfFormat == self.html_format_id))
+                {
                     S_OK
                 } else {
                     DV_E_FORMATETC
@@ -1348,8 +1434,16 @@ mod imp {
 
         fn EnumFormatEtc(&self, dwdirection: u32) -> windows::core::Result<IEnumFORMATETC> {
             if dwdirection == DATADIR_GET.0 as u32 {
-                let fmts = [TextDataObject::text_format()];
-                unsafe { SHCreateStdEnumFmtEtc(&fmts) }
+                if self.html_format_id != 0 && self.html_bytes.is_some() {
+                    let fmts = [
+                        TextDataObject::html_format(self.html_format_id),
+                        TextDataObject::text_format(),
+                    ];
+                    unsafe { SHCreateStdEnumFmtEtc(&fmts) }
+                } else {
+                    let fmts = [TextDataObject::text_format()];
+                    unsafe { SHCreateStdEnumFmtEtc(&fmts) }
+                }
             } else {
                 Err(E_NOTIMPL.into())
             }
@@ -1373,7 +1467,11 @@ mod imp {
         }
     }
 
-    pub fn start_external_text_drag(_window: &WebviewWindow, text: &str) -> Result<String, String> {
+    pub fn start_external_text_drag(
+        _window: &WebviewWindow,
+        text: &str,
+        html: Option<&str>,
+    ) -> Result<String, String> {
         if text.trim().is_empty() {
             return Ok("cancel".to_string());
         }
@@ -1383,8 +1481,15 @@ mod imp {
         unsafe {
             let ole_init = OleInitialize(None);
             let _ = ReleaseCapture();
+            let html_fmt = RegisterClipboardFormatW(w!("HTML Format")) as u16;
+            let html_bytes = html
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(build_cf_html_bytes);
             let data_obj: IDataObject = TextDataObject {
                 utf16_bytes: utf16_z_bytes(text),
+                html_format_id: html_fmt,
+                html_bytes,
             }
             .into();
             let drop_source: IDropSource = NativeDropSource.into();
@@ -1599,6 +1704,7 @@ mod imp {
                             kind,
                             paths: Vec::new(),
                             text: None,
+                            html: None,
                             url: None,
                             image_src: None,
                             image_base64: None,
@@ -1628,6 +1734,7 @@ mod imp {
                             kind,
                             paths: Vec::new(),
                             text: None,
+                            html: None,
                             url: None,
                             image_src: None,
                             image_base64: None,
@@ -1651,6 +1758,7 @@ mod imp {
                             kind,
                             paths: Vec::new(),
                             text: None,
+                            html: None,
                             url: None,
                             image_src: None,
                             image_base64: None,
@@ -1686,6 +1794,7 @@ mod imp {
                 let mut image_src: Option<String> = None;
                 let mut url: Option<String> = None;
                 let mut text: Option<String> = None;
+                let mut html: Option<String> = None;
 
                 let png_fmt = RegisterClipboardFormatW(w!("PNG")) as u16;
                 if png_fmt != 0 {
@@ -1706,8 +1815,14 @@ mod imp {
                 let html_fmt = RegisterClipboardFormatW(w!("HTML Format")) as u16;
                 if html_fmt != 0 {
                     if let Some(bytes) = get_data_hglobal(data_obj, html_fmt) {
-                        let html = String::from_utf8_lossy(&bytes);
-                        image_src = extract_img_src_from_html(&html);
+                        let raw_html = String::from_utf8_lossy(&bytes)
+                            .trim_matches('\0')
+                            .trim()
+                            .to_string();
+                        image_src = extract_img_src_from_html(&raw_html);
+                        if !raw_html.is_empty() {
+                            html = Some(raw_html);
+                        }
                     }
                 }
 
@@ -1753,6 +1868,7 @@ mod imp {
                         kind,
                         paths,
                         text,
+                        html,
                         url,
                         image_src,
                         image_base64,
@@ -1908,7 +2024,7 @@ mod imp {
         Ok("cancel".to_string())
     }
 
-    pub fn copy_text_to_clipboard(_text: &str) -> Result<(), String> {
+    pub fn copy_text_to_clipboard(_text: &str, _html: Option<&str>) -> Result<(), String> {
         Err("当前平台暂不支持剪贴板写入".to_string())
     }
 
@@ -1927,6 +2043,7 @@ mod imp {
         Ok(ClipboardPayload {
             kind: "empty".to_string(),
             text: None,
+            html: None,
             paths: Vec::new(),
             image_base64: None,
         })
@@ -1935,6 +2052,7 @@ mod imp {
     pub fn start_external_text_drag(
         _window: &WebviewWindow,
         _text: &str,
+        _html: Option<&str>,
     ) -> Result<String, String> {
         Ok("cancel".to_string())
     }
@@ -2028,8 +2146,8 @@ pub fn start_external_file_drag(
     imp::start_external_file_drag(window, paths)
 }
 
-pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
-    imp::copy_text_to_clipboard(text)
+pub fn copy_text_to_clipboard(text: &str, html: Option<&str>) -> Result<(), String> {
+    imp::copy_text_to_clipboard(text, html)
 }
 
 pub fn copy_files_to_clipboard(paths: &[String]) -> Result<(), String> {
@@ -2044,10 +2162,44 @@ pub fn read_clipboard_payload() -> Result<ClipboardPayload, String> {
     imp::read_clipboard_payload()
 }
 
-pub fn start_external_text_drag(window: &WebviewWindow, text: &str) -> Result<String, String> {
-    imp::start_external_text_drag(window, text)
+pub fn start_external_text_drag(
+    window: &WebviewWindow,
+    text: &str,
+    html: Option<&str>,
+) -> Result<String, String> {
+    imp::start_external_text_drag(window, text, html)
 }
 
 pub fn install_rich_drop_target(window: &WebviewWindow, app: &tauri::AppHandle) {
     imp::install_rich_drop_target(window, app)
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::imp::build_cf_html_bytes;
+
+    #[test]
+    fn test_build_cf_html_bytes_offsets() {
+        let bytes = build_cf_html_bytes("<b>你好</b>");
+        let s = String::from_utf8(bytes).unwrap();
+        assert!(s.starts_with("Version:0.9\r\n"));
+        assert!(s.ends_with('\0'));
+        let no_nul = s.trim_end_matches('\0');
+        let parse_off = |key: &str| -> usize {
+            no_nul
+                .lines()
+                .find_map(|l| l.strip_prefix(key))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap()
+        };
+        let sh = parse_off("StartHTML:");
+        let eh = parse_off("EndHTML:");
+        let sf = parse_off("StartFragment:");
+        let ef = parse_off("EndFragment:");
+        assert_eq!(&no_nul.as_bytes()[sh..sh + 6], b"<html>");
+        assert_eq!(eh, no_nul.len());
+        assert_eq!(&no_nul.as_bytes()[sf..ef], "<b>你好</b>".as_bytes());
+    }
 }

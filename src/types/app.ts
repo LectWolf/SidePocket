@@ -209,6 +209,7 @@ export interface PluginVaultFileInfo {
 export interface ClipboardPayload {
   kind: 'empty' | 'text' | 'files' | 'image'
   text: string | null
+  html: string | null
   paths: string[]
   imageBase64: string | null
 }
@@ -219,6 +220,7 @@ export interface RichDropPayload {
   kind: string
   paths: string[]
   text: string | null
+  html: string | null
   url: string | null
   imageSrc: string | null
   imageBase64: string | null
@@ -230,6 +232,7 @@ export interface PluginDragStartPayload {
   filePath?: string
   isDir?: boolean
   textContent?: string
+  htmlContent?: string
   previewUrl?: string
   clientX: number
   clientY: number
