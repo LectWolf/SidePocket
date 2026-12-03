@@ -25,7 +25,7 @@ const DEFAULT_SNAPSHOT: AppStateSnapshot = {
   effectiveTheme: 'dark',
   visibilityPolicy: 'non-fullscreen',
   excludedProcesses: [],
-  globalShortcut: 'Alt+Space',
+  globalShortcut: 'Ctrl+Space',
   shortcutError: null,
   launchOnStartup: false,
   defaultCopyOnDrop: false,
@@ -100,7 +100,7 @@ export const useAppStore = defineStore('app', () => {
   const setThemeMode = (mode: ThemeMode) => ipc.setThemeMode(mode)
   const openSettings = () => ipc.openSettings()
   const exitApp = () => ipc.exitApp()
-  const showDesktop = () => ipc.showDesktop()
+  const showDesktop = (monitorName?: string | null) => ipc.showDesktop(monitorName)
 
   const setActiveSpace = (spaceId: string) => ipc.setActiveSpace(spaceId)
   const addSpace = (name: string) => ipc.addSpace(name)

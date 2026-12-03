@@ -38,8 +38,8 @@ function formatTime(ms: number) {
 <template>
   <SpModal
     :visible="report.hasIssues"
-    title="检测到配置文件异常"
-    description="为避免静默丢失数据，SidePocket 已保留异常文件现场并暂停覆盖历史快照。请选择恢复方式："
+    title="需要恢复配置"
+    description="为避免布局数据丢失，系统已保留原有文件现场，你可以从历史备份恢复："
     width-class="max-w-[440px]"
     @close="emit('dismiss')"
   >
@@ -61,7 +61,7 @@ function formatTime(ms: number) {
 
       <div v-if="validBackups.length > 0" class="space-y-1.5">
         <div class="text-xs font-medium text-[var(--sp-text-secondary)]">
-          可用校验快照（最近 {{ validBackups.length }} 份）：
+          可用历史备份（最近 {{ validBackups.length }} 份）：
         </div>
         <div class="max-h-36 space-y-1 overflow-y-auto pr-1">
           <button

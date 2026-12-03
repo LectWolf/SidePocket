@@ -204,17 +204,23 @@ pub fn exit_app(app: AppHandle) {
 }
 
 #[tauri::command]
-pub fn show_desktop(app: AppHandle) {
+pub fn show_desktop(app: AppHandle, monitor_name: Option<String>) {
     manager::close_launcher(&app);
     let should_close_drawer = {
         let state = app.state::<ManagedAppState>();
         let guard = state.0.lock().expect("app state lock poisoned");
-        guard.drawer_open && !guard.drawer_pinned
+        if !guard.drawer_open || guard.drawer_pinned {
+            false
+        } else if let Some(ref target) = monitor_name {
+            win32::resolve_monitor(guard.settings.dock_monitor.as_deref()).name == *target
+        } else {
+            true
+        }
     };
     if should_close_drawer {
         manager::close_drawer(&app);
     }
-    win32::toggle_show_desktop();
+    win32::toggle_show_desktop_for_monitor(monitor_name.as_deref());
 }
 
 #[tauri::command]

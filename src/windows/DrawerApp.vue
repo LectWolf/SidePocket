@@ -207,6 +207,47 @@ const recentMenu = ref<{
   item: null,
 })
 
+const desktopMenu = ref<{
+  visible: boolean
+  x: number
+  y: number
+}>({
+  visible: false,
+  x: 0,
+  y: 0,
+})
+
+const desktopMenuItems = computed<ContextMenuItem[]>(() => [
+  ...store.state.monitors.map((m) => ({
+    id: `mon:${m.name}`,
+    label: `显示${m.label}桌面`,
+    icon: Monitor,
+  })),
+  { id: 'div-mon', label: '', divider: true },
+  { id: 'mon:all', label: '显示全部桌面', icon: Monitor },
+])
+
+function onDesktopButtonClick(e: MouseEvent) {
+  if (store.state.monitors.length <= 1) {
+    void store.showDesktop()
+    return
+  }
+  const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
+  desktopMenu.value = {
+    visible: true,
+    x: rect.left,
+    y: rect.bottom + 6,
+  }
+}
+
+function onDesktopMenuSelect(actionId: string) {
+  if (actionId === 'mon:all') {
+    void store.showDesktop()
+  } else if (actionId.startsWith('mon:')) {
+    void store.showDesktop(actionId.slice('mon:'.length))
+  }
+}
+
 // 在显示器边界内做 GPU 滑入/滑出
 const panelVisible = ref(false)
 watch(
@@ -315,6 +356,7 @@ watch(
     () => fileMenu.value.visible,
     () => recentMenu.value.visible,
     () => spaceMenu.value.visible,
+    () => desktopMenu.value.visible,
     () => renameDialog.value.visible,
     () => newFolderDialog.value.visible,
     () => newSpaceDialog.value.visible,
@@ -338,24 +380,24 @@ const addablePlugins = computed<AddablePlugin[]>(() => {
   const core: AddablePlugin[] = [
     {
       pluginId: 'core.pocket-group',
-      name: '托管空间分组',
-      desc: '可自由拖入软件、文件与文件夹的本地托管卡片',
+      name: '收纳分组',
+      desc: '可自由拖入应用、文件与文件夹整理收纳',
       defaultTitle: '新收纳分组',
       icon: FolderPlus,
       available: true,
     },
     {
       pluginId: 'core.folder-mirror',
-      name: '外部文件夹映射',
-      desc: '选择本机下载、桌面或项目目录，实时同步更新',
-      defaultTitle: '目录映射',
+      name: '文件夹映射',
+      desc: '同步显示电脑里的指定文件夹内容',
+      defaultTitle: '文件夹映射',
       icon: Folder,
       available: true,
     },
     {
       pluginId: 'core.recent',
       name: '最近使用',
-      desc: '自动汇总近期频繁打开的应用与文档',
+      desc: '自动汇总近期打开过的应用和文档',
       defaultTitle: '最近使用',
       icon: Clock,
       available: true,
@@ -367,7 +409,7 @@ const addablePlugins = computed<AddablePlugin[]>(() => {
     .map((p) => ({
       pluginId: p.manifest.id,
       name: p.manifest.name,
-      desc: p.manifest.description || `外部插件 v${p.manifest.version}`,
+      desc: p.manifest.description || `扩展小组件`,
       defaultTitle: p.manifest.name,
       icon: resolvePluginIcon(p.manifest.icon),
       available: true,
@@ -459,9 +501,9 @@ async function resetCardFileOrder(card: CardInstance) {
 
 const filteredRecentItems = computed(() => {
   const q = searchQuery.value.trim()
-  const top = recentItems.value.slice(0, 10)
+  const top = recentItems.value.slice(0, 12)
   if (!q) return top
-  return recentItems.value.filter((item) => matchPinyin(item.name, q)).slice(0, 10)
+  return recentItems.value.filter((item) => matchPinyin(item.name, q)).slice(0, 12)
 })
 
 const filteredCards = computed(() => {
@@ -1057,7 +1099,7 @@ function reportIngestFeedback(summary: IngestSummary) {
     return
   }
   if (shortcuts > 0 && moved + copied === 0) {
-    toast.show(`已为 ${shortcuts} 个程序自动创建 .lnk 快捷方式以保护原安装目录`, 'success', 3200)
+    toast.show(`已为 ${shortcuts} 个应用创建快捷方式`, 'success', 3200)
     return
   }
   const parts: string[] = []
@@ -1494,7 +1536,7 @@ onBeforeUnmount(() => {
           >
             <SlidersHorizontal class="h-3.5 w-3.5" />
           </SpIconButton>
-          <SpIconButton label="显示桌面" @click="store.showDesktop()">
+          <SpIconButton label="显示桌面" @click="onDesktopButtonClick($event)">
             <Monitor class="h-3.5 w-3.5" />
           </SpIconButton>
           <SpIconButton
@@ -1554,7 +1596,7 @@ onBeforeUnmount(() => {
         <SpInput
           ref="searchInputRef"
           v-model="searchQuery"
-          placeholder="搜索文件、拼音首字母或卡片..."
+          placeholder="搜索文件或卡片..."
           shortcut-hint="Ctrl K"
         >
           <template #prefix>
@@ -1568,7 +1610,7 @@ onBeforeUnmount(() => {
           class="relative flex items-center justify-between gap-2 rounded-[var(--sp-radius-control)] border border-[var(--sp-accent)]/35 bg-[var(--sp-accent-soft)] px-2.5 py-1.5"
         >
           <span class="text-[11px] font-medium text-[var(--sp-accent-text)]">
-            整理模式 · 长按标签或卡片标题可排序
+            整理模式 · 长按可调整顺序
           </span>
 
           <button
@@ -1593,7 +1635,7 @@ onBeforeUnmount(() => {
               class="sp-popover-surface absolute right-0 top-full z-40 mt-1.5 w-[264px] space-y-1 rounded-[var(--sp-radius-card)] p-1.5"
             >
               <div class="px-2 py-1 text-[10.5px] font-semibold text-[var(--sp-text-muted)]">
-                选择卡片插件（新卡片将添加到最顶部）
+                添加新卡片
               </div>
               <button
                 v-for="plugin in addablePlugins"
@@ -1670,8 +1712,8 @@ onBeforeUnmount(() => {
             >
               {{
                 store.state.defaultCopyOnDrop || ctrlHeld
-                  ? '松手复制到此卡片目录'
-                  : '松手移入此卡片（.exe 自动建快捷方式）'
+                  ? '松手复制到此处'
+                  : '松手移入此处'
               }}
             </div>
 
@@ -1794,7 +1836,8 @@ onBeforeUnmount(() => {
                   <div
                     v-if="card.viewMode === 'grid'"
                     :key="`${card.id}|grid`"
-                    class="grid grid-cols-5 gap-1"
+                    class="grid gap-1"
+                    style="grid-template-columns: repeat(auto-fill, minmax(56px, 1fr))"
                   >
                     <button
                       v-for="item in filteredRecentItems"
@@ -2043,6 +2086,16 @@ onBeforeUnmount(() => {
       :items="spaceMenuItems"
       @close="spaceMenu.visible = false"
       @select="onSpaceMenuSelect"
+    />
+
+    <!-- 多屏独立显示桌面选择菜单 -->
+    <SpContextMenu
+      :visible="desktopMenu.visible"
+      :x="desktopMenu.x"
+      :y="desktopMenu.y"
+      :items="desktopMenuItems"
+      @close="desktopMenu.visible = false"
+      @select="onDesktopMenuSelect"
     />
 
     <!-- 重命名弹窗 -->

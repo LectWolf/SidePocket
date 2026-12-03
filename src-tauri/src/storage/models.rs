@@ -110,7 +110,7 @@ impl Default for SettingsData {
             theme_mode: ThemeMode::System,
             visibility_policy: VisibilityPolicy::NonFullscreen,
             excluded_processes: Vec::new(),
-            global_shortcut: "Alt+Space".to_string(),
+            global_shortcut: "Ctrl+Space".to_string(),
             launch_on_startup: false,
             default_copy_on_drop: false,
             file_open_mode: FileOpenMode::Double,

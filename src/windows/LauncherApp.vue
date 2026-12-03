@@ -11,12 +11,13 @@ import {
   Settings,
 } from 'lucide-vue-next'
 import SidePocketMark from '@/components/common/SidePocketMark.vue'
+import SpContextMenu from '@/components/ui/SpContextMenu.vue'
 import SpIconButton from '@/components/ui/SpIconButton.vue'
 import SpScrollArea from '@/components/ui/SpScrollArea.vue'
 import { useFileIcons } from '@/composables/useFileIcons'
 import { ipc } from '@/services/ipc'
 import { useAppStore } from '@/stores/app'
-import type { RecentEntry, SearchableFile } from '@/types/app'
+import type { ContextMenuItem, RecentEntry, SearchableFile } from '@/types/app'
 import { scoreSearchMatch } from '@/utils/search'
 
 interface LauncherEntry {
@@ -31,8 +32,6 @@ interface LauncherEntry {
   run: () => Promise<void> | void
 }
 
-const GRID_COLS = 5
-
 const store = useAppStore()
 const { ensureIcons, getIcon } = useFileIcons()
 
@@ -40,9 +39,15 @@ const query = ref('')
 const activeIndex = ref(0)
 const gridNavFocused = ref(false)
 const inputEl = ref<HTMLInputElement | null>(null)
+const gridEl = ref<HTMLElement | null>(null)
 const recentItems = ref<RecentEntry[]>([])
 const searchableFiles = ref<SearchableFile[]>([])
 const itemElMap = new Map<number, HTMLElement>()
+const desktopMenu = ref<{ visible: boolean; x: number; y: number }>({
+  visible: false,
+  x: 0,
+  y: 0,
+})
 
 let unlistenOpened: (() => void) | null = null
 let unlistenRecent: (() => void) | null = null
@@ -55,6 +60,37 @@ function setItemRef(index: number, el: unknown) {
   }
 }
 
+const desktopMenuItems = computed<ContextMenuItem[]>(() => [
+  ...store.state.monitors.map((m) => ({
+    id: `mon:${m.name}`,
+    label: `显示${m.label}桌面`,
+    icon: Monitor,
+  })),
+  { id: 'div-mon', label: '', divider: true },
+  { id: 'mon:all', label: '显示全部桌面', icon: Monitor },
+])
+
+function onDesktopButtonClick(e: MouseEvent) {
+  if (store.state.monitors.length <= 1) {
+    void store.showDesktop()
+    return
+  }
+  const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
+  desktopMenu.value = {
+    visible: true,
+    x: rect.left,
+    y: rect.bottom + 6,
+  }
+}
+
+function onDesktopMenuSelect(actionId: string) {
+  if (actionId === 'mon:all') {
+    void store.showDesktop()
+  } else if (actionId.startsWith('mon:')) {
+    void store.showDesktop(actionId.slice('mon:'.length))
+  }
+}
+
 async function refreshData() {
   const [recents, files] = await Promise.all([
     ipc.getRecentItems(),
@@ -63,14 +99,14 @@ async function refreshData() {
   recentItems.value = recents
   searchableFiles.value = files
   const iconPaths = [
-    ...recents.slice(0, 25).map((r) => r.path),
-    ...files.slice(0, 35).map((f) => f.path),
+    ...recents.slice(0, 30).map((r) => r.path),
+    ...files.slice(0, 40).map((f) => f.path),
   ]
   void ensureIcons(iconPaths)
 }
 
 const recentEntries = computed<LauncherEntry[]>(() =>
-  recentItems.value.slice(0, 25).map((item) => ({
+  recentItems.value.slice(0, 30).map((item) => ({
     id: `recent-${item.path}`,
     kind: 'recent',
     title: item.name,
@@ -86,17 +122,48 @@ const recentEntries = computed<LauncherEntry[]>(() =>
   })),
 )
 
-const showDesktopEntry: LauncherEntry = {
-  id: 'sys-show-desktop',
-  kind: 'desktop',
-  title: '显示桌面',
-  subtitle: '切换显示 Windows 桌面（相当于 Win + D）',
-  tag: '桌面',
-  icon: Monitor,
-  run: async () => {
-    await store.showDesktop()
-  },
-}
+const desktopSearchEntries = computed<LauncherEntry[]>(() => {
+  if (store.state.monitors.length <= 1) {
+    return [
+      {
+        id: 'sys-show-desktop',
+        kind: 'desktop',
+        title: '显示桌面',
+        subtitle: '收起全部窗口并显示桌面',
+        tag: '桌面',
+        icon: Monitor,
+        run: async () => {
+          await store.showDesktop()
+        },
+      },
+    ]
+  }
+
+  return [
+    ...store.state.monitors.map((m) => ({
+      id: `sys-show-desktop-${m.name}`,
+      kind: 'desktop' as const,
+      title: `显示${m.label}桌面`,
+      subtitle: `仅收起${m.label}上的窗口（再次使用可还原）`,
+      tag: m.label,
+      icon: Monitor,
+      run: async () => {
+        await store.showDesktop(m.name)
+      },
+    })),
+    {
+      id: 'sys-show-desktop-all',
+      kind: 'desktop',
+      title: '显示全部桌面',
+      subtitle: '收起所有屏幕的窗口并显示桌面',
+      tag: '全部屏幕',
+      icon: Monitor,
+      run: async () => {
+        await store.showDesktop()
+      },
+    },
+  ]
+})
 
 const searchableAllEntries = computed<LauncherEntry[]>(() => {
   const seen = new Set<string>()
@@ -142,7 +209,7 @@ const searchableAllEntries = computed<LauncherEntry[]>(() => {
     })
   }
 
-  list.push(showDesktopEntry)
+  list.push(...desktopSearchEntries.value)
   return list
 })
 
@@ -156,13 +223,12 @@ const visibleEntries = computed<LauncherEntry[]>(() => {
   for (const entry of searchableAllEntries.value) {
     const score = scoreSearchMatch(entry.title, q, entry.subtitle)
     if (score > 0) {
-      // 最近使用略微加权，同时目录与精确命中仍占主导
       const recentBoost = entry.kind === 'recent' ? 18 : 0
       scored.push({ entry, score: score + recentBoost })
     }
   }
   scored.sort((a, b) => b.score - a.score)
-  return scored.slice(0, 35).map((s) => s.entry)
+  return scored.slice(0, 42).map((s) => s.entry)
 })
 
 const activeEntry = computed(() => visibleEntries.value[activeIndex.value] ?? null)
@@ -179,11 +245,21 @@ watch(visibleEntries, (list) => {
   const pathsToLoad = list
     .map((e) => e.filePath)
     .filter((p): p is string => Boolean(p))
-    .slice(0, 35)
+    .slice(0, 42)
   if (pathsToLoad.length > 0) {
     void ensureIcons(pathsToLoad)
   }
 })
+
+function getGridCols(): number {
+  const el = gridEl.value
+  if (!el) return 7
+  const cols = window
+    .getComputedStyle(el)
+    .gridTemplateColumns.split(' ')
+    .filter(Boolean).length
+  return Math.max(1, cols)
+}
 
 async function scrollActiveIntoView() {
   await nextTick()
@@ -195,29 +271,30 @@ function moveSelection(dir: 'up' | 'down' | 'left' | 'right') {
   const len = visibleEntries.value.length
   if (len === 0) return
 
+  const cols = getGridCols()
   let next = activeIndex.value
   if (dir === 'left') {
     next = (next - 1 + len) % len
   } else if (dir === 'right') {
     next = (next + 1) % len
   } else if (dir === 'down') {
-    if (next + GRID_COLS < len) {
-      next = next + GRID_COLS
+    if (next + cols < len) {
+      next = next + cols
     } else {
-      const curRow = Math.floor(next / GRID_COLS)
-      const lastRow = Math.floor((len - 1) / GRID_COLS)
+      const curRow = Math.floor(next / cols)
+      const lastRow = Math.floor((len - 1) / cols)
       if (curRow < lastRow) {
         next = len - 1
       } else {
-        next = next % GRID_COLS
+        next = next % cols
       }
     }
   } else if (dir === 'up') {
-    if (next - GRID_COLS >= 0) {
-      next = next - GRID_COLS
+    if (next - cols >= 0) {
+      next = next - cols
     } else {
-      const lastRow = Math.floor((len - 1) / GRID_COLS)
-      next = Math.min(len - 1, lastRow * GRID_COLS + (next % GRID_COLS))
+      const lastRow = Math.floor((len - 1) / cols)
+      next = Math.min(len - 1, lastRow * cols + (next % cols))
     }
   }
 
@@ -236,6 +313,7 @@ function focusSearch() {
   query.value = ''
   activeIndex.value = 0
   gridNavFocused.value = false
+  desktopMenu.value.visible = false
   void refreshData()
   void nextTick(() => {
     inputEl.value?.focus()
@@ -291,7 +369,6 @@ function handleKeydown(e: KeyboardEvent) {
     return
   }
 
-  // 支持 Alt+WASD 在输入时随时移动，或 Tab 切到网格后直接用 WASD 选择
   const isBareWasd = !inInput && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey
   const isAltWasd = e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey
   if (isBareWasd || isAltWasd) {
@@ -322,6 +399,10 @@ function handleKeydown(e: KeyboardEvent) {
     void runActive()
   } else if (e.key === 'Escape') {
     e.preventDefault()
+    if (desktopMenu.value.visible) {
+      desktopMenu.value.visible = false
+      return
+    }
     if (query.value) {
       query.value = ''
       activeIndex.value = 0
@@ -354,19 +435,19 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="flex h-full w-full flex-col overflow-hidden bg-[var(--sp-drawer-bg)]">
-    <!-- 顶部居中大搜索框 + 显示桌面 / 侧栏 / 设置 -->
+    <!-- 顶部搜索框 + 显示桌面 / 侧栏 / 设置 -->
     <header class="flex h-[54px] shrink-0 items-center gap-3 border-b border-[var(--sp-card-border)] px-4">
       <Search class="h-[18px] w-[18px] shrink-0 text-[var(--sp-accent)]" />
       <input
         ref="inputEl"
         v-model="query"
         type="text"
-        placeholder="搜索文件、目录映射、拼音、模糊拼写..."
+        placeholder="搜索文件、文件夹或应用..."
         class="w-full min-w-0 bg-transparent text-[15px] font-normal text-[var(--sp-text-primary)] outline-none select-text"
         @focus="gridNavFocused = false"
       />
       <div class="flex shrink-0 items-center gap-1">
-        <SpIconButton label="显示桌面" @click="store.showDesktop()">
+        <SpIconButton label="显示桌面" @click="onDesktopButtonClick($event)">
           <Monitor class="h-3.5 w-3.5" />
         </SpIconButton>
         <SpIconButton label="展开侧栏" @click="store.closeLauncher().then(() => store.openDrawer(false))">
@@ -378,7 +459,7 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
-    <!-- 5 列网格区（空输入展示最近使用，有输入展示目录映射/空间文件综合搜索，支持跟随滚动） -->
+    <!-- 自适应列数网格（空输入展示最近使用，有输入展示搜索结果，键盘上下左右跟随滚动） -->
     <SpScrollArea>
       <div class="space-y-2.5 p-3">
         <div class="flex items-center justify-between px-1">
@@ -389,17 +470,22 @@ onBeforeUnmount(() => {
             v-if="gridNavFocused"
             class="rounded bg-[var(--sp-accent-soft)] px-1.5 py-[1px] text-[10px] font-medium text-[var(--sp-accent-text)]"
           >
-            WASD 网格导航中（按 / 继续搜索）
+            WASD 选择中 · 按 / 搜索
           </span>
         </div>
 
-        <div v-if="visibleEntries.length > 0" class="grid grid-cols-5 gap-2">
+        <div
+          v-if="visibleEntries.length > 0"
+          ref="gridEl"
+          class="grid gap-1.5"
+          style="grid-template-columns: repeat(auto-fill, minmax(72px, 1fr))"
+        >
           <button
             v-for="(entry, idx) in visibleEntries"
             :key="entry.id"
             :ref="(el) => setItemRef(idx, el)"
             type="button"
-            class="group relative flex flex-col items-center gap-1.5 rounded-[10px] border px-1.5 py-2.5 text-center transition-colors duration-100 cursor-pointer"
+            class="group relative flex flex-col items-center gap-1 rounded-[10px] border px-1 py-2 text-center transition-colors duration-100 cursor-pointer"
             :class="
               idx === activeIndex
                 ? 'border-[var(--sp-accent)] bg-[var(--sp-accent-soft)] shadow-sm'
@@ -408,18 +494,18 @@ onBeforeUnmount(() => {
             @mouseenter="activeIndex = idx"
             @click="entry.run()"
           >
-            <div class="flex h-10 w-10 items-center justify-center rounded-xl">
+            <div class="flex h-9 w-9 items-center justify-center rounded-xl">
               <img
                 v-if="entry.filePath && getIcon(entry.filePath)"
                 :src="getIcon(entry.filePath)"
                 alt=""
-                class="h-9 w-9 object-contain transition-transform duration-150 group-hover:scale-105"
+                class="h-8 w-8 object-contain transition-transform duration-150 group-hover:scale-105"
                 draggable="false"
               />
               <component
                 :is="entry.icon"
                 v-else
-                class="h-7 w-7"
+                class="h-6 w-6"
                 :class="
                   entry.kind === 'desktop' || entry.isDir
                     ? 'text-[var(--sp-accent)]'
@@ -428,10 +514,10 @@ onBeforeUnmount(() => {
               />
             </div>
             <div class="w-full space-y-0.5">
-              <div class="line-clamp-2 min-h-[28px] w-full [overflow-wrap:anywhere] text-[11px] font-medium leading-[1.28] text-[var(--sp-text-primary)]">
+              <div class="line-clamp-2 min-h-[26px] w-full [overflow-wrap:anywhere] text-[10.5px] font-medium leading-[1.24] text-[var(--sp-text-primary)]">
                 {{ entry.title }}
               </div>
-              <div class="truncate text-[9.5px] text-[var(--sp-text-muted)]">
+              <div class="truncate text-[9px] text-[var(--sp-text-muted)]">
                 {{ entry.tag }}
               </div>
             </div>
@@ -448,24 +534,32 @@ onBeforeUnmount(() => {
         >
           <SidePocketMark :size="28" />
           <p class="mt-2.5 text-xs text-[var(--sp-text-secondary)]">
-            {{ query.trim() ? '未找到匹配的文件或目录' : '暂无最近使用记录，可搜索空间与目录映射内容或点击右上角显示桌面' }}
+            {{ query.trim() ? '没有找到相关结果' : '暂无最近使用记录，可以直接搜索文件或应用' }}
           </p>
         </div>
       </div>
     </SpScrollArea>
 
-    <!-- 底部选中路径与操作按键提示 -->
+    <!-- 底部提示条 -->
     <footer class="flex h-8 shrink-0 items-center justify-between gap-3 border-t border-[var(--sp-card-border)] px-4 text-[11px] text-[var(--sp-text-muted)]">
       <div class="min-w-0 truncate">
-        {{ activeEntry ? activeEntry.subtitle : '支持全拼/首字母/模糊纠错检索' }}
+        {{ activeEntry ? activeEntry.subtitle : '输入名称或拼音即可搜索' }}
       </div>
       <div class="flex shrink-0 items-center gap-1.5">
-        <span>↑↓←→ / Tab+WASD</span>
+        <span>方向键 / Tab+WASD</span>
         <span>·</span>
-        <span>↵ 打开</span>
-        <span>·</span>
-        <span>Esc 关闭</span>
+        <span>回车打开</span>
       </div>
     </footer>
+
+    <!-- 多屏独立显示桌面选择菜单 -->
+    <SpContextMenu
+      :visible="desktopMenu.visible"
+      :x="desktopMenu.x"
+      :y="desktopMenu.y"
+      :items="desktopMenuItems"
+      @close="desktopMenu.visible = false"
+      @select="onDesktopMenuSelect"
+    />
   </div>
 </template>

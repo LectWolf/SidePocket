@@ -53,7 +53,8 @@ export const ipc = {
   dragHandleTo: (persist = false) => invoke<void>('drag_handle_to', { persist }),
   openSettings: () => invoke<void>('open_settings'),
   exitApp: () => invoke<void>('exit_app'),
-  showDesktop: () => invoke<void>('show_desktop'),
+  showDesktop: (monitorName?: string | null) =>
+    invoke<void>('show_desktop', { monitorName: monitorName ?? null }),
 
   // 工作区与卡片管理
   setActiveSpace: (spaceId: string) => invoke<void>('set_active_space', { spaceId }),

@@ -24,19 +24,33 @@ let activeCaptureEl: HTMLElement | null = null
 
 const isRight = computed(() => store.state.dockSide === 'right')
 
-const menuItems = computed<ContextMenuItem[]>(() => [
-  { id: 'open', label: '打开侧栏', icon: FolderOpen },
-  { id: 'launcher', label: '打开快捷搜索', icon: Search },
-  { id: 'desktop', label: '显示桌面', icon: Monitor },
-  { id: 'settings', label: '打开设置', icon: Settings },
-  {
-    id: 'flip',
-    label: isRight.value ? '停靠到屏幕左侧' : '停靠到屏幕右侧',
-    icon: ArrowLeftRight,
-  },
-  { id: 'div-1', label: '', divider: true },
-  { id: 'exit', label: '退出 SidePocket', icon: Power, danger: true },
-])
+const menuItems = computed<ContextMenuItem[]>(() => {
+  const desktopItems: ContextMenuItem[] =
+    store.state.monitors.length > 1
+      ? [
+          ...store.state.monitors.map((m) => ({
+            id: `desktop:${m.name}`,
+            label: `显示${m.label}桌面`,
+            icon: Monitor,
+          })),
+          { id: 'desktop-all', label: '显示全部桌面', icon: Monitor },
+        ]
+      : [{ id: 'desktop-all', label: '显示桌面', icon: Monitor }]
+
+  return [
+    { id: 'open', label: '打开侧栏', icon: FolderOpen },
+    { id: 'launcher', label: '打开快捷搜索', icon: Search },
+    ...desktopItems,
+    { id: 'settings', label: '打开设置', icon: Settings },
+    {
+      id: 'flip',
+      label: isRight.value ? '停靠到屏幕左侧' : '停靠到屏幕右侧',
+      icon: ArrowLeftRight,
+    },
+    { id: 'div-1', label: '', divider: true },
+    { id: 'exit', label: '退出 SidePocket', icon: Power, danger: true },
+  ]
+})
 
 function onMouseEnter() {
   hovered.value = true
@@ -142,7 +156,8 @@ function onContextMenu(e: MouseEvent) {
 function onMenuSelect(id: string) {
   if (id === 'open') void store.openDrawer(true)
   else if (id === 'launcher') void store.openLauncher()
-  else if (id === 'desktop') void store.showDesktop()
+  else if (id === 'desktop-all') void store.showDesktop()
+  else if (id.startsWith('desktop:')) void store.showDesktop(id.slice('desktop:'.length))
   else if (id === 'settings') void store.openSettings()
   else if (id === 'flip') void store.setDockSide(isRight.value ? 'left' : 'right')
   else if (id === 'exit') void store.exitApp()

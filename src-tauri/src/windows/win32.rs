@@ -35,18 +35,14 @@ impl MonitorInfo {
     }
 
     pub fn to_descriptor(&self, index: usize) -> MonitorDescriptor {
-        let pct = (self.scale * 100.0).round() as i32;
-        let primary_tag = if self.is_primary { " · 主屏" } else { "" };
+        let label = if self.is_primary {
+            format!("屏幕 {}（主屏）", index + 1)
+        } else {
+            format!("屏幕 {}", index + 1)
+        };
         MonitorDescriptor {
             name: self.name.clone(),
-            label: format!(
-                "显示器 {} · {}×{} ({}%){}",
-                index + 1,
-                self.width(),
-                self.height(),
-                pct,
-                primary_tag
-            ),
+            label,
             width: self.width(),
             height: self.height(),
             scale: self.scale,
@@ -58,21 +54,23 @@ impl MonitorInfo {
 #[cfg(target_os = "windows")]
 mod imp {
     use super::{MonitorInfo, RunningWindowInfo};
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::ffi::c_void;
     use std::path::Path;
+    use std::sync::{Mutex, OnceLock};
     use std::thread;
     use std::time::{Duration, Instant};
     use tauri::WebviewWindow;
     use windows::core::{HSTRING, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Dwm::{
-        DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-        DWMWCP_DONOTROUND, DWMWCP_ROUND,
+        DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED,
+        DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+        DWMWCP_ROUND,
     };
     use windows::Win32::Graphics::Gdi::{
-        EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, HDC, HMONITOR, MONITORINFOEXW,
-        MONITOR_DEFAULTTONEAREST,
+        EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HDC, HMONITOR,
+        MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
     };
     use windows::Win32::System::Threading::{
         GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
@@ -90,10 +88,11 @@ mod imp {
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, FindWindowW, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow,
         GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-        GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, SetWindowLongPtrW,
-        SetWindowPos, ShowWindow, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, MONITORINFOF_PRIMARY,
-        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
-        WM_COMMAND, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+        GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, WindowFromPoint, GA_ROOT, GWL_EXSTYLE,
+        MONITORINFOF_PRIMARY, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_RESTORE, WM_COMMAND, WS_EX_APPWINDOW,
+        WS_EX_TOOLWINDOW,
     };
 
     fn extract_monitor_info(hmonitor: HMONITOR) -> Option<MonitorInfo> {
@@ -252,6 +251,103 @@ mod imp {
                 },
             ];
             let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+
+    static MONITOR_MINIMIZED: OnceLock<Mutex<HashMap<String, Vec<isize>>>> = OnceLock::new();
+
+    fn is_window_cloaked(hwnd: HWND) -> bool {
+        let mut cloaked: u32 = 0;
+        let res = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&mut cloaked as *mut u32).cast::<c_void>(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+        res.is_ok() && cloaked != 0
+    }
+
+    struct CollectMonitorWindowsCtx {
+        target_monitor: String,
+        hwnds: Vec<isize>,
+    }
+
+    unsafe extern "system" fn collect_monitor_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        if is_window_cloaked(hwnd) {
+            return BOOL(1);
+        }
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if (ex_style & WS_EX_TOOLWINDOW.0 as isize) != 0 {
+            return BOOL(1);
+        }
+        let title = get_window_title(hwnd);
+        if title.trim().is_empty() {
+            return BOOL(1);
+        }
+        let cls = get_window_class(hwnd);
+        if is_shell_or_desktop_class(&cls) {
+            return BOOL(1);
+        }
+        if let Some(proc_name) = get_process_name_by_hwnd(hwnd) {
+            if is_ignored_shell_process(&proc_name) {
+                return BOOL(1);
+            }
+        } else {
+            return BOOL(1);
+        }
+
+        let ctx = &mut *(lparam.0 as *mut CollectMonitorWindowsCtx);
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if let Some(mon) = extract_monitor_info(hmon) {
+            if mon.name == ctx.target_monitor {
+                ctx.hwnds.push(hwnd.0 as isize);
+            }
+        }
+        BOOL(1)
+    }
+
+    /// 独立切换指定显示器桌面：最小化该屏可见窗口；若该屏已清空则一键还原刚才最小化的窗口
+    pub fn toggle_show_desktop_for_monitor(monitor_name: Option<&str>) {
+        let Some(target) = monitor_name.filter(|s| !s.trim().is_empty()) else {
+            toggle_show_desktop();
+            return;
+        };
+
+        let mut ctx = CollectMonitorWindowsCtx {
+            target_monitor: target.to_string(),
+            hwnds: Vec::new(),
+        };
+        unsafe {
+            let _ = EnumWindows(
+                Some(collect_monitor_windows_proc),
+                LPARAM((&mut ctx as *mut CollectMonitorWindowsCtx) as isize),
+            );
+        }
+
+        let store = MONITOR_MINIMIZED.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut map = store.lock().expect("monitor minimize map poisoned");
+
+        if !ctx.hwnds.is_empty() {
+            for &raw in &ctx.hwnds {
+                unsafe {
+                    let _ = ShowWindow(HWND(raw as *mut c_void), SW_MINIMIZE);
+                }
+            }
+            map.insert(target.to_string(), ctx.hwnds);
+        } else if let Some(saved) = map.remove(target) {
+            for raw in saved.into_iter().rev() {
+                let hwnd = HWND(raw as *mut c_void);
+                unsafe {
+                    if IsWindow(hwnd).as_bool() && IsIconic(hwnd).as_bool() {
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                    }
+                }
+            }
         }
     }
 
@@ -621,6 +717,8 @@ mod imp {
 
     pub fn toggle_show_desktop() {}
 
+    pub fn toggle_show_desktop_for_monitor(_monitor_name: Option<&str>) {}
+
     pub fn get_monitor_at_point(_x: i32, _y: i32) -> MonitorInfo {
         list_monitors().into_iter().next().unwrap()
     }
@@ -688,8 +786,8 @@ pub fn is_left_mouse_down() -> bool {
     imp::is_left_mouse_down()
 }
 
-pub fn toggle_show_desktop() {
-    imp::toggle_show_desktop()
+pub fn toggle_show_desktop_for_monitor(monitor_name: Option<&str>) {
+    imp::toggle_show_desktop_for_monitor(monitor_name)
 }
 
 pub fn get_monitor_at_point(x: i32, y: i32) -> MonitorInfo {

@@ -44,6 +44,7 @@ mod tests {
 
     #[test]
     fn test_parse_common_shortcuts() {
+        assert!(parse_shortcut("Ctrl+Space").is_ok());
         assert!(parse_shortcut("Alt+Space").is_ok());
         assert!(parse_shortcut("Alt+Q").is_ok());
         assert!(parse_shortcut("Ctrl+Shift+Space").is_ok());
