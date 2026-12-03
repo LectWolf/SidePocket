@@ -40,7 +40,7 @@ function onMouseEnter() {
     window.clearTimeout(hoverOpenTimer)
     hoverOpenTimer = window.setTimeout(() => {
       void store.openDrawer()
-    }, 200)
+    }, 120)
   }
 }
 

@@ -2,6 +2,10 @@
 :root[data-theme='dark'] {
   color-scheme: dark;
 
+  --sp-radius-card: 12px;
+  --sp-radius-control: 8px;
+  --sp-radius-pill: 9999px;
+
   --sp-drawer-bg: rgba(24, 25, 31, 0.84);
   --sp-drawer-border: rgba(255, 255, 255, 0.085);
   --sp-handle-bg: rgba(34, 36, 44, 0.82);
@@ -41,6 +45,10 @@
 
 :root[data-theme='light'] {
   color-scheme: light;
+
+  --sp-radius-card: 12px;
+  --sp-radius-control: 8px;
+  --sp-radius-pill: 9999px;
 
   --sp-drawer-bg: rgba(246, 247, 251, 0.86);
   --sp-drawer-border: rgba(15, 23, 42, 0.09);

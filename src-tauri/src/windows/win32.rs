@@ -23,16 +23,31 @@ impl WorkArea {
 mod imp {
     use super::WorkArea;
     use std::ffi::c_void;
+    use std::path::Path;
     use tauri::WebviewWindow;
-    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::{CloseHandle, HWND, RECT};
     use windows::Win32::Graphics::Dwm::{
         DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-        DWMWCP_ROUND,
+        DWMWCP_DONOTROUND, DWMWCP_ROUND,
+    };
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    use windows::Win32::System::Threading::{
+        GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::Shell::{
+        SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE,
+        QUNS_RUNNING_D3D_FULL_SCREEN,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, SystemParametersInfoW, GWL_EXSTYLE,
-        SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+        GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetWindowLongPtrW, SetWindowPos,
+        SystemParametersInfoW, GWL_EXSTYLE, SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+        WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
     };
 
     pub fn get_primary_work_area(window: Option<&WebviewWindow>) -> WorkArea {
@@ -92,7 +107,12 @@ mod imp {
         }
     }
 
-    pub fn apply_dwm_appearance(window: &WebviewWindow, is_dark: bool, enable_acrylic: bool) {
+    pub fn apply_dwm_appearance(
+        window: &WebviewWindow,
+        is_dark: bool,
+        enable_acrylic: bool,
+        rounded_corners: bool,
+    ) {
         if let Ok(raw_hwnd) = window.hwnd() {
             let hwnd = HWND(raw_hwnd.0);
             unsafe {
@@ -103,7 +123,11 @@ mod imp {
                     (&dark_val as *const i32).cast::<c_void>(),
                     std::mem::size_of::<i32>() as u32,
                 );
-                let corner_val: i32 = DWMWCP_ROUND.0;
+                let corner_val: i32 = if rounded_corners {
+                    DWMWCP_ROUND.0
+                } else {
+                    DWMWCP_DONOTROUND.0
+                };
                 let _ = DwmSetWindowAttribute(
                     hwnd,
                     DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -121,6 +145,141 @@ mod imp {
             };
             let _ = window_vibrancy::clear_acrylic(window);
             let _ = window_vibrancy::apply_acrylic(window, Some(tint));
+        }
+    }
+
+    pub fn set_window_pos_xy(window: &WebviewWindow, x: i32, y: i32) {
+        let Ok(raw_hwnd) = window.hwnd() else {
+            return;
+        };
+        let hwnd = HWND(raw_hwnd.0);
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    fn get_window_class(hwnd: HWND) -> String {
+        let mut buf = [0u16; 128];
+        let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+        if len > 0 {
+            String::from_utf16_lossy(&buf[..len as usize])
+        } else {
+            String::new()
+        }
+    }
+
+    fn is_shell_or_desktop_class(cls: &str) -> bool {
+        matches!(
+            cls,
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+        )
+    }
+
+    fn foreground_pid(hwnd: HWND) -> u32 {
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        pid
+    }
+
+    pub fn get_foreground_process_name() -> Option<String> {
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.0.is_null() {
+            return None;
+        }
+        let pid = foreground_pid(hwnd);
+        if pid == 0 || pid == unsafe { GetCurrentProcessId() } {
+            return None;
+        }
+        unsafe {
+            let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                return None;
+            };
+            let mut buf = [0u16; 520];
+            let mut size = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut size,
+            );
+            let _ = CloseHandle(handle);
+            if ok.is_ok() && size > 0 {
+                let full = String::from_utf16_lossy(&buf[..size as usize]);
+                return Path::new(&full)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_lowercase());
+            }
+        }
+        None
+    }
+
+    pub fn is_fullscreen_active() -> bool {
+        unsafe {
+            if let Ok(state) = SHQueryUserNotificationState() {
+                if state == QUNS_BUSY
+                    || state == QUNS_RUNNING_D3D_FULL_SCREEN
+                    || state == QUNS_PRESENTATION_MODE
+                {
+                    return true;
+                }
+            }
+
+            let hwnd = GetForegroundWindow();
+            if hwnd.0.is_null() {
+                return false;
+            }
+            if foreground_pid(hwnd) == GetCurrentProcessId() {
+                return false;
+            }
+            let cls = get_window_class(hwnd);
+            if is_shell_or_desktop_class(&cls) {
+                return false;
+            }
+            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                return false;
+            }
+
+            let mut win_rect = RECT::default();
+            if GetWindowRect(hwnd, &mut win_rect).is_err() {
+                return false;
+            }
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !GetMonitorInfoW(monitor, &mut mi).as_bool() {
+                return false;
+            }
+            let m = mi.rcMonitor;
+            win_rect.left <= m.left + 2
+                && win_rect.top <= m.top + 2
+                && win_rect.right >= m.right - 2
+                && win_rect.bottom >= m.bottom - 2
+        }
+    }
+
+    pub fn is_desktop_foreground() -> bool {
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.0.is_null() {
+                return true;
+            }
+            if foreground_pid(hwnd) == GetCurrentProcessId() {
+                return true;
+            }
+            let cls = get_window_class(hwnd);
+            is_shell_or_desktop_class(&cls)
         }
     }
 }
@@ -146,7 +305,27 @@ mod imp {
 
     pub fn apply_tool_window_style(_window: &WebviewWindow) {}
 
-    pub fn apply_dwm_appearance(_window: &WebviewWindow, _is_dark: bool, _enable_acrylic: bool) {}
+    pub fn apply_dwm_appearance(
+        _window: &WebviewWindow,
+        _is_dark: bool,
+        _enable_acrylic: bool,
+        _rounded_corners: bool,
+    ) {
+    }
+
+    pub fn set_window_pos_xy(_window: &WebviewWindow, _x: i32, _y: i32) {}
+
+    pub fn get_foreground_process_name() -> Option<String> {
+        None
+    }
+
+    pub fn is_fullscreen_active() -> bool {
+        false
+    }
+
+    pub fn is_desktop_foreground() -> bool {
+        true
+    }
 }
 
 pub fn get_primary_work_area(window: Option<&WebviewWindow>) -> WorkArea {
@@ -157,6 +336,27 @@ pub fn apply_tool_window_style(window: &WebviewWindow) {
     imp::apply_tool_window_style(window);
 }
 
-pub fn apply_dwm_appearance(window: &WebviewWindow, is_dark: bool, enable_acrylic: bool) {
-    imp::apply_dwm_appearance(window, is_dark, enable_acrylic);
+pub fn apply_dwm_appearance(
+    window: &WebviewWindow,
+    is_dark: bool,
+    enable_acrylic: bool,
+    rounded_corners: bool,
+) {
+    imp::apply_dwm_appearance(window, is_dark, enable_acrylic, rounded_corners);
+}
+
+pub fn set_window_pos_xy(window: &WebviewWindow, x: i32, y: i32) {
+    imp::set_window_pos_xy(window, x, y);
+}
+
+pub fn get_foreground_process_name() -> Option<String> {
+    imp::get_foreground_process_name()
+}
+
+pub fn is_fullscreen_active() -> bool {
+    imp::is_fullscreen_active()
+}
+
+pub fn is_desktop_foreground() -> bool {
+    imp::is_desktop_foreground()
 }

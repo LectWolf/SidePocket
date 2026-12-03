@@ -1,18 +1,28 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
+  AlertTriangle,
+  Archive,
   Database,
+  Download,
   Eye,
   FolderCog,
   Palette,
+  Plus,
   Power,
   Puzzle,
+  RotateCcw,
   ShieldCheck,
   Sliders,
+  Upload,
+  X,
 } from 'lucide-vue-next'
 import SidePocketMark from '@/components/common/SidePocketMark.vue'
 import SpButton from '@/components/ui/SpButton.vue'
+import SpHotkeyRecorder from '@/components/ui/SpHotkeyRecorder.vue'
+import SpInput from '@/components/ui/SpInput.vue'
 import SpModal from '@/components/ui/SpModal.vue'
+import SpRecoveryModal from '@/components/ui/SpRecoveryModal.vue'
 import SpScrollArea from '@/components/ui/SpScrollArea.vue'
 import SpSegmented from '@/components/ui/SpSegmented.vue'
 import SpSelect, { type SelectOption } from '@/components/ui/SpSelect.vue'
@@ -20,8 +30,9 @@ import SpSwitch from '@/components/ui/SpSwitch.vue'
 import SpToastHost from '@/components/ui/SpToastHost.vue'
 import SpWindowBar from '@/components/ui/SpWindowBar.vue'
 import { useToast } from '@/composables/useToast'
+import { ipc } from '@/services/ipc'
 import { useAppStore } from '@/stores/app'
-import type { DockSide, ThemeMode, VisibilityPolicy } from '@/types/app'
+import type { BackupSummary, DockSide, ThemeMode, VisibilityPolicy } from '@/types/app'
 
 type SectionId = 'general' | 'appearance' | 'display' | 'storage' | 'plugins'
 
@@ -30,6 +41,10 @@ const toast = useToast()
 
 const activeSection = ref<SectionId>('general')
 const exitConfirmVisible = ref(false)
+const processInput = ref('')
+const backups = ref<BackupSummary[]>([])
+const backupBusy = ref(false)
+const restoreTarget = ref<BackupSummary | null>(null)
 
 const navItems: { id: SectionId; label: string; icon: unknown }[] = [
   { id: 'general', label: '常规与启动', icon: Sliders },
@@ -78,22 +93,133 @@ const currentSectionTitle = computed(
   () => navItems.find((n) => n.id === activeSection.value)?.label ?? '',
 )
 
-function onStartupToggle(val: boolean) {
-  void store.setLaunchOnStartup(val)
-  toast.show(
-    val
-      ? '已记录开机自启偏好（将在 Phase 2 写入系统启动项）'
-      : '已关闭开机自启',
-  )
+function formatBackupTime(ms: number) {
+  return new Date(ms).toLocaleString('zh-CN', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  })
+}
+
+async function refreshBackups() {
+  backups.value = await ipc.listBackups()
+}
+
+async function onStartupToggle(val: boolean) {
+  try {
+    await store.setLaunchOnStartup(val)
+    toast.show(val ? '已开启 Windows 开机自启' : '已关闭开机自启', 'success')
+  } catch (err) {
+    toast.show(String(err), 'danger')
+  }
+}
+
+async function onShortcutChange(shortcut: string) {
+  try {
+    await store.setGlobalShortcut(shortcut)
+    toast.show(`全局快捷键已更新为 ${shortcut}`, 'success')
+  } catch (err) {
+    toast.show(String(err), 'danger')
+  }
 }
 
 function onVisibilityChange(policy: VisibilityPolicy) {
   void store.setVisibilityPolicy(policy)
-  toast.show('显示策略已更新（全屏与桌面引擎将于 Phase 2 接入）')
+  toast.show('显示避让策略已实时生效')
 }
 
-onMounted(() => {
-  void store.init()
+async function addExcludedProcess() {
+  const raw = processInput.value.trim().toLowerCase()
+  if (!raw) return
+  const normalized = raw.endsWith('.exe') ? raw : `${raw}.exe`
+  if (store.state.excludedProcesses.includes(normalized)) {
+    toast.show(`${normalized} 已在黑名单中`)
+    return
+  }
+  await store.setExcludedProcesses([...store.state.excludedProcesses, normalized])
+  processInput.value = ''
+  toast.show(`已添加避让进程 ${normalized}`)
+}
+
+async function removeExcludedProcess(proc: string) {
+  await store.setExcludedProcesses(
+    store.state.excludedProcesses.filter((p) => p !== proc),
+  )
+}
+
+async function handleCreateBackup() {
+  backupBusy.value = true
+  try {
+    await ipc.createBackup()
+    await refreshBackups()
+    toast.show('已创建新的 SHA-256 校验存档', 'success')
+  } catch (err) {
+    toast.show(String(err), 'danger')
+  } finally {
+    backupBusy.value = false
+  }
+}
+
+async function confirmRestoreBackup(backupId: string) {
+  backupBusy.value = true
+  try {
+    await store.restoreBackup(backupId)
+    restoreTarget.value = null
+    await refreshBackups()
+    toast.show('配置已成功恢复', 'success')
+  } catch (err) {
+    toast.show(String(err), 'danger')
+  } finally {
+    backupBusy.value = false
+  }
+}
+
+async function handleDismissRecovery() {
+  backupBusy.value = true
+  try {
+    await store.dismissRecovery()
+    await refreshBackups()
+    toast.show('已使用默认配置重建并更新校验清单')
+  } finally {
+    backupBusy.value = false
+  }
+}
+
+async function handleExportBackup() {
+  try {
+    const savedPath = await ipc.exportBackupDialog()
+    if (savedPath) {
+      toast.show('备份文件已导出', 'success')
+    }
+  } catch (err) {
+    toast.show(String(err), 'danger')
+  }
+}
+
+async function handleImportBackup() {
+  try {
+    const snap = await ipc.importBackupDialog()
+    if (snap) {
+      await refreshBackups()
+      toast.show('已从外部备份包导入并生效', 'success')
+    }
+  } catch (err) {
+    toast.show(String(err), 'danger')
+  }
+}
+
+watch(activeSection, (sec) => {
+  if (sec === 'storage') {
+    void refreshBackups()
+  }
+})
+
+onMounted(async () => {
+  await store.init()
+  await refreshBackups()
 })
 
 onBeforeUnmount(() => {
@@ -118,7 +244,7 @@ onBeforeUnmount(() => {
               v-for="item in navItems"
               :key="item.id"
               type="button"
-              class="flex w-full items-center gap-2.5 rounded-[9px] px-3 py-2 text-left text-[13px] font-medium transition-all cursor-pointer"
+              class="flex w-full items-center gap-2.5 rounded-[var(--sp-radius-control)] px-3 py-2 text-left text-[13px] font-medium transition-all cursor-pointer"
               :class="
                 activeSection === item.id
                   ? 'bg-[var(--sp-accent-soft)] text-[var(--sp-accent-text)]'
@@ -151,13 +277,13 @@ onBeforeUnmount(() => {
                 {{ currentSectionTitle }}
               </h1>
               <p class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
-                无系统托盘设计 · 所有外观与停靠修改实时同步至全部窗口
+                无系统托盘设计 · 所有变更自动原子写盘并实时同步至全部窗口
               </p>
             </div>
 
             <!-- 常规与启动 -->
             <template v-if="activeSection === 'general'">
-              <div class="sp-glass-card divide-y divide-[var(--sp-card-border)] rounded-xl">
+              <div class="sp-glass-card divide-y divide-[var(--sp-card-border)] rounded-[var(--sp-radius-card)]">
                 <div class="flex items-center justify-between gap-4 p-4">
                   <div>
                     <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
@@ -176,10 +302,25 @@ onBeforeUnmount(() => {
                 <div class="flex items-center justify-between gap-4 p-4">
                   <div>
                     <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
+                      全局唤出快捷键
+                    </div>
+                    <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
+                      在任意窗口或隐藏胶囊状态下随时展开/收起侧栏
+                    </div>
+                  </div>
+                  <SpHotkeyRecorder
+                    :model-value="store.state.globalShortcut"
+                    @update:model-value="onShortcutChange"
+                  />
+                </div>
+
+                <div class="flex items-center justify-between gap-4 p-4">
+                  <div>
+                    <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
                       单实例唤醒保护
                     </div>
                     <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
-                      再次打开 SidePocket 程序时自动唤出侧栏抽屉，防止无托盘失联
+                      再次运行程序自动唤出侧栏抽屉，配合全局热键彻底避免无托盘失联
                     </div>
                   </div>
                   <span class="rounded-full bg-[var(--sp-success-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--sp-success)]">
@@ -188,24 +329,24 @@ onBeforeUnmount(() => {
                 </div>
               </div>
 
-              <div class="sp-glass-card flex items-center justify-between gap-4 rounded-xl p-4">
+              <div class="sp-glass-card flex items-center justify-between gap-4 rounded-[var(--sp-radius-card)] p-4">
                 <div>
                   <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
-                    测试侧栏抽屉
+                    立即预览侧栏
                   </div>
                   <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
-                    立即在屏幕边缘滑出 SidePocket 侧栏主界面
+                    从屏幕边缘滑出 SidePocket 侧栏主界面
                   </div>
                 </div>
                 <SpButton variant="primary" size="sm" @click="store.openDrawer()">
-                  立即展开侧栏
+                  展开侧栏
                 </SpButton>
               </div>
             </template>
 
             <!-- 外观与主题 -->
             <template v-else-if="activeSection === 'appearance'">
-              <div class="sp-glass-card divide-y divide-[var(--sp-card-border)] rounded-xl">
+              <div class="sp-glass-card divide-y divide-[var(--sp-card-border)] rounded-[var(--sp-radius-card)]">
                 <div class="flex items-center justify-between gap-4 p-4">
                   <div>
                     <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
@@ -242,7 +383,7 @@ onBeforeUnmount(() => {
 
             <!-- 显示与停靠 -->
             <template v-else-if="activeSection === 'display'">
-              <div class="sp-glass-card divide-y divide-[var(--sp-card-border)] rounded-xl">
+              <div class="sp-glass-card divide-y divide-[var(--sp-card-border)] rounded-[var(--sp-radius-card)]">
                 <div class="flex items-center justify-between gap-4 p-4">
                   <div>
                     <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
@@ -262,10 +403,10 @@ onBeforeUnmount(() => {
                 <div class="flex items-center justify-between gap-4 p-4">
                   <div>
                     <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
-                      鼠标悬停自动展开
+                      鼠标悬停自动滑出侧栏
                     </div>
                     <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
-                      鼠标停留在悬浮胶囊上 200ms 自动展开侧栏
+                      鼠标放到悬浮胶囊上 120ms 自动平滑滑出侧栏
                     </div>
                   </div>
                   <SpSwitch
@@ -280,7 +421,7 @@ onBeforeUnmount(() => {
                       胶囊显示避让策略
                     </div>
                     <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
-                      控制胶囊在全屏游戏、视频或工作窗口前的显示时机
+                      实时监测全屏应用、桌面状态与进程黑名单，避免胶囊遮挡前景窗口
                     </div>
                   </div>
                   <SpSelect
@@ -290,58 +431,200 @@ onBeforeUnmount(() => {
                   />
                 </div>
               </div>
+
+              <!-- 进程避让黑名单 -->
+              <div class="sp-glass-card space-y-3 rounded-[var(--sp-radius-card)] p-4">
+                <div>
+                  <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
+                    应用避让黑名单
+                  </div>
+                  <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
+                    当以下进程位于前台窗口时自动隐藏悬浮胶囊（输入进程名，如 vlc.exe）
+                  </div>
+                </div>
+
+                <div class="flex items-center gap-2">
+                  <SpInput
+                    v-model="processInput"
+                    placeholder="输入进程名（如 obs64.exe 或 game.exe）..."
+                    @keydown.enter="addExcludedProcess"
+                  />
+                  <SpButton variant="secondary" size="sm" @click="addExcludedProcess">
+                    <Plus class="h-3.5 w-3.5" />
+                    <span>添加</span>
+                  </SpButton>
+                </div>
+
+                <div v-if="store.state.excludedProcesses.length > 0" class="flex flex-wrap gap-1.5">
+                  <span
+                    v-for="proc in store.state.excludedProcesses"
+                    :key="proc"
+                    class="inline-flex items-center gap-1.5 rounded-full border border-[var(--sp-card-border)] bg-[var(--sp-surface-subtle)] px-2.5 py-1 text-xs text-[var(--sp-text-primary)]"
+                  >
+                    <span>{{ proc }}</span>
+                    <button
+                      type="button"
+                      aria-label="移除进程"
+                      class="rounded-full text-[var(--sp-text-muted)] hover:text-[var(--sp-danger)] cursor-pointer"
+                      @click="removeExcludedProcess(proc)"
+                    >
+                      <X class="h-3 w-3" />
+                    </button>
+                  </span>
+                </div>
+                <p v-else class="text-[11px] text-[var(--sp-text-muted)]">
+                  暂无黑名单进程
+                </p>
+              </div>
             </template>
 
             <!-- 空间与存档 -->
             <template v-else-if="activeSection === 'storage'">
-              <div class="sp-glass-card space-y-3 rounded-xl p-4">
+              <!-- 健康校验状态卡片 -->
+              <div class="sp-glass-card flex items-center justify-between gap-4 rounded-[var(--sp-radius-card)] p-4">
                 <div class="flex items-start gap-3">
-                  <FolderCog class="mt-0.5 h-4 w-4 shrink-0 text-[var(--sp-accent)]" />
+                  <AlertTriangle
+                    v-if="store.state.recovery.hasIssues"
+                    class="mt-0.5 h-4 w-4 shrink-0 text-[var(--sp-danger)]"
+                  />
+                  <ShieldCheck
+                    v-else
+                    class="mt-0.5 h-4 w-4 shrink-0 text-[var(--sp-success)]"
+                  />
                   <div>
                     <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
-                      真实本地空间托管（Vault）
+                      {{
+                        store.state.recovery.hasIssues
+                          ? '检测到配置校验异常'
+                          : '数据完整性正常 · SHA-256 已校验'
+                      }}
                     </div>
-                    <p class="mt-1 text-xs leading-relaxed text-[var(--sp-text-secondary)]">
-                      默认目录为 <code class="rounded bg-[var(--sp-surface-subtle)] px-1.5 py-0.5">%USERPROFILE%\SidePocket\Vault</code>。拖入普通文件将移动/复制到该真实目录，拖入程序目录下的 .exe 将自动转为 .lnk 快捷方式以防破坏原程序。（Phase 3 启用）
-                    </p>
+                    <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
+                      原子写入保护 + 自动保留最近 10 份滚动快照，损坏绝不静默丢失
+                    </div>
+                  </div>
+                </div>
+
+                <div class="flex shrink-0 items-center gap-2">
+                  <SpButton
+                    size="sm"
+                    variant="primary"
+                    :disabled="backupBusy"
+                    @click="handleCreateBackup"
+                  >
+                    <Archive class="h-3.5 w-3.5" />
+                    <span>立即存档</span>
+                  </SpButton>
+                </div>
+              </div>
+
+              <!-- 导入导出 & Vault 路径 -->
+              <div class="sp-glass-card divide-y divide-[var(--sp-card-border)] rounded-[var(--sp-radius-card)]">
+                <div class="flex items-center justify-between gap-4 p-4">
+                  <div class="min-w-0">
+                    <div class="flex items-center gap-2 text-[13px] font-medium text-[var(--sp-text-primary)]">
+                      <FolderCog class="h-4 w-4 text-[var(--sp-accent)]" />
+                      <span>本地托管空间路径（Vault）</span>
+                    </div>
+                    <div class="mt-1 truncate text-xs text-[var(--sp-text-muted)]">
+                      {{ store.state.vaultPath }}（Phase 3 启用真实文件拖入归档）
+                    </div>
+                  </div>
+                </div>
+
+                <div class="flex items-center justify-between gap-4 p-4">
+                  <div>
+                    <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
+                      手动导出与导入备份包
+                    </div>
+                    <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
+                      导出包含完整设置、空间卡片与 SHA-256 签名的 `.spbackup.json` 文件
+                    </div>
+                  </div>
+                  <div class="flex items-center gap-2">
+                    <SpButton size="sm" variant="secondary" @click="handleExportBackup">
+                      <Download class="h-3.5 w-3.5" />
+                      <span>导出备份</span>
+                    </SpButton>
+                    <SpButton size="sm" variant="secondary" @click="handleImportBackup">
+                      <Upload class="h-3.5 w-3.5" />
+                      <span>导入恢复</span>
+                    </SpButton>
                   </div>
                 </div>
               </div>
 
-              <div class="sp-glass-card space-y-3 rounded-xl p-4">
-                <div class="flex items-start gap-3">
-                  <ShieldCheck class="mt-0.5 h-4 w-4 shrink-0 text-[var(--sp-success)]" />
-                  <div>
-                    <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
-                      四层数据防丢失存档引擎
+              <!-- 滚动历史快照列表 -->
+              <div class="sp-glass-card space-y-2.5 rounded-[var(--sp-radius-card)] p-4">
+                <div class="flex items-center justify-between">
+                  <span class="text-[13px] font-medium text-[var(--sp-text-primary)]">
+                    滚动存档快照（{{ backups.length }} / 10）
+                  </span>
+                  <span class="text-[11px] text-[var(--sp-text-muted)]">
+                    每次卡片变动或手动创建自动校验归档
+                  </span>
+                </div>
+
+                <div v-if="backups.length > 0" class="space-y-1.5">
+                  <div
+                    v-for="b in backups"
+                    :key="b.id"
+                    class="flex items-center justify-between rounded-[var(--sp-radius-control)] bg-[var(--sp-surface-subtle)] px-3 py-2"
+                  >
+                    <div class="min-w-0">
+                      <div class="flex items-center gap-2 text-xs font-medium text-[var(--sp-text-primary)]">
+                        <span>{{ formatBackupTime(b.createdAtMs) }}</span>
+                        <span class="rounded bg-[var(--sp-surface-subtle-hover)] px-1.5 py-[1px] text-[10px] text-[var(--sp-text-secondary)]">
+                          {{ b.reason }}
+                        </span>
+                        <span
+                          v-if="!b.valid"
+                          class="rounded bg-[var(--sp-danger-soft)] px-1.5 py-[1px] text-[10px] text-[var(--sp-danger)]"
+                        >
+                          校验失败
+                        </span>
+                      </div>
+                      <div class="mt-0.5 text-[11px] text-[var(--sp-text-muted)]">
+                        包含 {{ b.cardCount }} 张卡片配置
+                      </div>
                     </div>
-                    <p class="mt-1 text-xs leading-relaxed text-[var(--sp-text-secondary)]">
-                      包含原子写盘、10 份滚动 SHA-256 校验快照、启动异常恢复提示向导与手动完整备份导出。（Phase 2 启用）
-                    </p>
+
+                    <SpButton
+                      size="sm"
+                      variant="ghost"
+                      :disabled="!b.valid || backupBusy"
+                      @click="restoreTarget = b"
+                    >
+                      <RotateCcw class="h-3.5 w-3.5" />
+                      <span>恢复</span>
+                    </SpButton>
                   </div>
                 </div>
+                <p v-else class="text-xs text-[var(--sp-text-muted)]">
+                  暂无历史快照
+                </p>
               </div>
             </template>
 
             <!-- 插件管理 -->
             <template v-else-if="activeSection === 'plugins'">
-              <div class="sp-glass-card space-y-3 rounded-xl p-4">
+              <div class="sp-glass-card space-y-3 rounded-[var(--sp-radius-card)] p-4">
                 <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
                   统一卡片插件引擎
                 </div>
                 <p class="text-xs leading-relaxed text-[var(--sp-text-secondary)]">
-                  内置核心卡片（托管分组、文件夹映射、最近使用）与本地 plugins 目录下的外部插件共用同一套生命周期与主题感知 SDK。Phase 4 将开放导入外部插件与内置倒计时、语音备忘示例卡片。
+                  内置核心卡片与外部 plugins 目录插件共用同一套生命周期与主题感知 SDK。在侧栏点击「添加卡片」即可直接实例化任意已注册卡片；Phase 4 将开放导入外部 JS/CSS 插件及「倒计时」「语音备忘」示例插件。
                 </p>
                 <div class="grid grid-cols-3 gap-2 pt-1">
-                  <div class="rounded-lg bg-[var(--sp-surface-subtle)] p-2.5">
+                  <div class="rounded-[var(--sp-radius-control)] bg-[var(--sp-surface-subtle)] p-2.5">
                     <div class="text-xs font-medium text-[var(--sp-text-primary)]">core.pocket-group</div>
                     <div class="mt-0.5 text-[11px] text-[var(--sp-text-muted)]">托管空间分组</div>
                   </div>
-                  <div class="rounded-lg bg-[var(--sp-surface-subtle)] p-2.5">
+                  <div class="rounded-[var(--sp-radius-control)] bg-[var(--sp-surface-subtle)] p-2.5">
                     <div class="text-xs font-medium text-[var(--sp-text-primary)]">core.folder-mirror</div>
                     <div class="mt-0.5 text-[11px] text-[var(--sp-text-muted)]">外部文件夹映射</div>
                   </div>
-                  <div class="rounded-lg bg-[var(--sp-surface-subtle)] p-2.5">
+                  <div class="rounded-[var(--sp-radius-control)] bg-[var(--sp-surface-subtle)] p-2.5">
                     <div class="text-xs font-medium text-[var(--sp-text-primary)]">core.recent</div>
                     <div class="mt-0.5 text-[11px] text-[var(--sp-text-muted)]">最近使用记录</div>
                   </div>
@@ -353,22 +636,48 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- 自定义退出确认弹窗（非原生 confirm） -->
+    <!-- 自定义恢复指定快照确认弹窗 -->
     <SpModal
-      :visible="exitConfirmVisible"
-      title="退出 SidePocket？"
-      description="退出后悬浮胶囊和侧栏快捷键将暂停响应，你可以随时通过桌面或开始菜单重新启动。"
-      @close="exitConfirmVisible = false"
+      :visible="restoreTarget !== null"
+      title="恢复历史存档？"
+      :description="
+        restoreTarget
+          ? `将把全部设置与侧栏卡片恢复到 ${formatBackupTime(restoreTarget.createdAtMs)}（包含 ${restoreTarget.cardCount} 张卡片）。`
+          : ''
+      "
+      @close="restoreTarget = null"
     >
       <template #footer>
-        <SpButton variant="ghost" @click="exitConfirmVisible = false">
-          取消
-        </SpButton>
-        <SpButton variant="danger" @click="store.exitApp()">
-          确认退出
+        <SpButton variant="ghost" @click="restoreTarget = null">取消</SpButton>
+        <SpButton
+          variant="primary"
+          :disabled="backupBusy || !restoreTarget"
+          @click="restoreTarget && confirmRestoreBackup(restoreTarget.id)"
+        >
+          确认恢复
         </SpButton>
       </template>
     </SpModal>
+
+    <!-- 自定义退出确认弹窗 -->
+    <SpModal
+      :visible="exitConfirmVisible"
+      title="退出 SidePocket？"
+      description="退出后悬浮胶囊和全局快捷键将暂停响应，你可以随时通过桌面或开始菜单重新启动。"
+      @close="exitConfirmVisible = false"
+    >
+      <template #footer>
+        <SpButton variant="ghost" @click="exitConfirmVisible = false">取消</SpButton>
+        <SpButton variant="danger" @click="store.exitApp()">确认退出</SpButton>
+      </template>
+    </SpModal>
+
+    <SpRecoveryModal
+      :report="store.state.recovery"
+      :busy="backupBusy"
+      @restore="confirmRestoreBackup"
+      @dismiss="handleDismissRecovery"
+    />
 
     <SpToastHost />
   </div>
