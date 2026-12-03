@@ -246,7 +246,6 @@ let pendingCard: CardInstance | null = null
 let dragStartX = 0
 let dragStartY = 0
 let cardGhostOffsetY = 0
-let didDragMove = false
 
 function setCardRef(cardId: string, el: unknown) {
   if (el instanceof HTMLElement) {
@@ -1127,7 +1126,6 @@ function onCardHeaderPointerDown(e: PointerEvent, card: CardInstance) {
   pendingCard = card
   dragStartX = e.clientX
   dragStartY = e.clientY
-  didDragMove = false
   window.clearTimeout(dragArmTimer)
   dragArmTimer = window.setTimeout(() => {
     if (!pendingCard) return
@@ -1204,7 +1202,6 @@ function onGlobalPointerMove(e: PointerEvent) {
   const activeId = draggingCardId.value
   const currentIds = previewOrderIds.value
   if (!activeId || !currentIds) return
-  didDragMove = true
 
   if (cardGhost.value) {
     cardGhost.value = {
@@ -1262,7 +1259,6 @@ async function onGlobalPointerUp() {
   }
 
   window.clearTimeout(dragArmTimer)
-  const clickedCard = pendingCard
   const draggedId = draggingCardId.value
   const finalOrder = previewOrderIds.value
 
@@ -1286,9 +1282,6 @@ async function onGlobalPointerUp() {
   }
 
   previewOrderIds.value = null
-  if (clickedCard && !didDragMove) {
-    await store.updateCard(clickedCard.id, { collapsed: !clickedCard.collapsed })
-  }
 }
 
 function togglePin() {
@@ -1678,26 +1671,24 @@ onBeforeUnmount(() => {
               }}
             </div>
 
-            <!-- 极简卡片头部：子目录返回按钮集成在标题栏，不占内容区域 -->
+            <!-- 极简卡片头部：仅点击左侧箭头折叠，右侧放置子目录返回上一级 -->
             <div
               class="flex items-center justify-between gap-2 touch-none"
               :class="draggingCardId === card.id ? 'cursor-grabbing' : 'cursor-grab'"
               @pointerdown="onCardHeaderPointerDown($event, card)"
             >
               <div class="flex min-w-0 items-center gap-1.5">
-                <ChevronDown
-                  class="h-3.5 w-3.5 shrink-0 text-[var(--sp-text-muted)] transition-transform duration-150"
-                  :class="card.collapsed ? '-rotate-90' : ''"
-                />
                 <button
-                  v-if="cardSubPaths[card.id]"
                   type="button"
-                  aria-label="返回上级目录"
-                  class="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-[var(--sp-surface-subtle)] text-[var(--sp-accent-text)] transition-colors hover:bg-[var(--sp-accent-soft)] cursor-pointer"
+                  :aria-label="card.collapsed ? '展开卡片' : '收起卡片'"
+                  class="flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-[var(--sp-text-muted)] transition-colors hover:bg-[var(--sp-surface-subtle-hover)] hover:text-[var(--sp-text-primary)] cursor-pointer"
                   @pointerdown.stop
-                  @click.stop="navigateUp(card)"
+                  @click.stop="store.updateCard(card.id, { collapsed: !card.collapsed })"
                 >
-                  <ArrowLeft class="h-3 w-3" />
+                  <ChevronDown
+                    class="h-3.5 w-3.5 transition-transform duration-150"
+                    :class="card.collapsed ? '-rotate-90' : ''"
+                  />
                 </button>
                 <button
                   v-if="cardSubPaths[card.id]"
@@ -1721,6 +1712,18 @@ onBeforeUnmount(() => {
                   </span>
                 </template>
               </div>
+
+              <button
+                v-if="cardSubPaths[card.id]"
+                type="button"
+                aria-label="返回上级目录"
+                class="inline-flex h-5 shrink-0 items-center gap-1 rounded-md bg-[var(--sp-surface-subtle)] px-1.5 text-[10.5px] font-medium text-[var(--sp-accent-text)] transition-colors hover:bg-[var(--sp-accent-soft)] cursor-pointer"
+                @pointerdown.stop
+                @click.stop="navigateUp(card)"
+              >
+                <ArrowLeft class="h-3 w-3" />
+                <span>返回</span>
+              </button>
             </div>
 
             <!-- 卡片内容 -->
