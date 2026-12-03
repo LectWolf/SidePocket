@@ -52,7 +52,7 @@ jobs:
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
         with:
-          version: 10
+          version: 11
 
       - name: Setup Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -187,27 +187,25 @@ jobs:
           $sha = "${{ steps.meta.outputs.short_sha }}"
           $customNotes = "${{ inputs.notes }}".Trim()
 
+          $bt = [char]96
           $body = if ($customNotes) {
-            "$customNotes`n`n### 文件校验 (SHA-256)`n- ``$setupName``: ``$setupSha```n- ``$zipName``: ``$zipSha``"
+            "$customNotes`n`n### 文件校验 (SHA-256)`n- $bt$setupName${bt}: $bt$setupSha$bt`n- $bt$zipName${bt}: $bt$zipSha$bt"
           } else {
             $kindLabel = if ($isPre) { "开发预览版 ($sha)" } else { "正式稳定版" }
-            "## SidePocket v$ver ($kindLabel)`n`n### 文件校验 (SHA-256)`n- ``$setupName``: ``$setupSha```n- ``$zipName``: ``$zipSha``"
+            "## SidePocket v$ver ($kindLabel)`n`n### 文件校验 (SHA-256)`n- $bt$setupName${bt}: $bt$setupSha$bt`n- $bt$zipName${bt}: $bt$zipSha$bt"
           }
 
           $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
           Set-Content -Path $notesFile -Value $body -Encoding utf8
 
           if ($tag -eq "preview") {
-            # 确保滚动预览标签永远指向最新构建 commit
+            $ErrorActionPreference = "Continue"
             git push origin ":refs/tags/preview" 2>$null
-            $exists = $true
-            try { gh release view preview --repo ${{ github.repository }} *> $null } catch { $exists = $false }
-            if ($exists) {
-              gh release delete preview --repo ${{ github.repository }} --yes
-            }
+            gh release delete preview --repo ${{ github.repository }} --yes 2>$null
+            $ErrorActionPreference = "Stop"
           }
 
-          $args = @(
+          $ghArgs = @(
             "release", "create", $tag,
             "release-artifacts\$setupName",
             "release-artifacts\$zipName",
@@ -215,9 +213,9 @@ jobs:
             "--title", "SidePocket v$ver",
             "--notes-file", $notesFile
           )
-          if ($isPre) { $args += "--prerelease" }
+          if ($isPre) { $ghArgs += "--prerelease" }
 
-          gh @args
+          gh @ghArgs
 
       - name: Update update.json on main and purge jsDelivr CDN cache
         shell: pwsh
@@ -237,8 +235,7 @@ jobs:
           $baseDl = "https://github.com/${{ github.repository }}/releases/download/$tag"
 
           git fetch origin main
-          git checkout main
-          git pull --ff-only origin main
+          git checkout -B main origin/main
 
           $manifest = Get-Content "update.json" -Raw | ConvertFrom-Json
           $entry = [ordered]@{

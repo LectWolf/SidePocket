@@ -174,6 +174,7 @@ pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
     std::cmp::Ordering::Equal
 }
 
+#[cfg(test)]
 pub fn is_newer_version(current: &str, latest: &str) -> bool {
     compare_versions(latest, current) == std::cmp::Ordering::Greater
 }
