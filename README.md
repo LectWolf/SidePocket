@@ -55,7 +55,9 @@
 ### 自制毛玻璃安装器特点
 - 与主程序一致的无边框 Acrylic 亚克力视觉语言，轻巧独立，无冗余捆绑与传统向导广告。
 - 自动识别旧版本安装路径，支持无损覆盖升级并完整保留个人收纳空间与设置数据。
-- 内置完整卸载程序与 Windows “应用与功能”注册，支持按需保留或清理用户配置目录。
+- 内置自卸载能力（`SidePocket.exe --uninstall`），支持分别勾选保留或清理个人配置目录与收纳盒文件。
+
+> **关于 Windows SmartScreen 提示**：在尚未接入代码签名或新版本刚发布时，Windows Defender SmartScreen 可能提示“Windows 已保护你的电脑（发布者未知）”。若已从本仓库 [GitHub Releases](https://github.com/LectWolf/SidePocket/releases) 核对过发布页提供的 `SHA-256` 校验值无误，可点击 **“更多信息” → “仍要运行”** 继续安装；仓库已配置 SignPath 开源代码签名流水线以逐步消除该提示。
 
 ---
 
@@ -141,6 +143,14 @@ pnpm tauri build --no-bundle
 cargo build --release --manifest-path installer/src-tauri/Cargo.toml
 # 安装器输出位于: installer/src-tauri/target/release/sidepocket-setup.exe
 ```
+
+---
+
+## 代码签名与隐私政策
+
+Windows 正式构建版本的免费开源代码签名由 [SignPath.io](https://signpath.io/) 提供，代码签名证书由 [SignPath Foundation](https://signpath.org/) 颁发。相关签名范围、审批流程与隐私边界请参阅 [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)。
+
+> Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). See [Code Signing Policy](CODE_SIGNING_POLICY.md) for details.
 
 ---
 

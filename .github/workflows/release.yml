@@ -114,6 +114,28 @@ jobs:
           "short_sha=$shortSha" >> $env:GITHUB_OUTPUT
           "SIDEPOCKET_BUILD_CHANNEL=$channel" >> $env:GITHUB_ENV
 
+      - name: Check SignPath signing configuration
+        id: sign_cfg
+        shell: pwsh
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          SIGNPATH_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          SIGNPATH_SIGN_PREVIEW: ${{ vars.SIGNPATH_SIGN_PREVIEW }}
+        run: |
+          $channel = "${{ steps.meta.outputs.channel }}"
+          $hasCreds = (-not [string]::IsNullOrWhiteSpace($env:SIGNPATH_API_TOKEN)) -and (-not [string]::IsNullOrWhiteSpace($env:SIGNPATH_ORGANIZATION_ID))
+          $allowChannel = ($channel -eq "stable") -or ($env:SIGNPATH_SIGN_PREVIEW -eq "true")
+          $enabled = if ($hasCreds -and $allowChannel) { "true" } else { "false" }
+          $proj = if ([string]::IsNullOrWhiteSpace($env:SIGNPATH_PROJECT_SLUG)) { "sidepocket" } else { $env:SIGNPATH_PROJECT_SLUG.Trim() }
+          $policy = if ([string]::IsNullOrWhiteSpace($env:SIGNPATH_SIGNING_POLICY_SLUG)) { "release-signing" } else { $env:SIGNPATH_SIGNING_POLICY_SLUG.Trim() }
+
+          "enabled=$enabled" >> $env:GITHUB_OUTPUT
+          "project_slug=$proj" >> $env:GITHUB_OUTPUT
+          "policy_slug=$policy" >> $env:GITHUB_OUTPUT
+          Write-Host "SignPath code signing enabled=$enabled (channel=$channel, project=$proj, policy=$policy)"
+
       - name: Sync version files when specified
         if: inputs.version != ''
         shell: pwsh
@@ -139,9 +161,69 @@ jobs:
         shell: pwsh
         run: pnpm tauri build --no-bundle
 
+      - name: Upload unsigned SidePocket.exe for SignPath
+        id: upload_unsigned_app
+        if: steps.sign_cfg.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-sidepocket-app
+          path: src-tauri/target/release/sidepocket.exe
+
+      - name: Sign SidePocket.exe via SignPath
+        if: steps.sign_cfg.outputs.enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ steps.sign_cfg.outputs.project_slug }}
+          signing-policy-slug: ${{ steps.sign_cfg.outputs.policy_slug }}
+          github-artifact-id: ${{ steps.upload_unsigned_app.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: './signed-app'
+
+      - name: Replace SidePocket.exe with signed binary
+        if: steps.sign_cfg.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          $signed = Get-ChildItem -Path "./signed-app" -Recurse -Filter "sidepocket.exe" | Select-Object -First 1
+          if (-not $signed) { throw "Signed sidepocket.exe not found in ./signed-app" }
+          Copy-Item $signed.FullName "src-tauri/target/release/sidepocket.exe" -Force
+          $sig = Get-AuthenticodeSignature "src-tauri/target/release/sidepocket.exe"
+          Write-Host "SidePocket.exe signature status: $($sig.Status) ($($sig.SignerCertificate.Subject))"
+
       - name: Build custom glassmorphic Windows installer
         shell: pwsh
         run: cargo build --release --manifest-path installer/src-tauri/Cargo.toml
+
+      - name: Upload unsigned installer for SignPath
+        id: upload_unsigned_setup
+        if: steps.sign_cfg.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-sidepocket-setup
+          path: installer/src-tauri/target/release/sidepocket-setup.exe
+
+      - name: Sign installer via SignPath
+        if: steps.sign_cfg.outputs.enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ steps.sign_cfg.outputs.project_slug }}
+          signing-policy-slug: ${{ steps.sign_cfg.outputs.policy_slug }}
+          github-artifact-id: ${{ steps.upload_unsigned_setup.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: './signed-setup'
+
+      - name: Replace installer with signed binary
+        if: steps.sign_cfg.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          $signed = Get-ChildItem -Path "./signed-setup" -Recurse -Filter "sidepocket-setup.exe" | Select-Object -First 1
+          if (-not $signed) { throw "Signed sidepocket-setup.exe not found in ./signed-setup" }
+          Copy-Item $signed.FullName "installer/src-tauri/target/release/sidepocket-setup.exe" -Force
+          $sig = Get-AuthenticodeSignature "installer/src-tauri/target/release/sidepocket-setup.exe"
+          Write-Host "sidepocket-setup.exe signature status: $($sig.Status) ($($sig.SignerCertificate.Subject))"
 
       - name: Package release assets & compute checksums
         id: pkg
