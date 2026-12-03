@@ -1,0 +1,781 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SidePocket 安装程序</title>
+  <style>
+    :root {
+      --bg-surface: rgba(248, 250, 253, 0.78);
+      --bg-card: rgba(255, 255, 255, 0.74);
+      --bg-card-hover: rgba(255, 255, 255, 0.92);
+      --border: rgba(15, 23, 42, 0.08);
+      --text-primary: #141923;
+      --text-secondary: #5e6778;
+      --text-muted: #8b94a6;
+      --accent: #4b72f5;
+      --accent-hover: #3b63ea;
+      --accent-soft: rgba(75, 114, 245, 0.13);
+      --danger: #dc4545;
+      --danger-hover: #c53737;
+      --success: #16a34a;
+      --switch-off: rgba(15, 23, 42, 0.16);
+      --shadow-card: 0 2px 10px rgba(15, 23, 42, 0.04);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg-surface: rgba(22, 26, 36, 0.76);
+        --bg-card: rgba(34, 39, 54, 0.68);
+        --bg-card-hover: rgba(42, 48, 66, 0.85);
+        --border: rgba(255, 255, 255, 0.09);
+        --text-primary: #eef2fa;
+        --text-secondary: #a2acc0;
+        --text-muted: #707a90;
+        --accent: #5e84ff;
+        --accent-hover: #4e75f5;
+        --accent-soft: rgba(94, 132, 255, 0.18);
+        --danger: #f05a5a;
+        --danger-hover: #de4848;
+        --success: #22c55e;
+        --switch-off: rgba(255, 255, 255, 0.16);
+        --shadow-card: 0 4px 14px rgba(0, 0, 0, 0.25);
+      }
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      user-select: none;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: transparent;
+      font-family: "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI", sans-serif;
+      color: var(--text-primary);
+    }
+
+    .shell {
+      width: 100%;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      position: relative;
+    }
+
+    .titlebar {
+      height: 40px;
+      padding: 0 12px 0 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-shrink: 0;
+    }
+
+    .titlebar-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-secondary);
+    }
+
+    .win-actions {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .win-btn {
+      width: 28px;
+      height: 28px;
+      border: none;
+      border-radius: 8px;
+      background: transparent;
+      color: var(--text-secondary);
+      display: grid;
+      place-items: center;
+      cursor: pointer;
+      transition: background 0.15s ease, color 0.15s ease;
+    }
+
+    .win-btn:hover {
+      background: var(--border);
+      color: var(--text-primary);
+    }
+
+    .win-btn.close:hover {
+      background: rgba(220, 69, 69, 0.88);
+      color: #fff;
+    }
+
+    .content {
+      flex: 1;
+      padding: 4px 24px 20px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      min-height: 0;
+    }
+
+    .hero {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      padding-bottom: 14px;
+    }
+
+    .hero-brand {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+
+    .hero-title-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .hero-title {
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+
+    .badge {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+
+    .hero-desc {
+      margin-top: 3px;
+      font-size: 12.5px;
+      color: var(--text-secondary);
+    }
+
+    .mode-switch-link {
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text-secondary);
+      font-size: 11.5px;
+      font-weight: 500;
+      padding: 6px 10px;
+      border-radius: 8px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+      white-space: nowrap;
+    }
+
+    .mode-switch-link:hover {
+      color: var(--danger);
+      border-color: rgba(220, 69, 69, 0.3);
+      background: rgba(220, 69, 69, 0.08);
+    }
+
+    .card-group {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .panel {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 14px;
+      box-shadow: var(--shadow-card);
+    }
+
+    .path-label {
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      margin-bottom: 7px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .path-size {
+      font-weight: 500;
+      color: var(--text-muted);
+    }
+
+    .path-row {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+    }
+
+    .path-input {
+      flex: 1;
+      height: 32px;
+      padding: 0 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: rgba(127, 136, 156, 0.08);
+      color: var(--text-primary);
+      font-size: 12px;
+      font-family: "Cascadia Mono", "Consolas", monospace;
+      outline: none;
+      user-select: text;
+    }
+
+    .path-input:focus {
+      border-color: var(--accent);
+    }
+
+    .btn-ghost {
+      height: 32px;
+      padding: 0 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg-card-hover);
+      color: var(--text-primary);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 0.15s ease;
+      white-space: nowrap;
+    }
+
+    .btn-ghost:hover {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    .toggles {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .toggle-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12.5px;
+    }
+
+    .toggle-meta {
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+    }
+
+    .toggle-sub {
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    .switch {
+      width: 36px;
+      height: 20px;
+      border-radius: 999px;
+      border: none;
+      background: var(--switch-off);
+      position: relative;
+      cursor: pointer;
+      transition: background 0.18s ease;
+      flex-shrink: 0;
+    }
+
+    .switch[aria-checked="true"] {
+      background: var(--accent);
+    }
+
+    .switch.danger[aria-checked="true"] {
+      background: var(--danger);
+    }
+
+    .switch::after {
+      content: "";
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      background: #fff;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+      transition: transform 0.18s ease;
+    }
+
+    .switch[aria-checked="true"]::after {
+      transform: translateX(16px);
+    }
+
+    .footer {
+      padding-top: 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .footer-note {
+      font-size: 11.5px;
+      color: var(--text-muted);
+    }
+
+    .footer-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .btn-primary {
+      height: 36px;
+      padding: 0 22px;
+      border: none;
+      border-radius: 10px;
+      background: var(--accent);
+      color: #fff;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s ease, transform 0.1s ease;
+      box-shadow: 0 4px 12px rgba(75, 114, 245, 0.28);
+    }
+
+    .btn-primary:hover {
+      background: var(--accent-hover);
+    }
+
+    .btn-primary:active {
+      transform: scale(0.98);
+    }
+
+    .btn-primary.danger {
+      background: var(--danger);
+      box-shadow: 0 4px 12px rgba(220, 69, 69, 0.25);
+    }
+
+    .btn-primary.danger:hover {
+      background: var(--danger-hover);
+    }
+
+    .progress-box {
+      padding: 20px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .progress-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 13px;
+      font-weight: 600;
+    }
+
+    .progress-track {
+      width: 100%;
+      height: 8px;
+      border-radius: 999px;
+      background: rgba(127, 136, 156, 0.18);
+      overflow: hidden;
+    }
+
+    .progress-fill {
+      width: 0%;
+      height: 100%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, #4b72f5, #6e94ff);
+      transition: width 0.25s ease;
+    }
+
+    .done-box {
+      padding: 22px 18px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      gap: 10px;
+    }
+
+    .done-icon {
+      width: 46px;
+      height: 46px;
+      border-radius: 14px;
+      background: rgba(22, 163, 74, 0.14);
+      color: var(--success);
+      display: grid;
+      place-items: center;
+    }
+
+    .done-title {
+      font-size: 16px;
+      font-weight: 700;
+    }
+
+    .done-sub {
+      font-size: 12.5px;
+      color: var(--text-secondary);
+      max-width: 360px;
+      line-height: 1.5;
+    }
+
+    .error-banner {
+      margin-top: 8px;
+      padding: 8px 12px;
+      border-radius: 8px;
+      background: rgba(220, 69, 69, 0.12);
+      border: 1px solid rgba(220, 69, 69, 0.25);
+      color: var(--danger);
+      font-size: 12px;
+      line-height: 1.4;
+    }
+
+    .hidden {
+      display: none !important;
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <div class="titlebar" data-tauri-drag-region>
+      <div class="titlebar-left" data-tauri-drag-region>
+        <svg width="16" height="16" viewBox="0 0 28 28" fill="none">
+          <defs>
+            <linearGradient id="sp_t_bg" x1="3" y1="2" x2="25" y2="26" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#6E94FF" />
+              <stop offset="100%" stop-color="#3B82F6" />
+            </linearGradient>
+          </defs>
+          <rect x="2" y="2" width="24" height="24" rx="7.2" fill="url(#sp_t_bg)" />
+          <rect x="7.8" y="6.2" width="12.4" height="8" rx="2.4" fill="#fff" fill-opacity="0.52" />
+          <path d="M6.4 11.4C6.4 10.35 7.25 9.5 8.3 9.5H10.7C11.15 9.5 11.55 9.75 11.82 10.12C12.26 10.72 13.06 11.1 14 11.1C14.94 11.1 15.74 10.72 16.18 10.12C16.45 9.75 16.85 9.5 17.3 9.5H19.7C20.75 9.5 21.6 10.35 21.6 11.4V16.6C21.6 19.69 19.09 22.2 16 22.2H12C8.91 22.2 6.4 19.69 6.4 16.6V11.4Z" fill="#fff" fill-opacity="0.94" />
+        </svg>
+        <span data-tauri-drag-region>SidePocket 安装向导</span>
+      </div>
+      <div class="win-actions">
+        <button class="win-btn" id="btn-minimize" aria-label="最小化">
+          <svg width="12" height="12" viewBox="0 0 12 12"><rect x="2" y="5.5" width="8" height="1.2" rx="0.6" fill="currentColor"/></svg>
+        </button>
+        <button class="win-btn close" id="btn-close" aria-label="关闭">
+          <svg width="12" height="12" viewBox="0 0 12 12"><path d="M2.6 2.6L9.4 9.4M9.4 2.6L2.6 9.4" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <div class="content">
+      <div class="hero">
+        <div class="hero-brand">
+          <svg width="46" height="46" viewBox="0 0 28 28" fill="none">
+            <defs>
+              <linearGradient id="sp_h_bg" x1="3" y1="2" x2="25" y2="26" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#6E94FF" />
+                <stop offset="55%" stop-color="#4B72F5" />
+                <stop offset="100%" stop-color="#3B82F6" />
+              </linearGradient>
+              <linearGradient id="sp_h_card" x1="8" y1="6" x2="20" y2="14" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.65" />
+                <stop offset="100%" stop-color="#DCE8FF" stop-opacity="0.32" />
+              </linearGradient>
+              <linearGradient id="sp_h_front" x1="14" y1="10.5" x2="14" y2="22.5" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.96" />
+                <stop offset="100%" stop-color="#E7EEFF" stop-opacity="0.88" />
+              </linearGradient>
+            </defs>
+            <rect x="2" y="2" width="24" height="24" rx="7.2" fill="url(#sp_h_bg)" />
+            <rect x="2.5" y="2.5" width="23" height="23" rx="6.7" stroke="white" stroke-opacity="0.24" stroke-width="1" />
+            <rect x="7.8" y="6.2" width="12.4" height="8" rx="2.4" fill="url(#sp_h_card)" />
+            <path d="M6.4 11.4C6.4 10.3507 7.25066 9.5 8.3 9.5H10.7C11.15 9.5 11.55 9.75 11.82 10.12C12.26 10.72 13.06 11.1 14 11.1C14.94 11.1 15.74 10.72 16.18 10.12C16.45 9.75 16.85 9.5 17.3 9.5H19.7C20.7493 9.5 21.6 10.3507 21.6 11.4V16.6C21.6 19.6928 19.0928 22.2 16 22.2H12C8.90721 22.2 6.4 19.6928 6.4 16.6V11.4Z" fill="url(#sp_h_front)" />
+            <rect x="11.4" y="14.7" width="5.2" height="1.5" rx="0.75" fill="#4B72F5" fill-opacity="0.55" />
+          </svg>
+          <div>
+            <div class="hero-title-row">
+              <span class="hero-title">SidePocket</span>
+              <span class="badge" id="version-badge">v0.1.0</span>
+            </div>
+            <p class="hero-desc" id="hero-desc">轻盈贴边 · 一键收纳桌面与快捷启动</p>
+          </div>
+        </div>
+        <button class="mode-switch-link hidden" id="btn-switch-uninstall">卸载已安装版本</button>
+      </div>
+
+      <!-- Setup Options View -->
+      <div id="view-setup" class="card-group">
+        <div class="panel">
+          <div class="path-label">
+            <span>安装位置</span>
+            <span class="path-size" id="payload-size">约 12 MB 可用空间</span>
+          </div>
+          <div class="path-row">
+            <input type="text" class="path-input" id="input-dir" />
+            <button class="btn-ghost" id="btn-browse">更改...</button>
+          </div>
+        </div>
+
+        <div class="panel toggles">
+          <div class="toggle-row">
+            <div class="toggle-meta">
+              <span>创建桌面快捷方式</span>
+              <span class="toggle-sub">方便快速打开主程序或召唤侧栏</span>
+            </div>
+            <button class="switch" id="sw-desktop" role="switch" aria-checked="true"></button>
+          </div>
+          <div class="toggle-row">
+            <div class="toggle-meta">
+              <span>添加到开始菜单</span>
+              <span class="toggle-sub">可在 Windows 搜索中直接找到 SidePocket</span>
+            </div>
+            <button class="switch" id="sw-startmenu" role="switch" aria-checked="true"></button>
+          </div>
+          <div class="toggle-row">
+            <div class="toggle-meta">
+              <span>开机自动启动</span>
+              <span class="toggle-sub">登录桌面后自动在屏幕边缘待命</span>
+            </div>
+            <button class="switch" id="sw-autostart" role="switch" aria-checked="true"></button>
+          </div>
+        </div>
+
+        <div class="error-banner hidden" id="setup-error"></div>
+
+        <div class="footer">
+          <span class="footer-note" id="setup-note">MIT 开源软件 · 仅写入当前用户目录</span>
+          <div class="footer-actions">
+            <button class="btn-primary" id="btn-install">立即安装</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Uninstall View -->
+      <div id="view-uninstall" class="card-group hidden">
+        <div class="panel">
+          <div class="path-label">
+            <span>当前安装目录</span>
+          </div>
+          <div class="path-row">
+            <input type="text" class="path-input" id="uninstall-dir" readonly />
+          </div>
+        </div>
+
+        <div class="panel toggles">
+          <div class="toggle-row">
+            <div class="toggle-meta">
+              <span>同时清理个人空间与设置数据</span>
+              <span class="toggle-sub">删除收纳空间分组、常用记录和扩展配置（不可恢复）</span>
+            </div>
+            <button class="switch danger" id="sw-remove-data" role="switch" aria-checked="false"></button>
+          </div>
+        </div>
+
+        <div class="error-banner hidden" id="uninstall-error"></div>
+
+        <div class="footer">
+          <span class="footer-note">将移除主程序、快捷方式及系统卸载项</span>
+          <div class="footer-actions">
+            <button class="btn-ghost hidden" id="btn-back-install">返回安装</button>
+            <button class="btn-primary danger" id="btn-uninstall">确认卸载</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Progress View -->
+      <div id="view-progress" class="panel progress-box hidden">
+        <div class="progress-header">
+          <span id="progress-label">正在准备...</span>
+          <span id="progress-pct">0%</span>
+        </div>
+        <div class="progress-track">
+          <div class="progress-fill" id="progress-fill"></div>
+        </div>
+        <div class="footer-note">请稍候，正在写入文件与注册快捷方式</div>
+      </div>
+
+      <!-- Done View -->
+      <div id="view-done" class="panel done-box hidden">
+        <div class="done-icon">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+            <path d="M5 13l4 4L19 7" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </div>
+        <div class="done-title" id="done-title">SidePocket 已安装就绪</div>
+        <div class="done-sub" id="done-sub">按 Ctrl + Space 可随时唤起中心启动台，或将鼠标移至屏幕侧边胶囊呼出抽屉。</div>
+        <div class="footer-actions" style="margin-top: 8px;">
+          <button class="btn-ghost" id="btn-done-close">完成退出</button>
+          <button class="btn-primary" id="btn-launch-now">立即启动 SidePocket</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const invoke = window.__TAURI__.core.invoke;
+    const listen = window.__TAURI__.event.listen;
+
+    const state = {
+      mode: "install",
+      installedDir: null,
+      resultExePath: "",
+      uninstallTargetDir: "",
+      desktopShortcut: true,
+      startMenuShortcut: true,
+      autoStart: true,
+      removeUserData: false,
+    };
+
+    const $ = (id) => document.getElementById(id);
+
+    function showView(viewId) {
+      for (const id of ["view-setup", "view-uninstall", "view-progress", "view-done"]) {
+        $(id).classList.toggle("hidden", id !== viewId);
+      }
+    }
+
+    function bindSwitch(el, getVal, setVal) {
+      el.addEventListener("click", () => {
+        const next = !getVal();
+        setVal(next);
+        el.setAttribute("aria-checked", String(next));
+      });
+    }
+
+    bindSwitch($("sw-desktop"), () => state.desktopShortcut, (v) => (state.desktopShortcut = v));
+    bindSwitch($("sw-startmenu"), () => state.startMenuShortcut, (v) => (state.startMenuShortcut = v));
+    bindSwitch($("sw-autostart"), () => state.autoStart, (v) => (state.autoStart = v));
+    bindSwitch($("sw-remove-data"), () => state.removeUserData, (v) => (state.removeUserData = v));
+
+    $("btn-minimize").addEventListener("click", () => invoke("minimize_window"));
+    $("btn-close").addEventListener("click", () => {
+      if (state.mode === "uninstalled") {
+        invoke("finish_uninstall_and_exit", { installDir: state.uninstallTargetDir });
+      } else {
+        invoke("close_window");
+      }
+    });
+
+    $("btn-browse").addEventListener("click", async () => {
+      const picked = await invoke("pick_install_dir", { currentDir: $("input-dir").value });
+      if (picked) {
+        $("input-dir").value = picked;
+      }
+    });
+
+    $("btn-switch-uninstall").addEventListener("click", () => {
+      $("uninstall-dir").value = state.installedDir || $("input-dir").value;
+      $("btn-back-install").classList.remove("hidden");
+      $("btn-switch-uninstall").classList.add("hidden");
+      $("hero-desc").textContent = "从当前设备移除 SidePocket";
+      showView("view-uninstall");
+    });
+
+    $("btn-back-install").addEventListener("click", () => {
+      $("btn-switch-uninstall").classList.toggle("hidden", !state.installedDir);
+      $("hero-desc").textContent = "发现已安装版本，可直接覆盖升级并保留空间配置";
+      showView("view-setup");
+    });
+
+    $("btn-install").addEventListener("click", async () => {
+      $("setup-error").classList.add("hidden");
+      $("btn-switch-uninstall").classList.add("hidden");
+      showView("view-progress");
+      try {
+        const res = await invoke("run_install", {
+          options: {
+            installDir: $("input-dir").value,
+            createDesktopShortcut: state.desktopShortcut,
+            createStartMenuShortcut: state.startMenuShortcut,
+            autoStart: state.autoStart,
+          },
+        });
+        state.mode = "installed";
+        state.resultExePath = res.exePath;
+        $("done-title").textContent = "SidePocket 已安装就绪";
+        $("done-sub").textContent = "按 Ctrl + Space 可随时唤起中心启动台，或将鼠标移至屏幕侧边胶囊呼出抽屉。";
+        $("btn-launch-now").classList.remove("hidden");
+        showView("view-done");
+      } catch (err) {
+        showView("view-setup");
+        $("setup-error").textContent = String(err);
+        $("setup-error").classList.remove("hidden");
+      }
+    });
+
+    $("btn-uninstall").addEventListener("click", async () => {
+      $("uninstall-error").classList.add("hidden");
+      showView("view-progress");
+      try {
+        const dir = await invoke("run_uninstall", {
+          removeUserData: state.removeUserData,
+        });
+        state.mode = "uninstalled";
+        state.uninstallTargetDir = dir;
+        $("done-title").textContent = "SidePocket 已完成卸载";
+        $("done-sub").textContent = state.removeUserData
+          ? "主程序及个人配置数据已全部从本机移除。"
+          : "主程序已卸载，您的个人收纳空间配置已保留，随时可重新安装。";
+        $("btn-launch-now").classList.add("hidden");
+        showView("view-done");
+      } catch (err) {
+        showView("view-uninstall");
+        $("uninstall-error").textContent = String(err);
+        $("uninstall-error").classList.remove("hidden");
+      }
+    });
+
+    $("btn-launch-now").addEventListener("click", () => {
+      invoke("launch_installed_and_exit", { exePath: state.resultExePath });
+    });
+
+    $("btn-done-close").addEventListener("click", () => {
+      if (state.mode === "uninstalled") {
+        invoke("finish_uninstall_and_exit", { installDir: state.uninstallTargetDir });
+      } else {
+        invoke("close_window");
+      }
+    });
+
+    listen("installer:progress", (event) => {
+      const { percent, label } = event.payload;
+      $("progress-pct").textContent = `${percent}%`;
+      $("progress-label").textContent = label;
+      $("progress-fill").style.width = `${percent}%`;
+    });
+
+    (async function init() {
+      const info = await invoke("get_installer_info");
+      state.mode = info.mode;
+      state.installedDir = info.installedDir;
+      $("version-badge").textContent = `v${info.version}`;
+      $("input-dir").value = info.defaultDir;
+      if (info.payloadSizeBytes > 0) {
+        const mb = (info.payloadSizeBytes / (1024 * 1024)).toFixed(1);
+        $("payload-size").textContent = `占用约 ${mb} MB`;
+      }
+
+      if (info.mode === "uninstall") {
+        $("uninstall-dir").value = info.installedDir || info.defaultDir;
+        $("hero-desc").textContent = "卸载 SidePocket 桌面侧边口袋";
+        showView("view-uninstall");
+      } else if (info.mode === "update") {
+        $("hero-desc").textContent = "发现已安装版本，可直接覆盖升级并保留空间配置";
+        $("btn-install").textContent = "覆盖升级";
+        $("btn-switch-uninstall").classList.remove("hidden");
+        showView("view-setup");
+      } else {
+        showView("view-setup");
+      }
+    })();
+  </script>
+</body>
+</html>

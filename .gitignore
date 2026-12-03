@@ -7,6 +7,9 @@ dist/
 dist-ssr/
 src-tauri/target/
 src-tauri/gen/
+installer/src-tauri/target/
+installer/src-tauri/gen/
+release-artifacts/
 
 # Logs & OS files
 *.log

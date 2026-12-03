@@ -1,37 +1,148 @@
-# SidePocket
+<div align="center">
+  <img src="docs/images/logo.svg" width="92" height="92" alt="SidePocket Logo" />
+  <h1>SidePocket</h1>
+  <p><strong>轻量、优雅、可扩展的 Windows 桌面侧栏收纳与快捷启动口袋</strong></p>
+  <p>
+    <a href="https://github.com/LectWolf/SidePocket/releases/latest">
+      <img src="https://img.shields.io/github/v/release/LectWolf/SidePocket?style=flat-square&color=4B72F5&label=Release" alt="Latest Release" />
+    </a>
+    <a href="https://github.com/LectWolf/SidePocket/releases/latest">
+      <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-0ea5e9?style=flat-square" alt="Platform" />
+    </a>
+    <a href="https://tauri.app/">
+      <img src="https://img.shields.io/badge/Tauri%202-Rust%20%2B%20Vue%203-24c8db?style=flat-square" alt="Tech Stack" />
+    </a>
+    <a href="LICENSE">
+      <img src="https://img.shields.io/github/license/LectWolf/SidePocket?style=flat-square&color=16a34a" alt="License" />
+    </a>
+  </p>
+  <p>
+    <a href="https://github.com/LectWolf/SidePocket/releases/latest">下载安装包</a>
+    ·
+    <a href="#功能亮点">功能亮点</a>
+    ·
+    <a href="#界面预览">界面预览</a>
+    ·
+    <a href="docs/PLUGIN_GUIDE.md">扩展卡片开发</a>
+    ·
+    <a href="#从源码构建">从源码构建</a>
+  </p>
+</div>
 
-轻量、高颜值、可扩展的 Windows 侧栏桌面收纳与快捷空间工具（基于 **Tauri 2 + Rust + Vue 3 + Tailwind CSS v4**）。
+<br />
 
-## 核心特性
+<div align="center">
+  <img src="docs/images/hero-preview.png" alt="SidePocket 侧栏抽屉主界面预览" width="100%" />
+</div>
 
-- **无感贴边，一触即达**：边缘半透明悬浮胶囊（图标区悬停/点击展开，底部六点手柄支持抓取拖动上下调位）+ 自动避让任务栏的侧栏抽屉；无系统托盘常驻，支持单实例唤醒。
-- **居中快捷搜索启动器**：默认 `Ctrl+Space`（支持自定义全局热键）唤出居中 Spotlight 风格搜索面板，展示最近使用记录并实时检索所有空间与托管文件（支持中文拼音首字母与全拼模糊匹配）。
-- **真实本地空间与目录映射**：
-  - 支持多空间标签页（新建、重命名、原地二次确认删除与撤回）。
-  - 拖入桌面文件/程序自动归档至可控的本地 `Vault` 目录（从程序安装目录拖入 `.exe` 自动创建 `.lnk` 快捷方式保护原程序），长按卡片标题或内部文件可直观拖拽排序。
-  - 支持外部文件夹实时映射（`notify` 监听）、最近使用列表与网格视图切换、以及安全移入系统回收站（支持撤回还原）。
-- **四层防丢失存档**：原子写入、10 份滚动快照、启动 SHA-256 校验与异常恢复弹窗、手动 `.spbackup.json` 导入导出。
-- **100% 非原生精美 UI**：全自研视觉组件与自定义菜单/提示（无原生 `<select>`、系统弹窗及原生滚动条），结合 Windows 11 DWM Acrylic 毛玻璃自适应系统浅/深色模式。
-- **统一外部插件引擎**：内置「倒计时」「语音备忘」两款外部样例插件，支持 Shadow DOM 样式隔离、权限声明校验与设置页一键导入/启停/卸载；详见 [插件开发指南](./docs/PLUGIN_GUIDE.md)。
+---
 
-详细架构与路线图见 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)。
+## 简介
 
-## 开发与打包命令
+**SidePocket** 是一款专为 Windows 10 / 11 打造的桌面侧边口袋工具，基于 **Tauri 2 (Rust) + Vue 3** 构建。它将零散的桌面快捷方式、常用软件、实时目录映射与轻量小组件收纳至屏幕边缘的隐形胶囊中——平时悄然退隐，鼠标轻触屏幕边缘或按下 `Ctrl + Space` 即可零延迟呼出，让桌面始终保持整洁专注。
 
-```bash
-# 安装前端依赖
+---
+
+## 下载与安装
+
+前往 [**GitHub Releases**](https://github.com/LectWolf/SidePocket/releases/latest) 获取最新构建版本：
+
+| 分发形式 | 文件名 | 适用场景 | 说明 |
+| :--- | :--- | :--- | :--- |
+| **自制安装向导（推荐）** | `SidePocket-Setup-0.1.0-x64.exe` | 日常长期使用 | 自主开发的亚克力毛玻璃安装器，支持自定义路径、快捷方式、开机自启、覆盖升级与干净卸载 |
+| **绿色便携版** | `SidePocket-0.1.0-win-x64-portable.zip` | U 盘随身 / 免安装试用 | 解压即运行 `SidePocket.exe`，不修改系统安装项 |
+
+### 自制毛玻璃安装器特点
+- 与主程序一致的无边框 Acrylic 亚克力视觉语言，轻巧独立，无冗余捆绑与传统向导广告。
+- 自动识别旧版本安装路径，支持无损覆盖升级并完整保留个人收纳空间与设置数据。
+- 内置完整卸载程序与 Windows “应用与功能”注册，支持按需保留或清理用户配置目录。
+
+---
+
+## 功能亮点
+
+- **贴边胶囊与零残影抽屉**：屏幕左/右边缘细长透明感应胶囊，支持拖拽调节上下停靠位置；全屏游戏、视频或演示时智能自动避让隐藏。
+- **多空间分组管理**：支持创建多个独立空间标签页（如“工作区”、“设计素材”、“常用工具”），支持自由拖拽排序、双击/单击打开模式切换，以及专属“编辑模式”避免日常误触。
+- **实时文件夹映射**：直接将本地文件夹映射为动态目录卡片，支持抽屉内原位浏览子目录、右侧一键返回上一级与点击标题图标折叠收纳，目录变更即时同步。
+- **中心快捷启动台（`Ctrl + Space`）**：自适应高频网格布局，全面支持 `↑↓←→` 与 `WASD` 键盘导航及自动跟随滚动；内置针对桌面文件名、目录映射的**精确匹配、分词匹配与拼写容错模糊搜索**。
+- **多屏独立“显示桌面”**：针对多显示器环境精准识别屏幕范围，支持仅最小化或还原指定屏幕上的窗口，各显示器互不干扰。
+- **可扩展 HTML 卡片插件**：支持通过标准化 `manifest.json` 编写轻量桌面扩展卡片（如倒计时、待办便签等），开箱提供示例插件模板。
+- **本地安全备份与容错**：基于 SHA-256 校验与原子写入保护配置，内置滚动历史快照支持随时一键恢复。
+
+---
+
+## 界面预览
+
+### 1. 中心启动台 & 独立按屏显示桌面 (`Ctrl + Space`)
+支持文件名、目录映射跨空间模糊容错检索，`↑↓←→` / `WASD` 快速选取直达：
+
+<div align="center">
+  <img src="docs/images/launcher-preview.png" alt="SidePocket 中心启动台预览" width="92%" />
+</div>
+
+### 2. 清晰简洁的偏好设置
+支持自定义全局快捷键、切换单击/双击打开文件、多屏停靠位置、主题外观与全屏避让规则：
+
+<div align="center">
+  <img src="docs/images/settings-preview.png" alt="SidePocket 偏好设置界面预览" width="92%" />
+</div>
+
+### 3. 自制毛玻璃 Windows 安装程序
+专为 SidePocket 打造的轻量化独立安装包，包含安装、升级与一键卸载体验：
+
+<div align="center">
+  <img src="docs/images/installer-preview.png" alt="SidePocket 自制毛玻璃安装器预览" width="84%" />
+</div>
+
+---
+
+## 默认快捷键与手势
+
+| 操作 | 默认交互 / 快捷键 | 说明 |
+| :--- | :--- | :--- |
+| 呼出 / 收起中心启动台 | `Ctrl + Space` | 全局生效，可在设置中自由修改 |
+| 呼出侧边抽屉 | 鼠标移至屏幕侧边胶囊 | 支持自定义边缘停留延时与灵敏度 |
+| 启动台网格选择 | `↑` `↓` `←` `→` 或 `W` `A` `S` `D` | 支持可视区域自动跟随滚动 |
+| 打开选中项 | `Enter` 或 `双击` / `单击` | 默认双击打开卡片，可在设置中改为单击 |
+| 调整边缘胶囊高度 | 按住胶囊左侧拖动手柄上下拖拽 | 实时保存停靠百分比位置 |
+
+---
+
+## 扩展卡片开发
+
+SidePocket 允许在本地通过 HTML/CSS/JS 创建自己的微件卡片并挂载到侧边栏空间中，示例扩展位于 [`plugins-samples/`](plugins-samples)。详细接口规范、权限声明与沙箱通讯说明请查阅：
+
+- [扩展卡片开发指南 (`docs/PLUGIN_GUIDE.md`)](docs/PLUGIN_GUIDE.md)
+- [系统架构说明 (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)
+
+---
+
+## 从源码构建
+
+### 环境要求
+- Windows 10 / 11 (x64)
+- [Node.js](https://nodejs.org/) >= 20 & [pnpm](https://pnpm.io/) >= 10
+- [Rust Toolchain](https://rustup.rs/) (MSVC target)
+- WebView2 Runtime（Windows 11 默认内置）
+
+### 构建步骤
+
+```powershell
+# 1. 克隆仓库并安装前端依赖
+git clone https://github.com/LectWolf/SidePocket.git
+cd SidePocket
 pnpm install
 
-# 启动开发模式（Tauri + Vite）
-pnpm tauri dev
+# 2. 构建正式版主程序（产出位于 src-tauri/target/release/sidepocket.exe）
+pnpm tauri build --no-bundle
 
-# 前端类型检查与生产构建
-pnpm typecheck
-pnpm build
-
-# 运行 Rust 单元测试
-cargo test --manifest-path src-tauri/Cargo.toml
-
-# 打包 Windows NSIS 安装包
-pnpm tauri build --bundles nsis
+# 3. 构建自制毛玻璃安装程序（将自动压缩打包最新 sidepocket.exe）
+cargo build --release --manifest-path installer/src-tauri/Cargo.toml
+# 安装器输出位于: installer/src-tauri/target/release/sidepocket-setup.exe
 ```
+
+---
+
+## 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源。
