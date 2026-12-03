@@ -210,6 +210,8 @@ export const ipc = {
   finishUninstallAndExit: (pendingCacheDirs?: string[]) =>
     invoke<void>('finish_uninstall_and_exit', { pendingCacheDirs }),
   openPathInExplorer: (path: string) => invoke<void>('open_path_in_explorer', { path }),
+  startExternalFileDrag: (paths: string[]) =>
+    invoke<string>('start_external_file_drag', { paths }),
   onUninstallProgress: (handler: (ev: UninstallProgressEvent) => void): Promise<UnlistenFn> =>
     listen<UninstallProgressEvent>('uninstall:progress', (event) => handler(event.payload)),
 }

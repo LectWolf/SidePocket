@@ -544,13 +544,21 @@ async fn run_uninstall(app: AppHandle, remove_user_data: bool) -> Result<String,
     .map_err(|e| format!("卸载线程异常: {e}"))?
 }
 
-#[tauri::command]
-fn launch_installed_and_exit(app: AppHandle, exe_path: String) {
-    let mut cmd = Command::new(&exe_path);
-    if let Some(parent) = Path::new(&exe_path).parent() {
+fn launch_deelevated(exe_path: &Path) {
+    // 通过 explorer.exe 启动，确保即使安装器被手动以管理员运行，主程序也以普通 Medium 权限拉起，防止 UIPI 拦截桌面拖放
+    if Command::new("explorer.exe").arg(exe_path).spawn().is_ok() {
+        return;
+    }
+    let mut cmd = Command::new(exe_path);
+    if let Some(parent) = exe_path.parent() {
         cmd.current_dir(parent);
     }
     let _ = cmd.spawn();
+}
+
+#[tauri::command]
+fn launch_installed_and_exit(app: AppHandle, exe_path: String) {
+    launch_deelevated(Path::new(&exe_path));
     app.exit(0);
 }
 
@@ -642,9 +650,7 @@ fn run_silent_install() -> Result<(), String> {
     }
 
     if launch_after {
-        let _ = Command::new(&exe_path)
-            .current_dir(&install_dir)
-            .spawn();
+        launch_deelevated(&exe_path);
     }
 
     Ok(())

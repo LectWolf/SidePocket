@@ -196,6 +196,7 @@ pub fn run() {
             commands::run_uninstall,
             commands::finish_uninstall_and_exit,
             commands::open_path_in_explorer,
+            commands::start_external_file_drag,
         ])
         .run(tauri::generate_context!())
         .expect("error while running SidePocket");

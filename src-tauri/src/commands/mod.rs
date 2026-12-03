@@ -1427,3 +1427,34 @@ pub fn finish_uninstall_and_exit(app: AppHandle, pending_cache_dirs: Option<Vec<
 pub fn open_path_in_explorer(path: String) -> Result<(), String> {
     uninstall::open_path_in_explorer(&path)
 }
+
+#[tauri::command]
+pub async fn start_external_file_drag(
+    app: AppHandle,
+    paths: Vec<String>,
+) -> Result<String, String> {
+    let Some(drawer_win) = app.get_webview_window("drawer") else {
+        return Err("抽屉窗口未初始化".to_string());
+    };
+
+    manager::set_drawer_interaction_locked(&app, true);
+    let (tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
+    let win_for_ui = drawer_win.clone();
+    if let Err(err) = app.run_on_main_thread(move || {
+        let res = win32::start_external_file_drag(&win_for_ui, &paths);
+        let _ = tx.send(res);
+    }) {
+        manager::set_drawer_interaction_locked(&app, false);
+        return Err(format!("调度原生拖放线程失败: {err}"));
+    }
+
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        rx.recv().map_err(|e| format!("等待原生拖放完成失败: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("原生拖放任务异常: {e}"))?;
+
+    manager::set_drawer_interaction_locked(&app, false);
+    let _ = app.emit("space:dir-changed", ());
+    result
+}

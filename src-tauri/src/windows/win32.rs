@@ -61,8 +61,11 @@ mod imp {
     use std::thread;
     use std::time::{Duration, Instant};
     use tauri::WebviewWindow;
-    use windows::core::{HSTRING, PCWSTR, PWSTR};
-    use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, POINT, RECT, WPARAM};
+    use windows::core::{implement, HRESULT, HSTRING, PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{
+        CloseHandle, BOOL, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS,
+        HWND, LPARAM, POINT, RECT, S_OK, WPARAM,
+    };
     use windows::Win32::Graphics::Dwm::{
         DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED,
         DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
@@ -72,18 +75,25 @@ mod imp {
         EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HDC, HMONITOR,
         MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
     };
+    use windows::Win32::System::Com::{CoTaskMemFree, IDataObject};
+    use windows::Win32::System::Ole::{
+        DoDragDrop, IDropSource, IDropSource_Impl, OleInitialize, OleUninitialize, DROPEFFECT,
+        DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE,
+    };
+    use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
     use windows::Win32::System::Threading::{
         GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-        VK_D, VK_ESCAPE, VK_LBUTTON, VK_LWIN, VK_RBUTTON,
+        GetAsyncKeyState, ReleaseCapture, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+        KEYEVENTF_KEYUP, VK_D, VK_ESCAPE, VK_LBUTTON, VK_LWIN, VK_RBUTTON,
     };
+    use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows::Win32::UI::Shell::{
-        SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE,
-        QUNS_RUNNING_D3D_FULL_SCREEN,
+        IShellFolder, SHBindToParent, SHParseDisplayName, SHQueryUserNotificationState, QUNS_BUSY,
+        QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, FindWindowW, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow,
@@ -700,6 +710,124 @@ mod imp {
             is_shell_or_desktop_class(&cls)
         }
     }
+
+    #[implement(IDropSource)]
+    struct NativeDropSource;
+
+    impl IDropSource_Impl for NativeDropSource_Impl {
+        fn QueryContinueDrag(
+            &self,
+            fescapepressed: BOOL,
+            grfkeystate: MODIFIERKEYS_FLAGS,
+        ) -> HRESULT {
+            if fescapepressed.as_bool() {
+                DRAGDROP_S_CANCEL
+            } else if (grfkeystate.0 & MK_LBUTTON.0) == 0 {
+                DRAGDROP_S_DROP
+            } else {
+                S_OK
+            }
+        }
+
+        fn GiveFeedback(&self, _dweffect: DROPEFFECT) -> HRESULT {
+            DRAGDROP_S_USEDEFAULTCURSORS
+        }
+    }
+
+    pub fn start_external_file_drag(
+        window: &WebviewWindow,
+        paths: &[String],
+    ) -> Result<String, String> {
+        let valid_paths: Vec<String> = paths
+            .iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty() && Path::new(p).exists())
+            .collect();
+        if valid_paths.is_empty() {
+            return Err("没有可拖出的有效文件".to_string());
+        }
+        if !is_left_mouse_down() {
+            return Ok("cancel".to_string());
+        }
+
+        let hwnd = window
+            .hwnd()
+            .map(|h| HWND(h.0))
+            .unwrap_or_default();
+
+        unsafe {
+            let ole_init = OleInitialize(None);
+            let _ = ReleaseCapture();
+
+            struct PidlGuard(Vec<*mut ITEMIDLIST>);
+            impl Drop for PidlGuard {
+                fn drop(&mut self) {
+                    for pidl in self.0.drain(..) {
+                        if !pidl.is_null() {
+                            unsafe { CoTaskMemFree(Some(pidl.cast())) };
+                        }
+                    }
+                }
+            }
+
+            let res: Result<String, String> = (|| {
+                let mut full_pidls = PidlGuard(Vec::with_capacity(valid_paths.len()));
+                let mut child_pidls: Vec<*const ITEMIDLIST> =
+                    Vec::with_capacity(valid_paths.len());
+                let mut parent_folder: Option<IShellFolder> = None;
+
+                for p in &valid_paths {
+                    let mut full_pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+                    SHParseDisplayName(&HSTRING::from(p), None, &mut full_pidl, 0, None)
+                        .map_err(|e| format!("解析文件拖放对象失败 ({p}): {e}"))?;
+                    full_pidls.0.push(full_pidl);
+
+                    let mut child_pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+                    let folder: IShellFolder =
+                        SHBindToParent(full_pidl, Some(&mut child_pidl))
+                            .map_err(|e| format!("绑定父目录 ShellFolder 失败: {e}"))?;
+                    if parent_folder.is_none() {
+                        parent_folder = Some(folder);
+                    }
+                    child_pidls.push(child_pidl.cast_const());
+                }
+
+                let folder = parent_folder.ok_or_else(|| "缺少拖放源目录".to_string())?;
+                let data_obj: IDataObject = folder
+                    .GetUIObjectOf(hwnd, &child_pidls, None)
+                    .map_err(|e| format!("创建原生拖放 IDataObject 失败: {e}"))?;
+                drop(full_pidls);
+
+                let drop_source: IDropSource = NativeDropSource.into();
+                let mut effect = DROPEFFECT_NONE;
+                let hr = DoDragDrop(
+                    &data_obj,
+                    &drop_source,
+                    DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
+                    &mut effect,
+                );
+
+                if hr == DRAGDROP_S_DROP {
+                    if (effect.0 & DROPEFFECT_MOVE.0) != 0 {
+                        Ok("move".to_string())
+                    } else if (effect.0 & DROPEFFECT_COPY.0) != 0 {
+                        Ok("copy".to_string())
+                    } else if (effect.0 & DROPEFFECT_LINK.0) != 0 {
+                        Ok("link".to_string())
+                    } else {
+                        Ok("drop".to_string())
+                    }
+                } else {
+                    Ok("cancel".to_string())
+                }
+            })();
+
+            if ole_init.is_ok() {
+                OleUninitialize();
+            }
+            res
+        }
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -782,6 +910,13 @@ mod imp {
     pub fn is_desktop_foreground() -> bool {
         true
     }
+
+    pub fn start_external_file_drag(
+        _window: &WebviewWindow,
+        _paths: &[String],
+    ) -> Result<String, String> {
+        Ok("cancel".to_string())
+    }
 }
 
 pub fn list_monitors() -> Vec<MonitorInfo> {
@@ -861,4 +996,11 @@ pub fn is_fullscreen_active(target_monitor: &MonitorInfo) -> bool {
 
 pub fn is_desktop_foreground() -> bool {
     imp::is_desktop_foreground()
+}
+
+pub fn start_external_file_drag(
+    window: &WebviewWindow,
+    paths: &[String],
+) -> Result<String, String> {
+    imp::start_external_file_drag(window, paths)
 }

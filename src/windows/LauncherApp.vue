@@ -38,7 +38,18 @@ const { ensureIcons, getIcon } = useFileIcons()
 const query = ref('')
 const activeIndex = ref(0)
 const gridNavFocused = ref(false)
+const imeComposing = ref(false)
 const inputEl = ref<HTMLInputElement | null>(null)
+let lastCompositionEndAt = 0
+
+function onCompositionStart() {
+  imeComposing.value = true
+}
+
+function onCompositionEnd() {
+  imeComposing.value = false
+  lastCompositionEndAt = performance.now()
+}
 const gridEl = ref<HTMLElement | null>(null)
 const recentItems = ref<RecentEntry[]>([])
 const searchableFiles = ref<SearchableFile[]>([])
@@ -394,7 +405,25 @@ function handleKeydown(e: KeyboardEvent) {
     }
   }
 
+  const isComposingNow =
+    e.isComposing ||
+    e.keyCode === 229 ||
+    imeComposing.value ||
+    performance.now() - lastCompositionEndAt < 80
+
   if (e.key === 'Enter') {
+    if (isComposingNow) return
+    e.preventDefault()
+    void runActive()
+  } else if (
+    e.key === ' ' &&
+    !isComposingNow &&
+    !e.shiftKey &&
+    !e.ctrlKey &&
+    !e.altKey &&
+    !e.metaKey &&
+    visibleEntries.value.length > 0
+  ) {
     e.preventDefault()
     void runActive()
   } else if (e.key === 'Escape') {
@@ -445,6 +474,8 @@ onBeforeUnmount(() => {
         placeholder="搜索文件、文件夹或应用..."
         class="w-full min-w-0 bg-transparent text-[15px] font-normal text-[var(--sp-text-primary)] outline-none select-text"
         @focus="gridNavFocused = false"
+        @compositionstart="onCompositionStart"
+        @compositionend="onCompositionEnd"
       />
       <div class="flex shrink-0 items-center gap-1">
         <SpIconButton label="显示桌面" @click="onDesktopButtonClick($event)">
@@ -548,7 +579,7 @@ onBeforeUnmount(() => {
       <div class="flex shrink-0 items-center gap-1.5">
         <span>方向键 / Tab+WASD</span>
         <span>·</span>
-        <span>回车打开</span>
+        <span>回车 / 空格打开</span>
       </div>
     </footer>
 

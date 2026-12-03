@@ -22,7 +22,12 @@ const DRAWER_HIDE_DELAY_MS: u64 = 150;
 
 static DRAWER_CLOSE_GEN: AtomicU64 = AtomicU64::new(0);
 static HANDLE_MENU_OPEN: AtomicBool = AtomicBool::new(false);
+static HANDLE_DRAGGING: AtomicBool = AtomicBool::new(false);
 static WINDOW_BUILD_LOCK: Mutex<()> = Mutex::new(());
+
+pub fn is_handle_dragging() -> bool {
+    HANDLE_DRAGGING.load(Ordering::SeqCst)
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -229,6 +234,9 @@ pub fn init_windows(app: &AppHandle) {
 
         let app_handle = app.clone();
         handle_win.on_window_event(move |event| match event {
+            WindowEvent::DragDrop(tauri::DragDropEvent::Enter { .. } | tauri::DragDropEvent::Over { .. }) => {
+                open_drawer(&app_handle, true);
+            }
             WindowEvent::Focused(false) => {
                 if HANDLE_MENU_OPEN.load(Ordering::SeqCst) {
                     set_handle_menu_open(&app_handle, false, 0);
@@ -399,6 +407,7 @@ pub fn open_drawer(app: &AppHandle, triggered_by_pointer: bool) {
         position_handle_window(app, &handle_win);
     }
 
+    HANDLE_DRAGGING.store(false, Ordering::SeqCst);
     {
         let state = app.state::<ManagedAppState>();
         let mut guard = state.0.lock().expect("app state lock poisoned");
@@ -824,8 +833,10 @@ pub fn drag_handle_to(app: &AppHandle, persist: bool) {
 
     if !persist {
         if !win32::is_left_mouse_down() {
+            HANDLE_DRAGGING.store(false, Ordering::SeqCst);
             return;
         }
+        HANDLE_DRAGGING.store(true, Ordering::SeqCst);
         let Some((cx, cy)) = win32::get_cursor_pos() else {
             return;
         };
@@ -862,6 +873,7 @@ pub fn drag_handle_to(app: &AppHandle, persist: bool) {
         return;
     }
 
+    HANDLE_DRAGGING.store(false, Ordering::SeqCst);
     {
         let state = app.state::<ManagedAppState>();
         let mut guard = state.0.lock().expect("app state lock poisoned");

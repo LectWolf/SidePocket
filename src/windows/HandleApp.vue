@@ -239,6 +239,8 @@ onBeforeUnmount(() => {
     @mouseenter="onMouseEnter"
     @mouseleave="onMouseLeave"
     @mousedown.self="closeMenu"
+    @dragenter.prevent
+    @dragover.prevent
     @contextmenu.prevent.stop="onContextMenu"
   >
     <!-- 贴死显示器边缘零留白：上部大面积展开热区 + 底部紧凑抓手条 -->

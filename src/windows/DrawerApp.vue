@@ -105,10 +105,38 @@ const recentTooltip = ref<{
 })
 let recentTooltipTimer: number | undefined
 
-// 拖放状态
+// 拖放状态（外部 OS 拖入 + 内部跨分组/跨空间/拖出外部）
 const dragActive = ref(false)
 const dragTargetCardId = ref<string | null>(null)
+const externalHoverSpaceId = ref<string | null>(null)
 const ctrlHeld = ref(false)
+const internalFileDrag = ref<{
+  sourceCardId: string
+  sourceSpaceId: string
+  entry: FileEntry
+  viewMode: 'grid' | 'list'
+  x: number
+  y: number
+  offsetX: number
+  offsetY: number
+  width: number
+  height: number
+  defaultCopy: boolean
+  targetCardId: string | null
+  hoverSpaceId: string | null
+  handedOffToOs: boolean
+} | null>(null)
+let spaceAutoSwitchTimer: number | undefined
+let spaceAutoSwitchTargetId: string | null = null
+let pendingRecentDrag: {
+  cardId: string
+  viewMode: 'grid' | 'list'
+  item: RecentEntry
+  downX: number
+  downY: number
+  el: HTMLElement
+} | null = null
+let recentDidDrag = false
 const conflictDialog = ref<{
   visible: boolean
   cardId: string
@@ -352,6 +380,7 @@ watch(
     pickerOpen,
     dragActive,
     fileDragging,
+    () => internalFileDrag.value !== null,
     () => cardMenu.value.visible,
     () => fileMenu.value.visible,
     () => recentMenu.value.visible,
@@ -882,7 +911,25 @@ async function onRecentMenuSelect(actionId: string) {
   }
 }
 
+function onRecentPointerDown(card: CardInstance, item: RecentEntry, e: PointerEvent) {
+  hideRecentTooltip()
+  if (e.button !== 0) return
+  recentDidDrag = false
+  pendingRecentDrag = {
+    cardId: card.id,
+    viewMode: card.viewMode,
+    item,
+    downX: e.clientX,
+    downY: e.clientY,
+    el: e.currentTarget as HTMLElement,
+  }
+}
+
 function onRecentItemClick(item: RecentEntry, e: MouseEvent) {
+  if (recentDidDrag) {
+    recentDidDrag = false
+    return
+  }
   if (store.state.fileOpenMode === 'single') {
     void handleOpenRecent(item, e)
   } else {
@@ -891,6 +938,10 @@ function onRecentItemClick(item: RecentEntry, e: MouseEvent) {
 }
 
 function onRecentItemDblClick(item: RecentEntry, e: MouseEvent) {
+  if (recentDidDrag) {
+    recentDidDrag = false
+    return
+  }
   if (store.state.fileOpenMode === 'double') {
     selectedRecentPath.value = null
     void handleOpenRecent(item, e)
@@ -1118,17 +1169,119 @@ async function resolveConflict(policy: 'rename' | 'overwrite' | 'skip') {
   reportIngestFeedback(summary)
 }
 
+function hitTestDropCardAtLogical(x: number, y: number): string | null {
+  const el = document.elementFromPoint(x, y)
+  const cardEl = el?.closest('[data-card-drop-id]') as HTMLElement | null
+  return cardEl?.dataset.cardDropId ?? null
+}
+
+function hitTestSpaceTabAtLogical(x: number, y: number): string | null {
+  const el = document.elementFromPoint(x, y)
+  const spaceEl = el?.closest('[data-space-drop-id]') as HTMLElement | null
+  return spaceEl?.dataset.spaceDropId ?? null
+}
+
 function hitTestDropCard(physX: number, physY: number): string | null {
   const dpr = window.devicePixelRatio || 1
-  const el = document.elementFromPoint(physX / dpr, physY / dpr)
-  const cardEl = el?.closest('[data-card-drop-id]') as HTMLElement | null
-  if (cardEl?.dataset.cardDropId) {
-    return cardEl.dataset.cardDropId
-  }
+  const exact = hitTestDropCardAtLogical(physX / dpr, physY / dpr)
+  if (exact) return exact
   const fallback = activeSpaceCards.value.find(
     (c) => c.pluginId === 'core.pocket-group' || c.pluginId === 'core.folder-mirror',
   )
   return fallback?.id ?? null
+}
+
+function scheduleSpaceAutoSwitch(spaceId: string | null) {
+  if (!spaceId || spaceId === activeSpaceId.value) {
+    window.clearTimeout(spaceAutoSwitchTimer)
+    spaceAutoSwitchTargetId = null
+    return
+  }
+  if (spaceAutoSwitchTargetId === spaceId) return
+  window.clearTimeout(spaceAutoSwitchTimer)
+  spaceAutoSwitchTargetId = spaceId
+  spaceAutoSwitchTimer = window.setTimeout(async () => {
+    spaceAutoSwitchTargetId = null
+    await store.setActiveSpace(spaceId)
+    await nextTick()
+    await refreshAllVisibleCards()
+    if (internalFileDrag.value && internalFileDrag.value.hoverSpaceId === spaceId) {
+      internalFileDrag.value = {
+        ...internalFileDrag.value,
+        hoverSpaceId: null,
+      }
+    }
+    if (externalHoverSpaceId.value === spaceId) {
+      externalHoverSpaceId.value = null
+    }
+  }, 320)
+}
+
+function findFirstDropCardInSpace(spaceId: string): CardInstance | undefined {
+  return store.state.workspace.cards.find(
+    (c) =>
+      c.spaceId === spaceId &&
+      (c.pluginId === 'core.pocket-group' || c.pluginId === 'core.folder-mirror'),
+  )
+}
+
+async function dropPathsIntoCard(targetCardId: string, paths: string[], copyMode: boolean) {
+  if (!targetCardId || paths.length === 0) return
+  const subPath = cardSubPaths.value[targetCardId]
+  const summary = await ipc.ingestDroppedPaths(targetCardId, subPath, paths, copyMode, 'ask')
+  if (summary.conflicts.length > 0) {
+    conflictDialog.value = {
+      visible: true,
+      cardId: targetCardId,
+      subPath,
+      paths,
+      copyMode,
+      conflicts: summary.conflicts,
+    }
+  }
+  reportIngestFeedback(summary)
+  void refreshAllVisibleCards()
+}
+
+function onCardFileDragStart(payload: {
+  cardId: string
+  entry: FileEntry
+  viewMode: 'grid' | 'list'
+  clientX: number
+  clientY: number
+  offsetX: number
+  offsetY: number
+  width: number
+  height: number
+}) {
+  internalFileDrag.value = {
+    sourceCardId: payload.cardId,
+    sourceSpaceId: activeSpaceId.value,
+    entry: payload.entry,
+    viewMode: payload.viewMode,
+    x: payload.clientX - payload.offsetX,
+    y: payload.clientY - payload.offsetY,
+    offsetX: payload.offsetX,
+    offsetY: payload.offsetY,
+    width: payload.width,
+    height: payload.height,
+    defaultCopy: false,
+    targetCardId: null,
+    hoverSpaceId: null,
+    handedOffToOs: false,
+  }
+  fileDragging.value = true
+}
+
+function triggerExternalFileDrag(paths: string[]) {
+  void ipc
+    .startExternalFileDrag(paths)
+    .catch((err) => {
+      toast.show(String(err), 'danger')
+    })
+    .finally(() => {
+      void refreshAllVisibleCards()
+    })
 }
 
 // 长按或拖动空间标签页调整前后顺序
@@ -1194,6 +1347,91 @@ function activateCardDrag(card: CardInstance, clientY: number) {
 }
 
 function onGlobalPointerMove(e: PointerEvent) {
+  if (pendingRecentDrag && !internalFileDrag.value) {
+    const dist = Math.hypot(
+      e.clientX - pendingRecentDrag.downX,
+      e.clientY - pendingRecentDrag.downY,
+    )
+    if (dist > 6) {
+      const { cardId, viewMode, item, el } = pendingRecentDrag
+      pendingRecentDrag = null
+      recentDidDrag = true
+      const rect = el.getBoundingClientRect()
+      const fileName = item.path.split(/[/\\]/).pop() || item.name
+      const extIdx = fileName.lastIndexOf('.')
+      internalFileDrag.value = {
+        sourceCardId: cardId,
+        sourceSpaceId: activeSpaceId.value,
+        entry: {
+          name: item.name,
+          fileName,
+          path: item.path,
+          isDir: item.isDir,
+          sizeBytes: 0,
+          modifiedMs: item.openedAtMs,
+          extension: !item.isDir && extIdx > 0 ? fileName.slice(extIdx + 1).toLowerCase() : '',
+        },
+        viewMode,
+        x: rect.left,
+        y: rect.top,
+        offsetX: e.clientX - rect.left,
+        offsetY: e.clientY - rect.top,
+        width: rect.width,
+        height: rect.height,
+        defaultCopy: true,
+        targetCardId: null,
+        hoverSpaceId: null,
+        handedOffToOs: false,
+      }
+      fileDragging.value = true
+    }
+  }
+
+  if (internalFileDrag.value && !internalFileDrag.value.handedOffToOs) {
+    const drag = internalFileDrag.value
+    if ((e.buttons & 1) === 0) {
+      void onGlobalPointerUp()
+      return
+    }
+
+    const leavingLeft = store.state.dockSide === 'right' && e.clientX <= 8
+    const leavingRight = store.state.dockSide === 'left' && e.clientX >= window.innerWidth - 8
+    const leavingEdge =
+      leavingLeft || leavingRight || e.clientY <= 4 || e.clientY >= window.innerHeight - 4
+
+    if (leavingEdge) {
+      const dragPaths = [drag.entry.path]
+      scheduleSpaceAutoSwitch(null)
+      internalFileDrag.value = { ...drag, handedOffToOs: true }
+      internalFileDrag.value = null
+      fileDragging.value = false
+      triggerExternalFileDrag(dragPaths)
+      return
+    }
+
+    const hoveredSpace = hitTestSpaceTabAtLogical(e.clientX, e.clientY)
+    const nextHoverSpace =
+      hoveredSpace && hoveredSpace !== activeSpaceId.value ? hoveredSpace : null
+    scheduleSpaceAutoSwitch(nextHoverSpace)
+
+    let nextTargetCard: string | null = null
+    if (!nextHoverSpace) {
+      const hitCard = hitTestDropCardAtLogical(e.clientX, e.clientY)
+      if (hitCard && hitCard !== drag.sourceCardId) {
+        nextTargetCard = hitCard
+      }
+    }
+
+    internalFileDrag.value = {
+      ...drag,
+      x: e.clientX - drag.offsetX,
+      y: e.clientY - drag.offsetY,
+      hoverSpaceId: nextHoverSpace,
+      targetCardId: nextTargetCard,
+    }
+    return
+  }
+
   if (pendingSpace || draggingSpaceId.value) {
     if (!draggingSpaceId.value && pendingSpace) {
       const dist = Math.hypot(e.clientX - spaceDragStartX, e.clientY - spaceDragStartY)
@@ -1271,6 +1509,36 @@ function onGlobalPointerMove(e: PointerEvent) {
 }
 
 async function onGlobalPointerUp() {
+  pendingRecentDrag = null
+
+  if (internalFileDrag.value) {
+    const drag = internalFileDrag.value
+    scheduleSpaceAutoSwitch(null)
+    internalFileDrag.value = null
+    fileDragging.value = false
+    if (drag.handedOffToOs) return
+
+    const copyMode = drag.defaultCopy ? true : ctrlHeld.value
+    if (drag.targetCardId && drag.targetCardId !== drag.sourceCardId) {
+      await dropPathsIntoCard(drag.targetCardId, [drag.entry.path], copyMode)
+      return
+    }
+    if (drag.hoverSpaceId && drag.hoverSpaceId !== activeSpaceId.value) {
+      const targetCard = findFirstDropCardInSpace(drag.hoverSpaceId)
+      if (!targetCard) {
+        toast.show('目标空间暂无收纳或文件夹卡片', 'danger')
+        return
+      }
+      if (targetCard.id !== drag.sourceCardId) {
+        await store.setActiveSpace(drag.hoverSpaceId)
+        await nextTick()
+        await dropPathsIntoCard(targetCard.id, [drag.entry.path], copyMode)
+      }
+      return
+    }
+    return
+  }
+
   if (pendingSpace || draggingSpaceId.value) {
     window.clearTimeout(spaceDragArmTimer)
     const clickedSpace = pendingSpace
@@ -1434,37 +1702,51 @@ onMounted(async () => {
     const payload = event.payload
     if (payload.type === 'enter' || payload.type === 'over') {
       dragActive.value = true
-      dragTargetCardId.value = hitTestDropCard(payload.position.x, payload.position.y)
+      const dpr = window.devicePixelRatio || 1
+      const hoveredSpace = hitTestSpaceTabAtLogical(
+        payload.position.x / dpr,
+        payload.position.y / dpr,
+      )
+      externalHoverSpaceId.value =
+        hoveredSpace && hoveredSpace !== activeSpaceId.value ? hoveredSpace : null
+      scheduleSpaceAutoSwitch(externalHoverSpaceId.value)
+      dragTargetCardId.value = externalHoverSpaceId.value
+        ? null
+        : hitTestDropCard(payload.position.x, payload.position.y)
     } else if (payload.type === 'leave') {
       dragActive.value = false
       dragTargetCardId.value = null
+      externalHoverSpaceId.value = null
+      scheduleSpaceAutoSwitch(null)
     } else if (payload.type === 'drop') {
-      const targetId =
+      const dpr = window.devicePixelRatio || 1
+      const droppedSpace = hitTestSpaceTabAtLogical(
+        payload.position.x / dpr,
+        payload.position.y / dpr,
+      )
+      let targetId =
         hitTestDropCard(payload.position.x, payload.position.y) ?? dragTargetCardId.value
       dragActive.value = false
       dragTargetCardId.value = null
-      if (!targetId || payload.paths.length === 0) return
+      externalHoverSpaceId.value = null
+      scheduleSpaceAutoSwitch(null)
+      if (payload.paths.length === 0) return
 
-      const subPath = cardSubPaths.value[targetId]
-      const copyMode = store.state.defaultCopyOnDrop || ctrlHeld.value
-      const summary = await ipc.ingestDroppedPaths(
-        targetId,
-        subPath,
-        payload.paths,
-        copyMode,
-        'ask',
-      )
-      if (summary.conflicts.length > 0) {
-        conflictDialog.value = {
-          visible: true,
-          cardId: targetId,
-          subPath,
-          paths: payload.paths,
-          copyMode,
-          conflicts: summary.conflicts,
+      if (droppedSpace && droppedSpace !== activeSpaceId.value) {
+        const spaceCard = findFirstDropCardInSpace(droppedSpace)
+        if (spaceCard) {
+          await store.setActiveSpace(droppedSpace)
+          await nextTick()
+          targetId = spaceCard.id
+        } else {
+          toast.show('目标空间暂无收纳或文件夹卡片', 'danger')
+          return
         }
       }
-      reportIngestFeedback(summary)
+      if (!targetId) return
+
+      const copyMode = store.state.defaultCopyOnDrop || ctrlHeld.value
+      await dropPathsIntoCard(targetId, payload.paths, copyMode)
     }
   })
 
@@ -1479,6 +1761,7 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   window.clearTimeout(dragArmTimer)
   window.clearTimeout(spaceDragArmTimer)
+  window.clearTimeout(spaceAutoSwitchTimer)
   window.clearTimeout(recentTooltipTimer)
   unlistenDir?.()
   unlistenRecent?.()
@@ -1567,14 +1850,17 @@ onBeforeUnmount(() => {
               v-for="space in orderedSpaces"
               :key="space.id"
               :ref="(el) => setSpaceRef(space.id, el)"
+              :data-space-drop-id="space.id"
               type="button"
               class="shrink-0 rounded-[6px] px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer touch-none"
               :class="[
                 draggingSpaceId === space.id
                   ? 'border border-dashed border-[var(--sp-accent)] bg-[var(--sp-accent-soft)] text-[var(--sp-accent-text)] opacity-45'
-                  : activeSpaceId === space.id
-                    ? 'bg-[var(--sp-surface-elevated)] text-[var(--sp-text-primary)] shadow-sm'
-                    : 'text-[var(--sp-text-secondary)] hover:text-[var(--sp-text-primary)]',
+                  : internalFileDrag?.hoverSpaceId === space.id || externalHoverSpaceId === space.id
+                    ? 'bg-[var(--sp-accent-soft)] text-[var(--sp-accent-text)] ring-1 ring-[var(--sp-accent)]'
+                    : activeSpaceId === space.id
+                      ? 'bg-[var(--sp-surface-elevated)] text-[var(--sp-text-primary)] shadow-sm'
+                      : 'text-[var(--sp-text-secondary)] hover:text-[var(--sp-text-primary)]',
               ]"
               @pointerdown="onSpacePointerDown($event, space)"
               @contextmenu.prevent="openSpaceContextMenu(space.id, $event)"
@@ -1699,7 +1985,8 @@ onBeforeUnmount(() => {
               draggingCardId === card.id
                 ? 'border-dashed border-[var(--sp-accent)] bg-[var(--sp-accent-soft)] opacity-35'
                 : '',
-              dragActive && dragTargetCardId === card.id
+              (dragActive && dragTargetCardId === card.id) ||
+              internalFileDrag?.targetCardId === card.id
                 ? 'border-[var(--sp-accent)] bg-[var(--sp-accent-soft)] ring-1 ring-[var(--sp-accent)]'
                 : '',
             ]"
@@ -1707,13 +1994,20 @@ onBeforeUnmount(() => {
           >
             <!-- 拖放悬浮指示徽标 -->
             <div
-              v-if="dragActive && dragTargetCardId === card.id"
+              v-if="
+                (dragActive && dragTargetCardId === card.id) ||
+                internalFileDrag?.targetCardId === card.id
+              "
               class="pointer-events-none mb-2 flex items-center justify-center rounded-md bg-[var(--sp-accent)] px-2 py-1 text-[11px] font-medium text-white"
             >
               {{
-                store.state.defaultCopyOnDrop || ctrlHeld
-                  ? '松手复制到此处'
-                  : '松手移入此处'
+                internalFileDrag
+                  ? internalFileDrag.defaultCopy || ctrlHeld
+                    ? '松手复制到此分组'
+                    : '松手移入此分组'
+                  : store.state.defaultCopyOnDrop || ctrlHeld
+                    ? '松手复制到此处'
+                    : '松手移入此处'
               }}
             </div>
 
@@ -1803,15 +2097,19 @@ onBeforeUnmount(() => {
                 <FileEntryList
                   v-else-if="cardVisibleEntries(card).length > 0"
                   :key="`${card.id}|${listings[card.id]?.dirPath || 'root'}|${card.viewMode}`"
+                  :card-id="card.id"
                   :entries="cardVisibleEntries(card)"
                   :view-mode="card.viewMode"
                   :get-icon="getIcon"
                   :allow-reorder="searchQuery.trim().length === 0"
+                  :allow-drag-out="true"
+                  :external-dragging-path="internalFileDrag?.entry.path ?? null"
                   :open-mode="store.state.fileOpenMode"
                   @open="(entry, ev) => handleOpenEntry(card.id, entry, ev)"
                   @contextmenu="(entry, ev) => openFileContextMenu(entry, ev, card.id)"
                   @reorder="(ordered) => saveCardFileOrder(card, ordered)"
                   @dragging-change="(v) => (fileDragging = v)"
+                  @file-drag-start="onCardFileDragStart"
                 />
 
                 <!-- 空状态引导拖入 -->
@@ -1843,14 +2141,17 @@ onBeforeUnmount(() => {
                       v-for="item in filteredRecentItems"
                       :key="item.path"
                       type="button"
-                      class="group flex flex-col items-center gap-1 rounded-[var(--sp-radius-control)] px-0.5 py-1.5 text-center transition-colors duration-120 cursor-pointer"
+                      class="group flex flex-col items-center gap-1 rounded-[var(--sp-radius-control)] px-0.5 py-1.5 text-center transition-colors duration-120 cursor-pointer touch-none"
                       :class="
-                        selectedRecentPath === item.path
-                          ? 'bg-[var(--sp-accent-soft)] ring-1 ring-[var(--sp-accent)]/40'
-                          : 'hover:bg-[var(--sp-surface-subtle-hover)] active:scale-95'
+                        internalFileDrag?.entry.path === item.path
+                          ? 'border border-dashed border-[var(--sp-accent)] bg-[var(--sp-accent-soft)] opacity-35'
+                          : selectedRecentPath === item.path
+                            ? 'bg-[var(--sp-accent-soft)] ring-1 ring-[var(--sp-accent)]/40'
+                            : 'hover:bg-[var(--sp-surface-subtle-hover)] active:scale-95'
                       "
                       @mouseenter="onRecentMouseEnter(item, $event)"
                       @mouseleave="hideRecentTooltip"
+                      @pointerdown="onRecentPointerDown(card, item, $event)"
                       @click="onRecentItemClick(item, $event)"
                       @dblclick="onRecentItemDblClick(item, $event)"
                       @contextmenu.stop.prevent="openRecentContextMenu(item, $event)"
@@ -1883,14 +2184,17 @@ onBeforeUnmount(() => {
                       v-for="item in filteredRecentItems"
                       :key="item.path"
                       type="button"
-                      class="flex w-full items-center justify-between gap-2.5 rounded-[var(--sp-radius-control)] px-2 py-1.5 text-left transition-colors cursor-pointer"
+                      class="flex w-full items-center justify-between gap-2.5 rounded-[var(--sp-radius-control)] px-2 py-1.5 text-left transition-colors cursor-pointer touch-none"
                       :class="
-                        selectedRecentPath === item.path
-                          ? 'bg-[var(--sp-accent-soft)] ring-1 ring-[var(--sp-accent)]/40'
-                          : 'hover:bg-[var(--sp-surface-subtle-hover)]'
+                        internalFileDrag?.entry.path === item.path
+                          ? 'border border-dashed border-[var(--sp-accent)] bg-[var(--sp-accent-soft)] opacity-35'
+                          : selectedRecentPath === item.path
+                            ? 'bg-[var(--sp-accent-soft)] ring-1 ring-[var(--sp-accent)]/40'
+                            : 'hover:bg-[var(--sp-surface-subtle-hover)]'
                       "
                       @mouseenter="onRecentMouseEnter(item, $event)"
                       @mouseleave="hideRecentTooltip"
+                      @pointerdown="onRecentPointerDown(card, item, $event)"
                       @click="onRecentItemClick(item, $event)"
                       @dblclick="onRecentItemDblClick(item, $event)"
                       @contextmenu.stop.prevent="openRecentContextMenu(item, $event)"
@@ -1981,6 +2285,49 @@ onBeforeUnmount(() => {
     </aside>
 
     <!-- 空间标签拖动跟随浮层 -->
+    <Teleport to="body">
+      <div
+        v-if="internalFileDrag"
+        class="sp-popover-surface pointer-events-none fixed left-0 top-0 z-[78] rounded-[var(--sp-radius-control)] border border-[var(--sp-accent)] shadow-2xl"
+        :style="{
+          width: `${Math.max(internalFileDrag.width, 132)}px`,
+          minHeight: `${internalFileDrag.height}px`,
+          transform: `translate3d(${internalFileDrag.x}px, ${internalFileDrag.y}px, 0) scale(1.03)`,
+        }"
+      >
+        <div class="flex items-center gap-2 px-2 py-1.5">
+          <img
+            v-if="getIcon(internalFileDrag.entry.path)"
+            :src="getIcon(internalFileDrag.entry.path)"
+            alt=""
+            class="h-6 w-6 shrink-0 object-contain"
+            draggable="false"
+          />
+          <Folder
+            v-else-if="internalFileDrag.entry.isDir"
+            class="h-5 w-5 shrink-0 text-[var(--sp-accent)]"
+          />
+          <FileText v-else class="h-5 w-5 shrink-0 text-[var(--sp-text-secondary)]" />
+          <div class="min-w-0 flex-1">
+            <div class="truncate text-xs font-medium text-[var(--sp-text-primary)]">
+              {{ internalFileDrag.entry.name }}
+            </div>
+            <div class="truncate text-[10px] text-[var(--sp-accent-text)]">
+              {{
+                internalFileDrag.hoverSpaceId
+                  ? '松手或悬停切换空间'
+                  : internalFileDrag.targetCardId
+                    ? internalFileDrag.defaultCopy || ctrlHeld
+                      ? '松手复制到此分组'
+                      : '松手移入此分组'
+                    : '拖出侧栏可放到外部'
+              }}
+            </div>
+          </div>
+        </div>
+      </div>
+    </Teleport>
+
     <Teleport to="body">
       <div
         v-if="spaceGhost"

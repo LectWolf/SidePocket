@@ -5,15 +5,21 @@ import type { FileEntry } from '@/types/app'
 
 const props = withDefaults(
   defineProps<{
+    cardId?: string
     entries: FileEntry[]
     viewMode: 'grid' | 'list'
     getIcon: (path: string) => string | undefined
     allowReorder?: boolean
+    allowDragOut?: boolean
     openMode?: 'single' | 'double'
+    externalDraggingPath?: string | null
   }>(),
   {
+    cardId: '',
     allowReorder: true,
+    allowDragOut: true,
     openMode: 'double',
+    externalDraggingPath: null,
   },
 )
 
@@ -22,6 +28,19 @@ const emit = defineEmits<{
   contextmenu: [entry: FileEntry, event: MouseEvent]
   reorder: [orderedFileNames: string[]]
   'dragging-change': [dragging: boolean]
+  'file-drag-start': [
+    payload: {
+      cardId: string
+      entry: FileEntry
+      viewMode: 'grid' | 'list'
+      clientX: number
+      clientY: number
+      offsetX: number
+      offsetY: number
+      width: number
+      height: number
+    },
+  ]
 }>()
 
 // 悬浮完整文件名气泡（按真实宽度居中并贴边防裁切）
@@ -43,7 +62,8 @@ const hoverTooltip = ref<{
 })
 let tooltipTimer: number | undefined
 
-// 卡片内文件拖动排序状态
+// 卡片内文件拖动排序与拖出状态
+const listContainerEl = ref<HTMLElement | null>(null)
 const selectedPath = ref<string | null>(null)
 const draggingPath = ref<string | null>(null)
 const previewPaths = ref<string[] | null>(null)
@@ -98,6 +118,31 @@ watch(
     }
   },
 )
+
+watch(
+  () => props.externalDraggingPath,
+  (next) => {
+    if (!next && draggingPath.value) {
+      window.clearTimeout(armTimer)
+      pendingEntry = null
+      draggingPath.value = null
+      ghostBox.value = null
+      previewPaths.value = null
+    }
+  },
+)
+
+function isPointerInsideList(clientX: number, clientY: number, pad = 14): boolean {
+  const el = listContainerEl.value
+  if (!el) return true
+  const r = el.getBoundingClientRect()
+  return (
+    clientX >= r.left - pad &&
+    clientX <= r.right + pad &&
+    clientY >= r.top - pad &&
+    clientY <= r.bottom + pad
+  )
+}
 
 function formatSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`
@@ -164,12 +209,27 @@ function activateDrag(entry: FileEntry, clientX: number, clientY: number) {
   selectedPath.value = null
   lastClickPath = null
   previewPaths.value = props.entries.map((e) => e.path)
-  ghostBox.value = {
-    entry,
-    x: clientX - offsetX,
-    y: clientY - offsetY,
-    width: rect.width,
-    height: rect.height,
+  if (props.cardId) {
+    ghostBox.value = null
+    emit('file-drag-start', {
+      cardId: props.cardId,
+      entry,
+      viewMode: props.viewMode,
+      clientX,
+      clientY,
+      offsetX,
+      offsetY,
+      width: rect.width,
+      height: rect.height,
+    })
+  } else {
+    ghostBox.value = {
+      entry,
+      x: clientX - offsetX,
+      y: clientY - offsetY,
+      width: rect.width,
+      height: rect.height,
+    }
   }
   hideHoverTooltip()
   emit('dragging-change', true)
@@ -183,7 +243,8 @@ function onItemPointerDown(entry: FileEntry, e: PointerEvent) {
   downY = e.clientY
   didMove = false
 
-  if (!props.allowReorder || props.entries.length < 2) return
+  const canReorder = props.allowReorder && props.entries.length >= 2
+  if (!canReorder && !props.allowDragOut) return
   window.clearTimeout(armTimer)
   armTimer = window.setTimeout(() => {
     if (pendingEntry && pendingEntry.path === entry.path) {
@@ -199,7 +260,8 @@ function onWindowPointerMove(e: PointerEvent) {
     const dist = Math.hypot(e.clientX - downX, e.clientY - downY)
     if (dist > 6) {
       window.clearTimeout(armTimer)
-      if (props.allowReorder && props.entries.length >= 2) {
+      const canReorder = props.allowReorder && props.entries.length >= 2
+      if (canReorder || props.allowDragOut) {
         activateDrag(pendingEntry, e.clientX, e.clientY)
       }
     }
@@ -207,15 +269,32 @@ function onWindowPointerMove(e: PointerEvent) {
   }
 
   const activePath = draggingPath.value
-  const current = previewPaths.value
-  if (!activePath || !current || !ghostBox.value) return
+  if (!activePath) return
   didMove = true
 
-  ghostBox.value = {
-    ...ghostBox.value,
-    x: e.clientX - offsetX,
-    y: e.clientY - offsetY,
+  if (!props.cardId && ghostBox.value) {
+    ghostBox.value = {
+      ...ghostBox.value,
+      x: e.clientX - offsetX,
+      y: e.clientY - offsetY,
+    }
   }
+
+  const canReorder = props.allowReorder && props.entries.length >= 2
+  if (!canReorder) return
+
+  if (!isPointerInsideList(e.clientX, e.clientY)) {
+    if (previewPaths.value) {
+      previewPaths.value = null
+    }
+    return
+  }
+
+  if (!previewPaths.value) {
+    previewPaths.value = props.entries.map((item) => item.path)
+  }
+  const current = previewPaths.value
+  if (!current) return
 
   let bestTargetPath: string | null = null
   let insertAfter = false
@@ -270,6 +349,7 @@ function onWindowPointerUp(e: PointerEvent) {
   const clicked = pendingEntry
   const activePath = draggingPath.value
   const finalPaths = previewPaths.value
+  const insideList = isPointerInsideList(e.clientX, e.clientY)
 
   pendingEntry = null
   draggingPath.value = null
@@ -277,7 +357,7 @@ function onWindowPointerUp(e: PointerEvent) {
 
   if (activePath) {
     emit('dragging-change', false)
-    if (finalPaths) {
+    if (insideList && props.allowReorder && props.entries.length >= 2 && finalPaths) {
       const original = props.entries.map((item) => item.path)
       if (finalPaths.join('|') !== original.join('|')) {
         const entryMap = new Map(props.entries.map((item) => [item.path, item.fileName]))
@@ -334,112 +414,114 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <!-- 网格视图（每行 5 列舒适排版 + 仅拖动期间启用 FLIP 动画） -->
-  <TransitionGroup
-    v-if="viewMode === 'grid'"
-    :css="Boolean(draggingPath)"
-    :name="draggingPath ? 'sp-sort' : undefined"
-    tag="div"
-    class="grid grid-cols-5 gap-1"
-    :class="{ 'sp-sort-active': Boolean(draggingPath) }"
-  >
-    <button
-      v-for="entry in displayEntries"
-      :key="entry.path"
-      :ref="(el) => setItemRef(entry.path, el)"
-      type="button"
-      class="group flex flex-col items-center gap-1 rounded-[var(--sp-radius-control)] px-0.5 py-1.5 text-center transition-colors duration-120 cursor-pointer touch-none"
-      :class="
-        draggingPath === entry.path
-          ? 'border border-dashed border-[var(--sp-accent)] bg-[var(--sp-accent-soft)] opacity-35'
-          : selectedPath === entry.path
-            ? 'bg-[var(--sp-accent-soft)] ring-1 ring-[var(--sp-accent)]/40'
-            : 'hover:bg-[var(--sp-surface-subtle-hover)] active:scale-95'
-      "
-      @mouseenter="onItemMouseEnter(entry, $event)"
-      @mouseleave="hideHoverTooltip"
-      @pointerdown="onItemPointerDown(entry, $event)"
-      @contextmenu.stop.prevent="hideHoverTooltip(); emit('contextmenu', entry, $event)"
+  <div ref="listContainerEl">
+    <!-- 网格视图（每行 5 列舒适排版 + 仅拖动期间启用 FLIP 动画） -->
+    <TransitionGroup
+      v-if="viewMode === 'grid'"
+      :css="Boolean(draggingPath)"
+      :name="draggingPath ? 'sp-sort' : undefined"
+      tag="div"
+      class="grid grid-cols-5 gap-1"
+      :class="{ 'sp-sort-active': Boolean(draggingPath) }"
     >
-      <div class="flex h-[30px] w-[30px] items-center justify-center">
-        <img
-          v-if="getIcon(entry.path)"
-          :src="getIcon(entry.path)"
-          alt=""
-          class="h-[30px] w-[30px] object-contain transition-transform duration-150 group-hover:scale-105"
-          draggable="false"
-        />
-        <Folder
-          v-else-if="entry.isDir"
-          class="h-6 w-6 text-[var(--sp-accent)]"
-        />
-        <FileText
-          v-else
-          class="h-6 w-6 text-[var(--sp-text-secondary)]"
-        />
-      </div>
-      <span class="line-clamp-2 min-h-[25px] w-full [overflow-wrap:anywhere] text-[10px] leading-[1.24] text-[var(--sp-text-primary)]">
-        {{ entry.name }}
-      </span>
-    </button>
-  </TransitionGroup>
-
-  <!-- 列表视图 -->
-  <TransitionGroup
-    v-else
-    :css="Boolean(draggingPath)"
-    :name="draggingPath ? 'sp-sort' : undefined"
-    tag="div"
-    class="space-y-1"
-    :class="{ 'sp-sort-active': Boolean(draggingPath) }"
-  >
-    <button
-      v-for="entry in displayEntries"
-      :key="entry.path"
-      :ref="(el) => setItemRef(entry.path, el)"
-      type="button"
-      class="group flex w-full items-center gap-2.5 rounded-[var(--sp-radius-control)] px-2 py-1.5 text-left transition-colors duration-120 cursor-pointer touch-none"
-      :class="
-        draggingPath === entry.path
-          ? 'border border-dashed border-[var(--sp-accent)] bg-[var(--sp-accent-soft)] opacity-35'
-          : selectedPath === entry.path
-            ? 'bg-[var(--sp-accent-soft)] ring-1 ring-[var(--sp-accent)]/40'
-            : 'hover:bg-[var(--sp-surface-subtle-hover)]'
-      "
-      @mouseenter="onItemMouseEnter(entry, $event)"
-      @mouseleave="hideHoverTooltip"
-      @pointerdown="onItemPointerDown(entry, $event)"
-      @contextmenu.stop.prevent="hideHoverTooltip(); emit('contextmenu', entry, $event)"
-    >
-      <div class="flex h-5 w-5 shrink-0 items-center justify-center">
-        <img
-          v-if="getIcon(entry.path)"
-          :src="getIcon(entry.path)"
-          alt=""
-          class="h-5 w-5 object-contain"
-          draggable="false"
-        />
-        <Folder
-          v-else-if="entry.isDir"
-          class="h-4 w-4 text-[var(--sp-accent)]"
-        />
-        <FileText
-          v-else
-          class="h-4 w-4 text-[var(--sp-text-secondary)]"
-        />
-      </div>
-
-      <div class="min-w-0 flex-1">
-        <div class="truncate text-xs font-medium text-[var(--sp-text-primary)]">
-          {{ entry.name }}
+      <button
+        v-for="entry in displayEntries"
+        :key="entry.path"
+        :ref="(el) => setItemRef(entry.path, el)"
+        type="button"
+        class="group flex flex-col items-center gap-1 rounded-[var(--sp-radius-control)] px-0.5 py-1.5 text-center transition-colors duration-120 cursor-pointer touch-none"
+        :class="
+          draggingPath === entry.path || externalDraggingPath === entry.path
+            ? 'border border-dashed border-[var(--sp-accent)] bg-[var(--sp-accent-soft)] opacity-35'
+            : selectedPath === entry.path
+              ? 'bg-[var(--sp-accent-soft)] ring-1 ring-[var(--sp-accent)]/40'
+              : 'hover:bg-[var(--sp-surface-subtle-hover)] active:scale-95'
+        "
+        @mouseenter="onItemMouseEnter(entry, $event)"
+        @mouseleave="hideHoverTooltip"
+        @pointerdown="onItemPointerDown(entry, $event)"
+        @contextmenu.stop.prevent="hideHoverTooltip(); emit('contextmenu', entry, $event)"
+      >
+        <div class="flex h-[30px] w-[30px] items-center justify-center">
+          <img
+            v-if="getIcon(entry.path)"
+            :src="getIcon(entry.path)"
+            alt=""
+            class="h-[30px] w-[30px] object-contain transition-transform duration-150 group-hover:scale-105"
+            draggable="false"
+          />
+          <Folder
+            v-else-if="entry.isDir"
+            class="h-6 w-6 text-[var(--sp-accent)]"
+          />
+          <FileText
+            v-else
+            class="h-6 w-6 text-[var(--sp-text-secondary)]"
+          />
         </div>
-      </div>
+        <span class="line-clamp-2 min-h-[25px] w-full [overflow-wrap:anywhere] text-[10px] leading-[1.24] text-[var(--sp-text-primary)]">
+          {{ entry.name }}
+        </span>
+      </button>
+    </TransitionGroup>
 
-      <span class="shrink-0 text-[10px] text-[var(--sp-text-muted)]">
-        {{ entry.isDir ? formatDate(entry.modifiedMs) : formatSize(entry.sizeBytes) }}
-      </span>
-    </button>
-  </TransitionGroup>
+    <!-- 列表视图 -->
+    <TransitionGroup
+      v-else
+      :css="Boolean(draggingPath)"
+      :name="draggingPath ? 'sp-sort' : undefined"
+      tag="div"
+      class="space-y-1"
+      :class="{ 'sp-sort-active': Boolean(draggingPath) }"
+    >
+      <button
+        v-for="entry in displayEntries"
+        :key="entry.path"
+        :ref="(el) => setItemRef(entry.path, el)"
+        type="button"
+        class="group flex w-full items-center gap-2.5 rounded-[var(--sp-radius-control)] px-2 py-1.5 text-left transition-colors duration-120 cursor-pointer touch-none"
+        :class="
+          draggingPath === entry.path || externalDraggingPath === entry.path
+            ? 'border border-dashed border-[var(--sp-accent)] bg-[var(--sp-accent-soft)] opacity-35'
+            : selectedPath === entry.path
+              ? 'bg-[var(--sp-accent-soft)] ring-1 ring-[var(--sp-accent)]/40'
+              : 'hover:bg-[var(--sp-surface-subtle-hover)]'
+        "
+        @mouseenter="onItemMouseEnter(entry, $event)"
+        @mouseleave="hideHoverTooltip"
+        @pointerdown="onItemPointerDown(entry, $event)"
+        @contextmenu.stop.prevent="hideHoverTooltip(); emit('contextmenu', entry, $event)"
+      >
+        <div class="flex h-5 w-5 shrink-0 items-center justify-center">
+          <img
+            v-if="getIcon(entry.path)"
+            :src="getIcon(entry.path)"
+            alt=""
+            class="h-5 w-5 object-contain"
+            draggable="false"
+          />
+          <Folder
+            v-else-if="entry.isDir"
+            class="h-4 w-4 text-[var(--sp-accent)]"
+          />
+          <FileText
+            v-else
+            class="h-4 w-4 text-[var(--sp-text-secondary)]"
+          />
+        </div>
+
+        <div class="min-w-0 flex-1">
+          <div class="truncate text-xs font-medium text-[var(--sp-text-primary)]">
+            {{ entry.name }}
+          </div>
+        </div>
+
+        <span class="shrink-0 text-[10px] text-[var(--sp-text-muted)]">
+          {{ entry.isDir ? formatDate(entry.modifiedMs) : formatSize(entry.sizeBytes) }}
+        </span>
+      </button>
+    </TransitionGroup>
+  </div>
 
   <!-- 拖动跟手浮层幽灵 -->
   <Teleport to="body">

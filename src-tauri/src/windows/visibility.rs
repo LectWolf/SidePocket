@@ -109,6 +109,17 @@ pub fn start_visibility_watcher(app: AppHandle) {
             }
 
             outside_since = None;
+            let left_down = win32::is_left_mouse_down();
+            if !prev_suppressed && left_down && !manager::is_handle_dragging() {
+                if let Some(handle_win) = app.get_webview_window("handle") {
+                    if win32::is_cursor_inside_window(&handle_win, 6) {
+                        manager::open_drawer(&app, true);
+                        thread::sleep(Duration::from_millis(40));
+                        continue;
+                    }
+                }
+            }
+
             let mon = win32::resolve_monitor(dock_monitor.as_deref());
             let next_suppressed = compute_should_suppress(policy, &excluded, &mon);
             if next_suppressed != prev_suppressed {
@@ -133,7 +144,7 @@ pub fn start_visibility_watcher(app: AppHandle) {
                 }
             }
 
-            thread::sleep(Duration::from_millis(240));
+            thread::sleep(Duration::from_millis(if left_down { 50 } else { 240 }));
         }
     });
 }
