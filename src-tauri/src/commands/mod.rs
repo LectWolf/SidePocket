@@ -11,7 +11,9 @@ use crate::autostart;
 use crate::hotkey;
 use crate::icons::IconCache;
 use crate::plugins::{
-    self, BuiltinPluginBrief, InstalledPluginInfo, PluginBundle, PluginVaultFileInfo,
+    self, BuiltinPluginBrief, DnsRecordResult, HttpRequestOptions, HttpResponseResult,
+    InstalledPluginInfo, PluginBundle, PluginFsEntry, PluginImportPreview, PluginVaultFileInfo,
+    ShellExecResult, TcpConnectResult, TcpReadResult, UdpExchangeResult,
 };
 use crate::space::{ops, watcher::DirWatcherManager};
 use crate::state::{AppStateSnapshot, ManagedAppState};
@@ -1213,6 +1215,253 @@ pub fn import_plugin_dialog(app: AppHandle) -> Result<Option<InstalledPluginInfo
     let info = plugins::import_plugin_from_dir(&plugins_dir, &src_path, &disabled)?;
     let _ = app.emit("plugins:changed", ());
     Ok(Some(info))
+}
+
+#[tauri::command]
+pub fn inspect_plugin_dialog(app: AppHandle) -> Result<Option<PluginImportPreview>, String> {
+    let picked = app.dialog().file().blocking_pick_folder();
+    let Some(folder) = picked else {
+        return Ok(None);
+    };
+    let src_path = folder
+        .into_path()
+        .map_err(|e| format!("无法解析目录路径: {e}"))?;
+    let plugins_dir = {
+        let state = app.state::<ManagedAppState>();
+        let guard = state.0.lock().expect("app state lock poisoned");
+        guard.storage.plugins_dir()
+    };
+    let preview = plugins::inspect_plugin_dir(&plugins_dir, &src_path)?;
+    Ok(Some(preview))
+}
+
+#[tauri::command]
+pub fn confirm_import_plugin(
+    app: AppHandle,
+    source_dir: String,
+) -> Result<InstalledPluginInfo, String> {
+    let (plugins_dir, disabled) = {
+        let state = app.state::<ManagedAppState>();
+        let guard = state.0.lock().expect("app state lock poisoned");
+        (
+            guard.storage.plugins_dir(),
+            guard.settings.disabled_plugins.clone(),
+        )
+    };
+    let info = plugins::import_plugin_from_dir(&plugins_dir, Path::new(&source_dir), &disabled)?;
+    let _ = app.emit("plugins:changed", ());
+    Ok(info)
+}
+
+fn current_plugins_dir(app: &AppHandle) -> PathBuf {
+    let state = app.state::<ManagedAppState>();
+    let guard = state.0.lock().expect("app state lock poisoned");
+    guard.storage.plugins_dir()
+}
+
+#[tauri::command]
+pub async fn plugin_net_dns_query(
+    app: AppHandle,
+    plugin_id: String,
+    name: String,
+    record_type: String,
+) -> Result<Vec<DnsRecordResult>, String> {
+    let plugins_dir = current_plugins_dir(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        plugins::plugin_net_dns_query(&plugins_dir, &plugin_id, &name, &record_type)
+    })
+    .await
+    .map_err(|e| format!("DNS 任务失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn plugin_net_tcp_connect(
+    app: AppHandle,
+    plugin_id: String,
+    host: String,
+    port: u16,
+    timeout_ms: Option<u64>,
+) -> Result<TcpConnectResult, String> {
+    let plugins_dir = current_plugins_dir(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        plugins::plugin_net_tcp_connect(&plugins_dir, &plugin_id, &host, port, timeout_ms)
+    })
+    .await
+    .map_err(|e| format!("TCP 连接任务失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn plugin_net_tcp_write(
+    app: AppHandle,
+    plugin_id: String,
+    conn_id: u64,
+    data_base64: String,
+) -> Result<(), String> {
+    let plugins_dir = current_plugins_dir(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        plugins::plugin_net_tcp_write(&plugins_dir, &plugin_id, conn_id, &data_base64)
+    })
+    .await
+    .map_err(|e| format!("TCP 写入任务失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn plugin_net_tcp_read(
+    app: AppHandle,
+    plugin_id: String,
+    conn_id: u64,
+    max_bytes: Option<usize>,
+    timeout_ms: Option<u64>,
+) -> Result<TcpReadResult, String> {
+    let plugins_dir = current_plugins_dir(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        plugins::plugin_net_tcp_read(&plugins_dir, &plugin_id, conn_id, max_bytes, timeout_ms)
+    })
+    .await
+    .map_err(|e| format!("TCP 读取任务失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn plugin_net_tcp_close(
+    app: AppHandle,
+    plugin_id: String,
+    conn_id: u64,
+) -> Result<(), String> {
+    let plugins_dir = current_plugins_dir(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        plugins::plugin_net_tcp_close(&plugins_dir, &plugin_id, conn_id)
+    })
+    .await
+    .map_err(|e| format!("TCP 关闭任务失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn plugin_net_udp_exchange(
+    app: AppHandle,
+    plugin_id: String,
+    host: String,
+    port: u16,
+    data_base64: String,
+    timeout_ms: Option<u64>,
+    max_bytes: Option<usize>,
+) -> Result<UdpExchangeResult, String> {
+    let plugins_dir = current_plugins_dir(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        plugins::plugin_net_udp_exchange(
+            &plugins_dir,
+            &plugin_id,
+            &host,
+            port,
+            &data_base64,
+            timeout_ms,
+            max_bytes,
+        )
+    })
+    .await
+    .map_err(|e| format!("UDP 任务失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn plugin_net_http_request(
+    app: AppHandle,
+    plugin_id: String,
+    options: HttpRequestOptions,
+) -> Result<HttpResponseResult, String> {
+    let plugins_dir = current_plugins_dir(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        plugins::plugin_net_http_request(&plugins_dir, &plugin_id, options)
+    })
+    .await
+    .map_err(|e| format!("HTTP 请求任务失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn plugin_shell_exec(
+    app: AppHandle,
+    plugin_id: String,
+    program: String,
+    args: Vec<String>,
+    cwd: Option<String>,
+    env: Option<HashMap<String, String>>,
+    timeout_ms: Option<u64>,
+) -> Result<ShellExecResult, String> {
+    let plugins_dir = current_plugins_dir(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        plugins::plugin_shell_exec(&plugins_dir, &plugin_id, &program, args, cwd, env, timeout_ms)
+    })
+    .await
+    .map_err(|e| format!("命令执行任务失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn plugin_shell_open(
+    app: AppHandle,
+    plugin_id: String,
+    target: String,
+) -> Result<(), String> {
+    let plugins_dir = current_plugins_dir(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        plugins::plugin_shell_open(&plugins_dir, &plugin_id, &target)
+    })
+    .await
+    .map_err(|e| format!("打开目标任务失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn plugin_fs_read_text(
+    app: AppHandle,
+    plugin_id: String,
+    path: String,
+) -> Result<String, String> {
+    let plugins_dir = current_plugins_dir(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        plugins::plugin_fs_read_text(&plugins_dir, &plugin_id, &path)
+    })
+    .await
+    .map_err(|e| format!("读取文件任务失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn plugin_fs_write_text(
+    app: AppHandle,
+    plugin_id: String,
+    path: String,
+    content: String,
+) -> Result<(), String> {
+    let plugins_dir = current_plugins_dir(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        plugins::plugin_fs_write_text(&plugins_dir, &plugin_id, &path, &content)
+    })
+    .await
+    .map_err(|e| format!("写入文件任务失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn plugin_fs_read_dir(
+    app: AppHandle,
+    plugin_id: String,
+    path: String,
+) -> Result<Vec<PluginFsEntry>, String> {
+    let plugins_dir = current_plugins_dir(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        plugins::plugin_fs_read_dir(&plugins_dir, &plugin_id, &path)
+    })
+    .await
+    .map_err(|e| format!("读取目录任务失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn plugin_fs_exists(
+    app: AppHandle,
+    plugin_id: String,
+    path: String,
+) -> Result<bool, String> {
+    let plugins_dir = current_plugins_dir(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        plugins::plugin_fs_exists(&plugins_dir, &plugin_id, &path)
+    })
+    .await
+    .map_err(|e| format!("检查路径任务失败: {e}"))?
 }
 
 #[tauri::command]

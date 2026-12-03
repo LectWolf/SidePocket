@@ -1,10 +1,10 @@
 # SidePocket 插件开发指南
 
-SidePocket 内置统一卡片插件引擎，所有外部插件均运行在独立的 **Shadow DOM** 样式沙箱与 **Error Boundary** 异常边界内，并通过权限受控的 `CardSDK` 与宿主及本地磁盘通信。
+SidePocket 内置统一卡片插件引擎，所有外部插件均运行在独立的 **Shadow DOM** 样式沙箱与 **Error Boundary** 异常边界内，并通过权限受控的 `CardSDK` 与宿主及本地系统通信。导入扩展时，宿主会展示完整权限清单并在含网络/磁盘/命令权限时发出安全提示。
 
 ## 1. 目录结构
 
-将插件文件夹放入插件目录（可在 **设置 → 插件管理 → 打开插件目录** 查看）：
+将插件文件夹放入插件目录（可在 **设置 → 扩展卡片 → 打开目录** 查看）：
 
 ```text
 my.awesome-plugin/
@@ -26,73 +26,52 @@ my.awesome-plugin/
   "version": "1.0.0",
   "author": "YourName",
   "description": "一句话描述插件用途",
-  "icon": "timer",
+  "icon": "server",
   "entry": "index.js",
   "style": "style.css",
-  "permissions": ["storage", "toast"]
+  "permissions": ["storage", "net", "toast"]
 }
 ```
 
-### 字段说明
+### 权限白名单 (`permissions`)
 
-| 字段 | 说明 |
-| :--- | :--- |
-| `id` | 唯一插件标识（需与目录名一致，如 `author.plugin-name`） |
-| `name` | 在「添加卡片」和「插件管理」中显示的名称 |
-| `version` | 语义化版本号 |
-| `icon` | 内置图标键：`"timer"`、`"mic"` 或默认 `"puzzle"` |
-| `entry` | 相对入口脚本路径（拒绝 `..` 路径穿越或绝对路径） |
-| `style` | 可选，相对 CSS 文件路径 |
-| `permissions` | 权限白名单数组：`"storage"`、`"vault"`、`"toast"` |
-
----
-
-## 3. ES Module 生命周期 (`index.js`)
-
-插件需默认导出包含 `mount` 与可选 `unmount` 方法的对象：
-
-```javascript
-export default {
-  async mount(container, sdk) {
-    const saved = (await sdk.storage.get('note')) || ''
-    container.innerHTML = `<div class="box">${saved}</div>`
-  },
-  unmount() {
-    // 清理定时器、媒体流或事件监听
-  },
-}
-```
+| 权限键 | 中文名称 | 能力说明 |
+| :--- | :--- | :--- |
+| `storage` | 扩展存储 | 按卡片隔离的原子 KV JSON 存储 |
+| `vault` | 收纳空间 | 在当前空间 `_plugins/<pluginId>/` 安全托管媒体与文件，支持 `spvault://` 流式访问 |
+| `clipboard` | 剪贴板 | 读写系统剪贴板文本、富文本 (`CF_HTML`)、图片与文件列表 |
+| `drag` | 拖拽交互 | 接收外部富媒体/文件拖入，并发起系统 OLE 拖出 |
+| `toast` | 消息提示 | 显示宿主通知气泡与可撤回操作按钮 |
+| `net` | 网络访问 | 原生 Win32 DNS（`SRV`/`A`/`AAAA`/`TXT`）、原始 TCP 会话、UDP 收发与 HTTP 请求 |
+| `fs` | 磁盘读写 | 读取或写入指定文本文件、读取目录条目与存在性检测 |
+| `shell` | 执行命令 | 以无窗口方式启动命令行工具或使用系统默认方式打开目标 |
 
 ---
 
-## 4. `CardSDK` 接口参考
+## 3. 通用扩展 `CardSDK` 接口
 
 宿主会在 `mount(container, sdk)` 时注入当前卡片实例专属的 `sdk`：
 
-### 卡片信息与主题
-- `sdk.cardId: string` — 当前卡片实例唯一 ID（用于同一插件多开时的数据隔离）
-- `sdk.pluginId: string` — 插件 ID
-- `sdk.getTheme(): 'dark' | 'light'` — 获取当前生效主题
-- `sdk.onThemeChange(cb): () => void` — 订阅主题切换，返回取消订阅函数
+### 卡片状态与通用菜单/弹窗
+- `sdk.cardId` / `sdk.pluginId`
+- `sdk.getTheme()` / `sdk.onThemeChange(cb)`
+- `sdk.getConfig()` / `sdk.onConfigChange(cb)` / `sdk.updateConfig(patch)`
+- `sdk.onCardAction(cb)` — 接收卡片右键菜单触发的动作 ID
+- `sdk.contextMenu.setItems(items)` — 动态声明卡片标题栏/右键菜单扩展项（支持 `icon`、`header`、`divider`、`checked`、`danger`、`confirmLabel`）
+- `sdk.contextMenu.open(x, y, items, onSelect)` — 在卡片内部任意条目上弹出宿主原生右键菜单
+- `sdk.ui.openForm({ title, description?, submitLabel?, fields })` — 调起宿主通用表单弹窗，返回 `Record<string, string> | null`
 
-### `sdk.storage`（需声明 `"storage"` 权限）
-数据按 `cardId` 隔离并经 Rust 后端原子写入 `plugin_data/<pluginId>.json`：
-- `await sdk.storage.get<T>(key)`
-- `await sdk.storage.set(key, value)`
-- `await sdk.storage.delete(key)`
-
-### `sdk.vault`（需声明 `"vault"` 权限）
-向当前托管空间的 `_plugins/<pluginId>/` 目录安全读写二进制文件（自动校验单段文件名）：
-- `await sdk.vault.writeBase64(fileName, base64Data): Promise<string>`
-- `await sdk.vault.readBase64(fileName): Promise<string>`
-- `await sdk.vault.delete(fileName): Promise<void>`
-
-### `sdk.toast`（需声明 `"toast"` 权限）
-- `sdk.toast.show(message, tone?)` — `tone` 可选 `'info' | 'success' | 'warning' | 'danger'`
+### 网络 (`net`)、命令 (`shell`) 与文件系统 (`fs`)
+- `await sdk.net.resolveDns(name, 'SRV' | 'A' | 'AAAA' | 'TXT')`
+- `await sdk.net.tcpConnect(host, port, timeoutMs?)` / `tcpWrite(connId, data)` / `tcpRead(connId, maxBytes?, timeoutMs?)` / `tcpClose(connId)`
+- `await sdk.net.udpExchange(host, port, data, timeoutMs?, maxBytes?)`
+- `await sdk.net.httpRequest({ url, method?, headers?, body?, timeoutMs? })`
+- `await sdk.shell.exec(program, args?, { cwd?, env?, timeoutMs? })` / `sdk.shell.open(target)`
+- `await sdk.fs.readText(path)` / `writeText(path, content)` / `readDir(path)` / `exists(path)`
 
 ---
 
-## 5. 主题自适应 CSS 变量
+## 4. 主题自适应 CSS 变量
 
 Shadow DOM 内部可直接继承宿主 `:root` CSS 变量，无需额外适配即可完美跟随浅色 / 深色模式：
 
@@ -101,4 +80,4 @@ Shadow DOM 内部可直接继承宿主 `:root` CSS 变量，无需额外适配�
 - 边框：`--sp-card-border`、`--sp-input-border`
 - 强调与状态：`--sp-accent`、`--sp-accent-soft`、`--sp-accent-text`、`--sp-success`、`--sp-danger`、`--sp-danger-soft`
 
-完整源码可参考仓库内的 [sample.stash](../plugins-samples/sample.stash/index.js)。
+完整示例可参考仓库内的 [sample.stash](../plugins-samples/sample.stash/index.js)。

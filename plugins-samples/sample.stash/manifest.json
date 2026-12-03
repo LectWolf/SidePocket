@@ -1,7 +1,7 @@
 {
   "id": "sample.stash",
   "name": "随手暂存篮",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "author": "SidePocket",
   "description": "拖入图片、动图、视频、文本或文件暂存；点击即复制（保留文本格式），支持悬浮预览与跨空间拖出",
   "icon": "inbox",

@@ -2,11 +2,42 @@ import { ipc } from '@/services/ipc'
 import type {
   ClipboardImportResult,
   ClipboardPayload,
+  DnsRecordResult,
   EffectiveTheme,
+  PluginContextMenuItem,
   PluginDragStartPayload,
+  PluginFormModalOptions,
+  PluginFsEntry,
+  PluginHttpRequest,
+  PluginHttpResponse,
   PluginVaultFileInfo,
   RichDropPayload,
+  ShellExecResult,
+  TcpConnectResult,
+  TcpReadResult,
+  UdpExchangeResult,
 } from '@/types/app'
+
+function bytesToBase64(input: Uint8Array | ArrayBuffer | string): string {
+  if (typeof input === 'string') return input
+  const bytes = input instanceof ArrayBuffer ? new Uint8Array(input) : input
+  let bin = ''
+  const chunk = 0x8000
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk))
+  }
+  return btoa(bin)
+}
+
+export function base64ToBytes(b64: string): Uint8Array {
+  if (!b64) return new Uint8Array(0)
+  const bin = atob(b64)
+  const out = new Uint8Array(bin.length)
+  for (let i = 0; i < bin.length; i += 1) {
+    out[i] = bin.charCodeAt(i)
+  }
+  return out
+}
 
 export interface ToastAction {
   label: string
@@ -44,6 +75,51 @@ export interface CardSDK {
     start: (payload: PluginDragStartPayload) => void
     onExternalDrop: (handler: (payload: RichDropPayload) => void | Promise<void>) => () => void
   }
+  net: {
+    resolveDns: (name: string, recordType?: 'SRV' | 'A' | 'AAAA' | 'TXT') => Promise<DnsRecordResult[]>
+    tcpConnect: (host: string, port: number, timeoutMs?: number) => Promise<TcpConnectResult>
+    tcpWrite: (connId: number, data: Uint8Array | ArrayBuffer | string) => Promise<void>
+    tcpRead: (
+      connId: number,
+      maxBytes?: number,
+      timeoutMs?: number,
+    ) => Promise<TcpReadResult & { bytes: Uint8Array }>
+    tcpClose: (connId: number) => Promise<void>
+    udpExchange: (
+      host: string,
+      port: number,
+      data: Uint8Array | ArrayBuffer | string,
+      timeoutMs?: number,
+      maxBytes?: number,
+    ) => Promise<UdpExchangeResult & { bytes: Uint8Array }>
+    httpRequest: (options: PluginHttpRequest) => Promise<PluginHttpResponse>
+  }
+  shell: {
+    exec: (
+      program: string,
+      args?: string[],
+      options?: { cwd?: string; env?: Record<string, string>; timeoutMs?: number },
+    ) => Promise<ShellExecResult>
+    open: (target: string) => Promise<void>
+  }
+  fs: {
+    readText: (path: string) => Promise<string>
+    writeText: (path: string, content: string) => Promise<void>
+    readDir: (path: string) => Promise<PluginFsEntry[]>
+    exists: (path: string) => Promise<boolean>
+  }
+  contextMenu: {
+    setItems: (items: PluginContextMenuItem[]) => void
+    open: (
+      x: number,
+      y: number,
+      items: PluginContextMenuItem[],
+      onSelect: (actionId: string) => void | Promise<void>,
+    ) => void
+  }
+  ui: {
+    openForm: (options: PluginFormModalOptions) => Promise<Record<string, string> | null>
+  }
   toast: {
     show: (
       message: string,
@@ -75,6 +151,14 @@ export function createCardSdk(opts: {
   subscribeConfig: (cb: (config: Record<string, unknown>) => void) => () => void
   patchConfig: (patch: Record<string, unknown>) => Promise<void>
   registerCardAction: (cb: (actionId: string) => void | Promise<void>) => () => void
+  setContextMenuItems: (items: PluginContextMenuItem[]) => void
+  openPopupMenu: (
+    x: number,
+    y: number,
+    items: PluginContextMenuItem[],
+    onSelect: (actionId: string) => void | Promise<void>,
+  ) => void
+  openFormModal: (options: PluginFormModalOptions) => Promise<Record<string, string> | null>
   showToast: (
     message: string,
     tone?: 'info' | 'success' | 'warning' | 'danger',
@@ -228,6 +312,140 @@ export function createCardSdk(opts: {
           throw new Error(`插件 ${opts.pluginId} 未声明 drag 权限`)
         }
         return opts.registerExternalDrop(handler)
+      },
+    },
+    net: {
+      async resolveDns(name: string, recordType: 'SRV' | 'A' | 'AAAA' | 'TXT' = 'A') {
+        if (!hasPerm('net')) {
+          throw new Error(`插件 ${opts.pluginId} 未声明 net 权限`)
+        }
+        return ipc.pluginNetDnsQuery(opts.pluginId, name, recordType)
+      },
+      async tcpConnect(host: string, port: number, timeoutMs?: number) {
+        if (!hasPerm('net')) {
+          throw new Error(`插件 ${opts.pluginId} 未声明 net 权限`)
+        }
+        return ipc.pluginNetTcpConnect(opts.pluginId, host, port, timeoutMs)
+      },
+      async tcpWrite(connId: number, data: Uint8Array | ArrayBuffer | string) {
+        if (!hasPerm('net')) {
+          throw new Error(`插件 ${opts.pluginId} 未声明 net 权限`)
+        }
+        return ipc.pluginNetTcpWrite(opts.pluginId, connId, bytesToBase64(data))
+      },
+      async tcpRead(connId: number, maxBytes?: number, timeoutMs?: number) {
+        if (!hasPerm('net')) {
+          throw new Error(`插件 ${opts.pluginId} 未声明 net 权限`)
+        }
+        const res = await ipc.pluginNetTcpRead(opts.pluginId, connId, maxBytes, timeoutMs)
+        return {
+          ...res,
+          bytes: base64ToBytes(res.dataBase64),
+        }
+      },
+      async tcpClose(connId: number) {
+        if (!hasPerm('net')) {
+          throw new Error(`插件 ${opts.pluginId} 未声明 net 权限`)
+        }
+        return ipc.pluginNetTcpClose(opts.pluginId, connId)
+      },
+      async udpExchange(
+        host: string,
+        port: number,
+        data: Uint8Array | ArrayBuffer | string,
+        timeoutMs?: number,
+        maxBytes?: number,
+      ) {
+        if (!hasPerm('net')) {
+          throw new Error(`插件 ${opts.pluginId} 未声明 net 权限`)
+        }
+        const res = await ipc.pluginNetUdpExchange(
+          opts.pluginId,
+          host,
+          port,
+          bytesToBase64(data),
+          timeoutMs,
+          maxBytes,
+        )
+        return {
+          ...res,
+          bytes: base64ToBytes(res.dataBase64),
+        }
+      },
+      async httpRequest(options: PluginHttpRequest) {
+        if (!hasPerm('net')) {
+          throw new Error(`插件 ${opts.pluginId} 未声明 net 权限`)
+        }
+        return ipc.pluginNetHttpRequest(opts.pluginId, options)
+      },
+    },
+    shell: {
+      async exec(
+        program: string,
+        args: string[] = [],
+        options?: { cwd?: string; env?: Record<string, string>; timeoutMs?: number },
+      ) {
+        if (!hasPerm('shell')) {
+          throw new Error(`插件 ${opts.pluginId} 未声明 shell 权限`)
+        }
+        return ipc.pluginShellExec(
+          opts.pluginId,
+          program,
+          args,
+          options?.cwd,
+          options?.env,
+          options?.timeoutMs,
+        )
+      },
+      async open(target: string) {
+        if (!hasPerm('shell')) {
+          throw new Error(`插件 ${opts.pluginId} 未声明 shell 权限`)
+        }
+        return ipc.pluginShellOpen(opts.pluginId, target)
+      },
+    },
+    fs: {
+      async readText(path: string) {
+        if (!hasPerm('fs')) {
+          throw new Error(`插件 ${opts.pluginId} 未声明 fs 权限`)
+        }
+        return ipc.pluginFsReadText(opts.pluginId, path)
+      },
+      async writeText(path: string, content: string) {
+        if (!hasPerm('fs')) {
+          throw new Error(`插件 ${opts.pluginId} 未声明 fs 权限`)
+        }
+        return ipc.pluginFsWriteText(opts.pluginId, path, content)
+      },
+      async readDir(path: string) {
+        if (!hasPerm('fs')) {
+          throw new Error(`插件 ${opts.pluginId} 未声明 fs 权限`)
+        }
+        return ipc.pluginFsReadDir(opts.pluginId, path)
+      },
+      async exists(path: string) {
+        if (!hasPerm('fs')) {
+          throw new Error(`插件 ${opts.pluginId} 未声明 fs 权限`)
+        }
+        return ipc.pluginFsExists(opts.pluginId, path)
+      },
+    },
+    contextMenu: {
+      setItems(items: PluginContextMenuItem[]) {
+        opts.setContextMenuItems(items)
+      },
+      open(
+        x: number,
+        y: number,
+        items: PluginContextMenuItem[],
+        onSelect: (actionId: string) => void | Promise<void>,
+      ) {
+        opts.openPopupMenu(x, y, items, onSelect)
+      },
+    },
+    ui: {
+      openForm(options: PluginFormModalOptions) {
+        return opts.openFormModal(options)
       },
     },
     toast: {

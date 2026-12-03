@@ -198,6 +198,109 @@ export interface BuiltinPluginBrief {
   name: string
 }
 
+export interface PluginImportPreview {
+  sourceDir: string
+  manifest: PluginManifest
+  alreadyInstalled: boolean
+  existingVersion: string | null
+}
+
+export interface PluginContextMenuItem {
+  id: string
+  label: string
+  icon?: string
+  shortcut?: string
+  danger?: boolean
+  disabled?: boolean
+  divider?: boolean
+  header?: boolean
+  checked?: boolean
+  confirmLabel?: string
+}
+
+export interface PluginFormFieldOption {
+  label: string
+  value: string
+}
+
+export interface PluginFormField {
+  key: string
+  label: string
+  type?: 'text' | 'number' | 'select' | 'textarea'
+  value?: string | number
+  placeholder?: string
+  required?: boolean
+  options?: PluginFormFieldOption[]
+  hint?: string
+}
+
+export interface PluginFormModalOptions {
+  title: string
+  description?: string
+  submitLabel?: string
+  cancelLabel?: string
+  fields: PluginFormField[]
+}
+
+export interface DnsRecordResult {
+  recordType: string
+  name: string
+  target: string | null
+  port: number | null
+  priority: number | null
+  weight: number | null
+  address: string | null
+  text: string | null
+  ttl: number
+}
+
+export interface TcpConnectResult {
+  connId: number
+  peerAddr: string
+  connectMs: number
+}
+
+export interface TcpReadResult {
+  dataBase64: string
+  eof: boolean
+  elapsedMs: number
+}
+
+export interface UdpExchangeResult {
+  dataBase64: string
+  peerAddr: string
+  rttMs: number
+}
+
+export interface PluginHttpRequest {
+  url: string
+  method?: string
+  headers?: Record<string, string>
+  body?: string
+  timeoutMs?: number
+}
+
+export interface PluginHttpResponse {
+  status: number
+  bodyText: string
+  bodyBase64: string
+}
+
+export interface ShellExecResult {
+  exitCode: number
+  stdout: string
+  stderr: string
+  timedOut: boolean
+}
+
+export interface PluginFsEntry {
+  name: string
+  path: string
+  isDir: boolean
+  sizeBytes: number
+  modifiedMs: number
+}
+
 export type MediaKind = 'image' | 'video' | 'audio' | 'file'
 
 export interface PluginVaultFileInfo {

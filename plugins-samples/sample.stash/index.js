@@ -239,6 +239,39 @@ export default {
     }
     if (disposed) return
 
+    function syncCardMenu() {
+      const heightLabels = [
+        ['compact', '紧凑窗口'],
+        ['medium', '标准窗口'],
+        ['tall', '加高窗口'],
+      ]
+      sdk.contextMenu?.setItems([
+        { id: 'stash:paste', label: '粘贴剪贴板内容', icon: 'paste' },
+        { id: 'div-stash-cap', label: '', divider: true },
+        { id: 'hdr-stash-cap', label: '最多保留条数', header: true },
+        ...CAPACITIES.map((cap) => ({
+          id: `stash-cap:${cap}`,
+          label: `保留 ${cap} 条`,
+          checked: config.maxItems === cap,
+        })),
+        { id: 'div-stash-h', label: '', divider: true },
+        { id: 'hdr-stash-h', label: '滚动窗口高度', header: true },
+        ...heightLabels.map(([hid, hlabel]) => ({
+          id: `stash-height:${hid}`,
+          label: hlabel,
+          checked: config.heightMode === hid,
+        })),
+        { id: 'div-stash-clear', label: '', divider: true },
+        {
+          id: 'stash:clear-unpinned',
+          label: '清空未置顶条目',
+          confirmLabel: '再次点击确认清空',
+          icon: 'trash',
+          danger: true,
+        },
+      ])
+    }
+
     async function persistItems() {
       await sdk.storage.set(STORAGE_ITEMS, items)
     }
@@ -959,6 +992,7 @@ export default {
       const hChanged = nextCfg.heightMode !== config.heightMode
       if (!capChanged && !hChanged) return
       config = nextCfg
+      syncCardMenu()
       if (capChanged) {
         const evicted = await enforceCapacity()
         if (evicted > 0) {
@@ -984,6 +1018,29 @@ export default {
           return
         }
         await deleteItemsWithUndo(targetIds, `已清空 ${targetIds.length} 条未置顶内容`)
+      } else if (actionId.startsWith('stash-cap:')) {
+        const cap = Number(actionId.slice('stash-cap:'.length))
+        if (CAPACITIES.includes(cap)) {
+          config = { ...config, maxItems: cap }
+          syncCardMenu()
+          const evicted = await enforceCapacity()
+          if (evicted > 0) {
+            await persistItems()
+          }
+          await sdk.updateConfig({ maxItems: cap })
+          render()
+          sdk.toast.show(`已将上限设为 ${cap} 条`, 'success')
+        }
+      } else if (actionId.startsWith('stash-height:')) {
+        const hm = actionId.slice('stash-height:'.length)
+        const names = { compact: '紧凑窗口', medium: '标准窗口', tall: '加高窗口' }
+        if (names[hm]) {
+          config = { ...config, heightMode: hm }
+          syncCardMenu()
+          await sdk.updateConfig({ heightMode: hm })
+          render()
+          sdk.toast.show(`已切换为${names[hm]}`)
+        }
       }
     })
 
@@ -994,6 +1051,7 @@ export default {
     window.addEventListener('keydown', onDocKeyDown)
     window.addEventListener('wheel', onWindowWheel, { passive: false })
 
+    syncCardMenu()
     hydrateAllPaths()
     render()
 

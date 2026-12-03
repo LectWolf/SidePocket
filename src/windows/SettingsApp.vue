@@ -39,6 +39,7 @@ import SpSwitch from '@/components/ui/SpSwitch.vue'
 import SpToastHost from '@/components/ui/SpToastHost.vue'
 import SpWindowBar from '@/components/ui/SpWindowBar.vue'
 import { useToast } from '@/composables/useToast'
+import { describePluginPermission } from '@/plugins/permissions'
 import { ipc } from '@/services/ipc'
 import { useAppStore } from '@/stores/app'
 import { formatBackupReason } from '@/utils/backup'
@@ -48,6 +49,7 @@ import type {
   DockSide,
   FileOpenMode,
   InstalledPluginInfo,
+  PluginImportPreview,
   RunningWindowInfo,
   ThemeMode,
   UpdateChannel,
@@ -75,6 +77,7 @@ const installedPlugins = ref<InstalledPluginInfo[]>([])
 const missingBuiltins = ref<BuiltinPluginBrief[]>([])
 const pluginsBusy = ref(false)
 const armedUninstallId = ref<string | null>(null)
+const importPreview = ref<PluginImportPreview | null>(null)
 const vaultMigrating = ref(false)
 const dataMigrating = ref(false)
 const checkingUpdate = ref(false)
@@ -529,16 +532,49 @@ async function handleTogglePlugin(pluginId: string, enabled: boolean) {
 async function handleImportPlugin() {
   pluginsBusy.value = true
   try {
-    const info = await ipc.importPluginDialog()
-    if (info) {
-      await refreshInstalledPlugins()
-      toast.show(`已导入插件「${info.manifest.name}」v${info.manifest.version}`, 'success')
+    const preview = await ipc.inspectPluginDialog()
+    if (preview) {
+      importPreview.value = preview
     }
   } catch (err) {
     toast.show(String(err), 'danger')
   } finally {
     pluginsBusy.value = false
   }
+}
+
+async function confirmImportPreview() {
+  const preview = importPreview.value
+  if (!preview) return
+  pluginsBusy.value = true
+  try {
+    const info = await ipc.confirmImportPlugin(preview.sourceDir)
+    importPreview.value = null
+    await refreshInstalledPlugins()
+    toast.show(`已导入扩展「${info.manifest.name}」v${info.manifest.version}`, 'success')
+  } catch (err) {
+    toast.show(String(err), 'danger')
+  } finally {
+    pluginsBusy.value = false
+  }
+}
+
+function hasElevatedOrHighRisk(perms: string[]): boolean {
+  return perms.some((p) => {
+    const r = describePluginPermission(p).risk
+    return r === 'high' || r === 'elevated'
+  })
+}
+
+function permBadgeClass(perm: string): string {
+  const risk = describePluginPermission(perm).risk
+  if (risk === 'high') {
+    return 'bg-[var(--sp-danger-soft)] text-[var(--sp-danger)] border-[var(--sp-danger)]/25'
+  }
+  if (risk === 'elevated') {
+    return 'bg-amber-500/12 text-amber-600 dark:text-amber-300 border-amber-500/25'
+  }
+  return 'bg-[var(--sp-surface-elevated)] text-[var(--sp-text-secondary)] border-[var(--sp-card-border)]'
 }
 
 async function handleOpenPluginsDir() {
@@ -1301,24 +1337,48 @@ onBeforeUnmount(() => {
                     <p v-if="plugin.manifest.description" class="text-[11.5px] text-[var(--sp-text-secondary)]">
                       {{ plugin.manifest.description }}
                     </p>
+
+                    <div class="flex flex-wrap items-center gap-1 pt-0.5">
+                      <template v-if="plugin.manifest.permissions.length > 0">
+                        <span
+                          v-for="perm in plugin.manifest.permissions"
+                          :key="perm"
+                          :title="describePluginPermission(perm).description"
+                          class="inline-flex items-center rounded border px-1.5 py-[1px] text-[10px] font-medium"
+                          :class="permBadgeClass(perm)"
+                        >
+                          {{ describePluginPermission(perm).label }}
+                        </span>
+                      </template>
+                      <span
+                        v-else
+                        class="inline-flex items-center rounded border border-[var(--sp-card-border)] bg-[var(--sp-surface-elevated)] px-1.5 py-[1px] text-[10px] text-[var(--sp-text-muted)]"
+                      >
+                        无特殊权限
+                      </span>
+                    </div>
                   </div>
 
-                  <div class="flex shrink-0 items-center gap-2.5">
+                  <div class="flex shrink-0 items-center gap-2">
                     <SpSwitch
                       :model-value="plugin.enabled"
                       :disabled="Boolean(plugin.error)"
                       @update:model-value="handleTogglePlugin(plugin.manifest.id, $event)"
                     />
-                    <SpButton
-                      size="sm"
-                      :variant="armedUninstallId === plugin.manifest.id ? 'danger' : 'ghost'"
+                    <button
+                      type="button"
+                      :aria-label="armedUninstallId === plugin.manifest.id ? '再次点击确认卸载' : '卸载扩展'"
+                      :title="armedUninstallId === plugin.manifest.id ? '再次点击确认卸载' : '卸载扩展'"
+                      class="inline-flex h-7 w-7 items-center justify-center rounded-[var(--sp-radius-control)] transition-all duration-150 cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-[var(--sp-accent)]"
+                      :class="
+                        armedUninstallId === plugin.manifest.id
+                          ? 'bg-[var(--sp-danger)] text-white shadow-sm'
+                          : 'text-[var(--sp-text-muted)] hover:bg-[var(--sp-danger-soft)] hover:text-[var(--sp-danger)]'
+                      "
                       @click="handleUninstallPlugin(plugin)"
                     >
                       <Trash2 class="h-3.5 w-3.5" />
-                      <span>
-                        {{ armedUninstallId === plugin.manifest.id ? '确认卸载' : '卸载' }}
-                      </span>
-                    </SpButton>
+                    </button>
                   </div>
                 </div>
               </div>
@@ -1436,6 +1496,115 @@ onBeforeUnmount(() => {
       <template #footer>
         <SpButton variant="primary" size="sm" @click="windowPickerVisible = false">
           完成
+        </SpButton>
+      </template>
+    </SpModal>
+
+    <SpModal
+      :visible="importPreview !== null"
+      :title="
+        importPreview
+          ? importPreview.alreadyInstalled
+            ? `覆盖更新扩展「${importPreview.manifest.name}」？`
+            : `确认导入扩展「${importPreview.manifest.name}」？`
+          : ''
+      "
+      width-class="max-w-[460px]"
+      @close="importPreview = null"
+    >
+      <div v-if="importPreview" class="space-y-3 text-xs">
+        <div class="rounded-[var(--sp-radius-control)] border border-[var(--sp-card-border)] bg-[var(--sp-surface-subtle)] p-3 space-y-1">
+          <div class="flex flex-wrap items-center gap-1.5">
+            <span class="font-semibold text-[var(--sp-text-primary)]">
+              {{ importPreview.manifest.name }}
+            </span>
+            <span class="rounded bg-[var(--sp-surface-elevated)] px-1.5 py-[1px] text-[10px] text-[var(--sp-text-secondary)]">
+              v{{ importPreview.manifest.version }}
+            </span>
+            <span
+              v-if="importPreview.alreadyInstalled"
+              class="rounded bg-[var(--sp-accent-soft)] px-1.5 py-[1px] text-[10px] text-[var(--sp-accent-text)]"
+            >
+              将覆盖现有 v{{ importPreview.existingVersion ?? '?' }}
+            </span>
+          </div>
+          <div class="text-[11px] text-[var(--sp-text-muted)]">
+            ID：{{ importPreview.manifest.id }}
+            <span v-if="importPreview.manifest.author"> · 作者：{{ importPreview.manifest.author }}</span>
+          </div>
+          <p v-if="importPreview.manifest.description" class="pt-0.5 text-[11.5px] text-[var(--sp-text-secondary)]">
+            {{ importPreview.manifest.description }}
+          </p>
+        </div>
+
+        <div class="space-y-1.5">
+          <div class="text-[11.5px] font-medium text-[var(--sp-text-primary)]">
+            该扩展申请了以下权限：
+          </div>
+          <div
+            v-if="importPreview.manifest.permissions.length > 0"
+            class="max-h-44 space-y-1.5 overflow-y-auto pr-1"
+          >
+            <div
+              v-for="perm in importPreview.manifest.permissions"
+              :key="perm"
+              class="flex items-start justify-between gap-2 rounded-[var(--sp-radius-control)] border px-2.5 py-2"
+              :class="
+                describePluginPermission(perm).risk === 'high'
+                  ? 'border-[var(--sp-danger)]/35 bg-[var(--sp-danger-soft)]'
+                  : describePluginPermission(perm).risk === 'elevated'
+                    ? 'border-amber-500/35 bg-amber-500/10'
+                    : 'border-[var(--sp-card-border)] bg-[var(--sp-surface-subtle)]'
+              "
+            >
+              <div class="min-w-0 space-y-0.5">
+                <div class="flex items-center gap-1.5">
+                  <span class="font-medium text-[var(--sp-text-primary)]">
+                    {{ describePluginPermission(perm).label }}
+                  </span>
+                  <span class="font-mono text-[10px] text-[var(--sp-text-muted)]">{{ perm }}</span>
+                </div>
+                <p class="text-[11px] text-[var(--sp-text-secondary)]">
+                  {{ describePluginPermission(perm).description }}
+                </p>
+              </div>
+              <span
+                v-if="describePluginPermission(perm).risk === 'high'"
+                class="shrink-0 rounded bg-[var(--sp-danger)] px-1.5 py-[1px] text-[10px] font-medium text-white"
+              >
+                高权限
+              </span>
+              <span
+                v-else-if="describePluginPermission(perm).risk === 'elevated'"
+                class="shrink-0 rounded bg-amber-500/20 px-1.5 py-[1px] text-[10px] font-medium text-amber-600 dark:text-amber-300"
+              >
+                网络
+              </span>
+            </div>
+          </div>
+          <div
+            v-else
+            class="rounded-[var(--sp-radius-control)] border border-[var(--sp-card-border)] bg-[var(--sp-surface-subtle)] px-2.5 py-2 text-[11.5px] text-[var(--sp-text-muted)]"
+          >
+            该扩展未申请任何系统权限，仅运行于隔离界面中。
+          </div>
+        </div>
+
+        <div
+          v-if="hasElevatedOrHighRisk(importPreview.manifest.permissions)"
+          class="flex items-start gap-2 rounded-[var(--sp-radius-control)] border border-[var(--sp-danger)]/35 bg-[var(--sp-danger-soft)] p-2.5 text-[11px] text-[var(--sp-danger)]"
+        >
+          <AlertTriangle class="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          <span>请仅导入来源可信的扩展：网络、磁盘或命令执行权限允许扩展直接与外部主机或本机系统交互。</span>
+        </div>
+      </div>
+
+      <template #footer>
+        <SpButton variant="ghost" :disabled="pluginsBusy" @click="importPreview = null">
+          取消
+        </SpButton>
+        <SpButton variant="primary" :disabled="pluginsBusy" @click="confirmImportPreview">
+          信任并导入
         </SpButton>
       </template>
     </SpModal>

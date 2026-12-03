@@ -1,18 +1,28 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
+  Activity,
   AlertTriangle,
+  ArrowDown,
   ArrowLeft,
+  ArrowUp,
+  Bell,
+  Calendar,
   Check,
   ChevronDown,
   ClipboardPaste,
   Clock,
+  Code,
+  Copy,
+  Cpu,
+  Database,
   ExternalLink,
   FileText,
   Folder,
   FolderInput,
   FolderOpen,
   FolderPlus,
+  Globe,
   Inbox,
   LayoutGrid,
   List,
@@ -23,12 +33,15 @@ import {
   PinOff,
   Plus,
   Puzzle,
+  RefreshCw,
   RotateCcw,
   Search,
+  Server,
   Settings,
   Shield,
   SlidersHorizontal,
   Sparkles,
+  Terminal,
   Timer,
   Trash2,
   XCircle,
@@ -43,6 +56,7 @@ import SpInput from '@/components/ui/SpInput.vue'
 import SpModal from '@/components/ui/SpModal.vue'
 import SpRecoveryModal from '@/components/ui/SpRecoveryModal.vue'
 import SpScrollArea from '@/components/ui/SpScrollArea.vue'
+import SpSelect from '@/components/ui/SpSelect.vue'
 import SpToastHost from '@/components/ui/SpToastHost.vue'
 import { useFileIcons } from '@/composables/useFileIcons'
 import { useToast } from '@/composables/useToast'
@@ -55,7 +69,9 @@ import type {
   FileEntry,
   IngestSummary,
   InstalledPluginInfo,
+  PluginContextMenuItem,
   PluginDragStartPayload,
+  PluginFormModalOptions,
   RecentEntry,
   RichDropPayload,
   SpaceTab,
@@ -116,6 +132,33 @@ const ctrlHeld = ref(false)
 const pluginDropHandlers = new Map<string, (payload: RichDropPayload) => void | Promise<void>>()
 const pluginActionHandlers = new Map<string, (actionId: string) => void | Promise<void>>()
 const pluginDropCapableIds = ref<Set<string>>(new Set())
+const pluginContextMenus = ref<Record<string, PluginContextMenuItem[]>>({})
+const pluginPopupMenu = ref<{
+  visible: boolean
+  x: number
+  y: number
+  items: ContextMenuItem[]
+  onSelect: ((actionId: string) => void | Promise<void>) | null
+}>({
+  visible: false,
+  x: 0,
+  y: 0,
+  items: [],
+  onSelect: null,
+})
+const pluginFormDialog = ref<{
+  visible: boolean
+  options: PluginFormModalOptions | null
+  values: Record<string, string>
+  errorMsg: string | null
+  resolve: ((result: Record<string, string> | null) => void) | null
+}>({
+  visible: false,
+  options: null,
+  values: {},
+  errorMsg: null,
+  resolve: null,
+})
 const internalFileDrag = ref<{
   sourceCardId: string
   sourceSpaceId: string
@@ -398,6 +441,8 @@ watch(
     () => recentMenu.value.visible,
     () => spaceMenu.value.visible,
     () => desktopMenu.value.visible,
+    () => pluginPopupMenu.value.visible,
+    () => pluginFormDialog.value.visible,
     () => renameDialog.value.visible,
     () => newFolderDialog.value.visible,
     () => newSpaceDialog.value.visible,
@@ -411,11 +456,51 @@ watch(
   },
 )
 
-function resolvePluginIcon(iconKey: string) {
-  if (iconKey === 'timer') return Timer
-  if (iconKey === 'mic') return Mic
-  if (iconKey === 'inbox') return Inbox
-  return Puzzle
+const GENERIC_ICON_MAP: Record<string, unknown> = {
+  timer: Timer,
+  mic: Mic,
+  inbox: Inbox,
+  server: Server,
+  globe: Globe,
+  terminal: Terminal,
+  activity: Activity,
+  cpu: Cpu,
+  database: Database,
+  code: Code,
+  calendar: Calendar,
+  bell: Bell,
+  plus: Plus,
+  refresh: RefreshCw,
+  paste: ClipboardPaste,
+  copy: Copy,
+  pencil: Pencil,
+  trash: Trash2,
+  check: Check,
+  clock: Clock,
+  'arrow-up': ArrowUp,
+  'arrow-down': ArrowDown,
+  sliders: SlidersHorizontal,
+  external: ExternalLink,
+  puzzle: Puzzle,
+}
+
+function resolvePluginIcon(iconKey?: string) {
+  if (!iconKey) return Puzzle
+  return GENERIC_ICON_MAP[iconKey] ?? Puzzle
+}
+
+function toHostContextMenuItems(items: PluginContextMenuItem[]): ContextMenuItem[] {
+  return items.map((item) => ({
+    id: item.id,
+    label: item.label,
+    icon: item.checked ? Check : item.icon ? resolvePluginIcon(item.icon) : undefined,
+    shortcut: item.shortcut,
+    danger: item.danger,
+    disabled: item.disabled,
+    divider: item.divider,
+    header: item.header,
+    confirmLabel: item.confirmLabel,
+  }))
 }
 
 const addablePlugins = computed<AddablePlugin[]>(() => {
@@ -668,46 +753,10 @@ const cardMenuItems = computed<ContextMenuItem[]>(() => {
         icon: card.viewMode === 'grid' ? List : LayoutGrid,
       })
     }
-    if (card.pluginId === 'sample.stash') {
-      const maxItems = Number(card.config?.maxItems ?? 20)
-      const heightMode = String(card.config?.heightMode ?? 'medium')
-      items.push({
-        id: 'stash:paste',
-        label: '粘贴剪贴板内容',
-        icon: ClipboardPaste,
-      })
-      items.push({ id: 'div-stash-cap', label: '', divider: true })
-      items.push({ id: 'hdr-stash-cap', label: '最多保留条数', header: true })
-      for (const cap of [10, 20, 50, 100]) {
-        items.push({
-          id: `stash-cap:${cap}`,
-          label: `保留 ${cap} 条`,
-          icon: maxItems === cap ? Check : undefined,
-        })
-      }
-      items.push({ id: 'div-stash-h', label: '', divider: true })
-      items.push({ id: 'hdr-stash-h', label: '滚动窗口高度', header: true })
-      const heightLabels: Array<[string, string]> = [
-        ['compact', '紧凑窗口'],
-        ['medium', '标准窗口'],
-        ['tall', '加高窗口'],
-      ]
-      for (const [hid, hlabel] of heightLabels) {
-        items.push({
-          id: `stash-height:${hid}`,
-          label: hlabel,
-          icon: heightMode === hid ? Check : undefined,
-        })
-      }
-      items.push({ id: 'div-stash-clear', label: '', divider: true })
-      items.push({
-        id: 'stash:clear-unpinned',
-        label: '清空未置顶条目',
-        confirmLabel: '再次点击确认清空',
-        icon: Trash2,
-        danger: true,
-      })
-      items.push({ id: 'div-stash-rename', label: '', divider: true })
+    const customItems = pluginContextMenus.value[card.id]
+    if (customItems && customItems.length > 0) {
+      items.push(...toHostContextMenuItems(customItems))
+      items.push({ id: 'div-plugin-end', label: '', divider: true })
     }
     items.push({ id: 'rename', label: '重命名卡片', icon: Pencil })
     if (card.pluginId === 'core.recent') {
@@ -878,32 +927,6 @@ async function onCardMenuSelect(actionId: string) {
     await changeMirrorDirectory(card)
   } else if (actionId === 'reset-order') {
     await resetCardFileOrder(card)
-  } else if (actionId.startsWith('stash-cap:')) {
-    const cap = Number(actionId.slice('stash-cap:'.length))
-    if ([10, 20, 50, 100].includes(cap)) {
-      await store.updateCard(card.id, {
-        config: { ...(card.config ?? {}), maxItems: cap },
-      })
-      toast.show(`已将「${card.title}」上限设为 ${cap} 条`, 'success')
-    }
-  } else if (actionId.startsWith('stash-height:')) {
-    const hm = actionId.slice('stash-height:'.length)
-    const names: Record<string, string> = {
-      compact: '紧凑窗口',
-      medium: '标准窗口',
-      tall: '加高窗口',
-    }
-    if (names[hm]) {
-      await store.updateCard(card.id, {
-        config: { ...(card.config ?? {}), heightMode: hm },
-      })
-      toast.show(`已切换为${names[hm]}`)
-    }
-  } else if (actionId === 'stash:paste' || actionId === 'stash:clear-unpinned') {
-    const handler = pluginActionHandlers.get(card.id)
-    if (handler) {
-      await handler(actionId)
-    }
   } else if (actionId === 'clear-recent') {
     const prevSnapshot = [...recentItems.value]
     await ipc.clearRecentItems()
@@ -925,6 +948,11 @@ async function onCardMenuSelect(actionId: string) {
           toast.show(`已撤回移除「${removedCard.title}」`, 'success')
         },
       })
+    }
+  } else {
+    const handler = pluginActionHandlers.get(card.id)
+    if (handler) {
+      await handler(actionId)
     }
   }
 }
@@ -1275,6 +1303,107 @@ function registerPluginActionHandler(
   }
 }
 
+function registerPluginContextMenu(cardId: string, items: PluginContextMenuItem[] | null) {
+  const next = { ...pluginContextMenus.value }
+  if (items && items.length > 0) {
+    next[cardId] = items
+  } else {
+    delete next[cardId]
+  }
+  pluginContextMenus.value = next
+}
+
+function openPluginPopupMenu(
+  x: number,
+  y: number,
+  items: PluginContextMenuItem[],
+  onSelect: (actionId: string) => void | Promise<void>,
+) {
+  pluginPopupMenu.value = {
+    visible: true,
+    x,
+    y,
+    items: toHostContextMenuItems(items),
+    onSelect,
+  }
+}
+
+function onPluginPopupMenuSelect(actionId: string) {
+  const cb = pluginPopupMenu.value.onSelect
+  pluginPopupMenu.value.visible = false
+  pluginPopupMenu.value.onSelect = null
+  if (cb) {
+    void cb(actionId)
+  }
+}
+
+function openPluginFormModal(
+  options: PluginFormModalOptions,
+): Promise<Record<string, string> | null> {
+  if (pluginFormDialog.value.resolve) {
+    pluginFormDialog.value.resolve(null)
+  }
+  const initialValues: Record<string, string> = {}
+  for (const f of options.fields) {
+    if (f.value !== undefined && f.value !== null) {
+      initialValues[f.key] = String(f.value)
+    } else if (f.type === 'select' && f.options && f.options.length > 0) {
+      initialValues[f.key] = f.options[0].value
+    } else {
+      initialValues[f.key] = ''
+    }
+  }
+  return new Promise((resolve) => {
+    pluginFormDialog.value = {
+      visible: true,
+      options,
+      values: initialValues,
+      errorMsg: null,
+      resolve,
+    }
+  })
+}
+
+function cancelPluginForm() {
+  const resolve = pluginFormDialog.value.resolve
+  pluginFormDialog.value = {
+    visible: false,
+    options: null,
+    values: {},
+    errorMsg: null,
+    resolve: null,
+  }
+  resolve?.(null)
+}
+
+function submitPluginForm() {
+  const opts = pluginFormDialog.value.options
+  if (!opts) {
+    cancelPluginForm()
+    return
+  }
+  for (const field of opts.fields) {
+    const val = (pluginFormDialog.value.values[field.key] ?? '').trim()
+    if (field.required && !val) {
+      pluginFormDialog.value.errorMsg = `请填写「${field.label}」`
+      return
+    }
+  }
+  const result: Record<string, string> = {}
+  for (const field of opts.fields) {
+    result[field.key] = pluginFormDialog.value.values[field.key] ?? ''
+  }
+  const resolve = pluginFormDialog.value.resolve
+  pluginFormDialog.value = {
+    visible: false,
+    options: null,
+    values: {},
+    errorMsg: null,
+    resolve: null,
+  }
+  resolve?.(result)
+}
+
 function hitTestPluginDropAtLogical(x: number, y: number): string | null {
   const el = document.elementFromPoint(x, y)
   const pluginEl = el?.closest('[data-plugin-drop-id]') as HTMLElement | null
@@ -1348,12 +1477,14 @@ function findFirstDropCardInSpace(spaceId: string, allowFileCards = true): CardI
     )
     if (fileCard) return fileCard
   }
-  return store.state.workspace.cards.find(
-    (c) =>
-      c.spaceId === spaceId &&
-      c.pluginId === 'sample.stash' &&
-      !store.state.disabledPlugins.includes(c.pluginId),
-  )
+  return store.state.workspace.cards.find((c) => {
+    if (c.spaceId !== spaceId || store.state.disabledPlugins.includes(c.pluginId)) {
+      return false
+    }
+    if (pluginDropHandlers.has(c.id)) return true
+    const info = installedPlugins.value.find((p) => p.manifest.id === c.pluginId)
+    return Boolean(info?.enabled && info.manifest.permissions.includes('drag'))
+  })
 }
 
 async function dropPathsIntoCard(targetCardId: string, paths: string[], copyMode: boolean) {
@@ -2503,6 +2634,9 @@ onBeforeUnmount(() => {
                   :disabled="store.state.disabledPlugins.includes(card.pluginId)"
                   :register-drop-handler="registerPluginDropHandler"
                   :register-action-handler="registerPluginActionHandler"
+                  :register-context-menu="registerPluginContextMenu"
+                  :open-popup-menu="openPluginPopupMenu"
+                  :open-form-modal="openPluginFormModal"
                   @plugin-drag-start="onPluginDragStart"
                 />
               </template>
@@ -2721,6 +2855,75 @@ onBeforeUnmount(() => {
       @close="desktopMenu.visible = false"
       @select="onDesktopMenuSelect"
     />
+
+    <!-- 扩展插件通用弹出菜单 -->
+    <SpContextMenu
+      :visible="pluginPopupMenu.visible"
+      :x="pluginPopupMenu.x"
+      :y="pluginPopupMenu.y"
+      :items="pluginPopupMenu.items"
+      @close="pluginPopupMenu.visible = false"
+      @select="onPluginPopupMenuSelect"
+    />
+
+    <!-- 扩展插件通用表单弹窗 -->
+    <SpModal
+      :visible="pluginFormDialog.visible"
+      :title="pluginFormDialog.options?.title ?? ''"
+      :description="pluginFormDialog.options?.description"
+      width-class="max-w-[380px]"
+      @close="cancelPluginForm"
+    >
+      <div v-if="pluginFormDialog.options" class="space-y-3">
+        <div
+          v-for="field in pluginFormDialog.options.fields"
+          :key="field.key"
+          class="space-y-1"
+        >
+          <label class="block text-[11.5px] font-medium text-[var(--sp-text-secondary)]">
+            {{ field.label }}
+            <span v-if="field.required" class="text-[var(--sp-danger)]">*</span>
+          </label>
+          <SpSelect
+            v-if="field.type === 'select' && field.options"
+            :model-value="pluginFormDialog.values[field.key] ?? ''"
+            :options="field.options"
+            class="w-full"
+            @update:model-value="pluginFormDialog.values[field.key] = String($event); pluginFormDialog.errorMsg = null"
+          />
+          <textarea
+            v-else-if="field.type === 'textarea'"
+            v-model="pluginFormDialog.values[field.key]"
+            rows="3"
+            :placeholder="field.placeholder"
+            class="w-full rounded-[var(--sp-radius-control)] border border-[var(--sp-input-border)] bg-[var(--sp-surface-subtle)] px-2.5 py-1.5 text-xs text-[var(--sp-text-primary)] placeholder:text-[var(--sp-text-muted)] outline-none focus:border-[var(--sp-accent)]"
+            @input="pluginFormDialog.errorMsg = null"
+          />
+          <SpInput
+            v-else
+            :model-value="pluginFormDialog.values[field.key] ?? ''"
+            :type="field.type === 'number' ? 'number' : 'text'"
+            :placeholder="field.placeholder"
+            @update:model-value="pluginFormDialog.values[field.key] = String($event); pluginFormDialog.errorMsg = null"
+            @keydown.enter="submitPluginForm"
+          />
+          <p v-if="field.hint" class="text-[10.5px] text-[var(--sp-text-muted)]">
+            {{ field.hint }}
+          </p>
+        </div>
+        <p v-if="pluginFormDialog.errorMsg" class="text-[11px] font-medium text-[var(--sp-danger)]">
+          {{ pluginFormDialog.errorMsg }}
+        </p>
+      </div>
+      <template #footer>
+        <SpButton variant="ghost" @click="cancelPluginForm">
+          {{ pluginFormDialog.options?.cancelLabel ?? '取消' }}
+        </SpButton>
+        <SpButton variant="primary" @click="submitPluginForm">
+          {{ pluginFormDialog.options?.submitLabel ?? '确定' }}
+        </SpButton>
+      </template>
+    </SpModal>
 
     <!-- 重命名弹窗 -->
     <SpModal

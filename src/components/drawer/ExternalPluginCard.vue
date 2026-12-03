@@ -8,7 +8,9 @@ import { ipc } from '@/services/ipc'
 import type {
   CardInstance,
   EffectiveTheme,
+  PluginContextMenuItem,
   PluginDragStartPayload,
+  PluginFormModalOptions,
   RichDropPayload,
 } from '@/types/app'
 
@@ -24,6 +26,14 @@ const props = defineProps<{
     cardId: string,
     handler: ((actionId: string) => void | Promise<void>) | null,
   ) => void
+  registerContextMenu?: (cardId: string, items: PluginContextMenuItem[] | null) => void
+  openPopupMenu?: (
+    x: number,
+    y: number,
+    items: PluginContextMenuItem[],
+    onSelect: (actionId: string) => void | Promise<void>,
+  ) => void
+  openFormModal?: (options: PluginFormModalOptions) => Promise<Record<string, string> | null>
 }>()
 
 const emit = defineEmits<{
@@ -45,6 +55,7 @@ async function cleanupActiveModule() {
   configListeners.clear()
   props.registerDropHandler?.(props.card.id, null)
   props.registerActionHandler?.(props.card.id, null)
+  props.registerContextMenu?.(props.card.id, null)
   if (activeMod?.unmount) {
     try {
       await activeMod.unmount()
@@ -114,6 +125,16 @@ async function mountPlugin() {
         return () => {
           props.registerActionHandler?.(props.card.id, null)
         }
+      },
+      setContextMenuItems: (items) => {
+        props.registerContextMenu?.(props.card.id, items)
+      },
+      openPopupMenu: (x, y, items, onSelect) => {
+        props.openPopupMenu?.(x, y, items, onSelect)
+      },
+      openFormModal: (options) => {
+        if (!props.openFormModal) return Promise.resolve(null)
+        return props.openFormModal(options)
       },
       showToast: (msg, tone, durationMs, action) =>
         toast.show(msg, tone, durationMs, action),

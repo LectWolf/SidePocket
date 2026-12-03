@@ -3,12 +3,15 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::http::{header, Request, Response, StatusCode};
 
 use crate::storage::engine::StorageEngine;
@@ -425,6 +428,33 @@ pub fn import_plugin_from_dir(
         dir_path: dest_dir.to_string_lossy().into_owned(),
         is_sample,
         error: None,
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginImportPreview {
+    pub source_dir: String,
+    pub manifest: PluginManifest,
+    pub already_installed: bool,
+    pub existing_version: Option<String>,
+}
+
+pub fn inspect_plugin_dir(plugins_dir: &Path, src_dir: &Path) -> Result<PluginImportPreview, String> {
+    if !src_dir.is_dir() {
+        return Err("请选择有效的插件文件夹".to_string());
+    }
+    let manifest = read_manifest(src_dir)?;
+    let entry_path = resolve_plugin_subpath(src_dir, &manifest.entry)?;
+    if !entry_path.is_file() {
+        return Err(format!("找不到入口文件: {}", manifest.entry));
+    }
+    let existing_manifest = read_manifest(&plugins_dir.join(&manifest.id)).ok();
+    Ok(PluginImportPreview {
+        source_dir: src_dir.to_string_lossy().into_owned(),
+        manifest,
+        already_installed: existing_manifest.is_some(),
+        existing_version: existing_manifest.map(|m| m.version),
     })
 }
 
@@ -957,6 +987,747 @@ pub fn plugin_vault_fetch_image_url(
     })
 }
 
+// =============================================================================
+// 通用扩展能力：网络（DNS / TCP / UDP / HTTP）、命令与文件系统（需在 manifest 声明权限）
+// =============================================================================
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DnsRecordResult {
+    pub record_type: String,
+    pub name: String,
+    pub target: Option<String>,
+    pub port: Option<u16>,
+    pub priority: Option<u16>,
+    pub weight: Option<u16>,
+    pub address: Option<String>,
+    pub text: Option<String>,
+    pub ttl: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TcpConnectResult {
+    pub conn_id: u64,
+    pub peer_addr: String,
+    pub connect_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TcpReadResult {
+    pub data_base64: String,
+    pub eof: bool,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UdpExchangeResult {
+    pub data_base64: String,
+    pub peer_addr: String,
+    pub rtt_ms: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HttpRequestOptions {
+    pub url: String,
+    #[serde(default)]
+    pub method: Option<String>,
+    #[serde(default)]
+    pub headers: Option<HashMap<String, String>>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HttpResponseResult {
+    pub status: u16,
+    pub body_text: String,
+    pub body_base64: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShellExecResult {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginFsEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+    pub modified_ms: u64,
+}
+
+struct TcpSession {
+    plugin_id: String,
+    stream: TcpStream,
+}
+
+static TCP_NEXT_ID: AtomicU64 = AtomicU64::new(1);
+static TCP_SESSIONS: OnceLock<Mutex<HashMap<u64, TcpSession>>> = OnceLock::new();
+
+fn tcp_pool() -> &'static Mutex<HashMap<u64, TcpSession>> {
+    TCP_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn ipv4_from_win32_dword(ip_dword: u32) -> String {
+    Ipv4Addr::from(ip_dword.to_le_bytes()).to_string()
+}
+
+fn sort_dns_records(records: &mut [DnsRecordResult]) {
+    records.sort_by(|a, b| {
+        let pa = a.priority.unwrap_or(u16::MAX);
+        let pb = b.priority.unwrap_or(u16::MAX);
+        pa.cmp(&pb)
+            .then_with(|| b.weight.unwrap_or(0).cmp(&a.weight.unwrap_or(0)))
+    });
+}
+
+fn format_connect_err(e: &std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
+            format!("TIMEOUT: 连接超时 ({e})")
+        }
+        std::io::ErrorKind::ConnectionRefused => {
+            format!("CONNECTION_REFUSED: 连接被目标主机拒绝 ({e})")
+        }
+        std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::NetworkUnreachable => {
+            format!("UNREACHABLE: 目标网络不可达 ({e})")
+        }
+        _ => format!("CONNECT_ERROR: {e}"),
+    }
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn pwstr_to_string(ptr: windows::core::PWSTR) -> String {
+    if ptr.0.is_null() {
+        return String::new();
+    }
+    ptr.to_string().unwrap_or_default()
+}
+
+pub fn plugin_net_dns_query(
+    plugins_dir: &Path,
+    plugin_id: &str,
+    name: &str,
+    record_type: &str,
+) -> Result<Vec<DnsRecordResult>, String> {
+    ensure_permission(plugins_dir, plugin_id, "net")?;
+    let trimmed_name = name.trim().trim_end_matches('.');
+    if trimmed_name.is_empty() {
+        return Err("DNS 查询域名不能为空".to_string());
+    }
+    let kind = record_type.trim().to_ascii_uppercase();
+
+    #[cfg(target_os = "windows")]
+    {
+        use windows::core::HSTRING;
+        use windows::Win32::Foundation::WIN32_ERROR;
+        use windows::Win32::NetworkManagement::Dns::{
+            DnsFree, DnsFreeRecordList, DnsQuery_W, DNS_QUERY_STANDARD, DNS_RECORDA, DNS_RECORDW,
+            DNS_TYPE_A, DNS_TYPE_AAAA, DNS_TYPE_SRV, DNS_TYPE_TEXT,
+        };
+
+        let qtype = match kind.as_str() {
+            "SRV" => DNS_TYPE_SRV,
+            "A" => DNS_TYPE_A,
+            "AAAA" => DNS_TYPE_AAAA,
+            "TXT" => DNS_TYPE_TEXT,
+            _ => return Err(format!("不支持的 DNS 记录类型: {record_type}")),
+        };
+
+        let wname = HSTRING::from(trimmed_name);
+        let mut head: *mut DNS_RECORDA = std::ptr::null_mut();
+        let status = unsafe {
+            DnsQuery_W(
+                &wname,
+                qtype,
+                DNS_QUERY_STANDARD,
+                None,
+                &mut head,
+                None,
+            )
+        };
+
+        // 9501 = DNS_INFO_NO_RECORDS, 9003 = DNS_ERROR_RCODE_NAME_ERROR (NXDOMAIN)
+        if status == WIN32_ERROR(9501) || status == WIN32_ERROR(9003) {
+            return Ok(Vec::new());
+        }
+        if status != WIN32_ERROR(0) {
+            return Err(format!("DNS_ERROR: DnsQuery_W failed with status {}", status.0));
+        }
+
+        let mut results = Vec::new();
+        let mut cur: *mut DNS_RECORDW = head.cast();
+        unsafe {
+            while !cur.is_null() {
+                let rec = &*cur;
+                let rec_name = pwstr_to_string(rec.pName);
+                let ttl = rec.dwTtl;
+                if rec.wType == DNS_TYPE_SRV.0 {
+                    let srv = &rec.Data.SRV;
+                    let target = pwstr_to_string(srv.pNameTarget)
+                        .trim_end_matches('.')
+                        .to_string();
+                    results.push(DnsRecordResult {
+                        record_type: "SRV".to_string(),
+                        name: rec_name,
+                        target: Some(target),
+                        port: Some(srv.wPort),
+                        priority: Some(srv.wPriority),
+                        weight: Some(srv.wWeight),
+                        address: None,
+                        text: None,
+                        ttl,
+                    });
+                } else if rec.wType == DNS_TYPE_A.0 {
+                    let ip_dword = rec.Data.A.IpAddress;
+                    results.push(DnsRecordResult {
+                        record_type: "A".to_string(),
+                        name: rec_name,
+                        target: None,
+                        port: None,
+                        priority: None,
+                        weight: None,
+                        address: Some(ipv4_from_win32_dword(ip_dword)),
+                        text: None,
+                        ttl,
+                    });
+                } else if rec.wType == DNS_TYPE_AAAA.0 {
+                    let bytes = rec.Data.AAAA.Ip6Address.IP6Byte;
+                    results.push(DnsRecordResult {
+                        record_type: "AAAA".to_string(),
+                        name: rec_name,
+                        target: None,
+                        port: None,
+                        priority: None,
+                        weight: None,
+                        address: Some(Ipv6Addr::from(bytes).to_string()),
+                        text: None,
+                        ttl,
+                    });
+                } else if rec.wType == DNS_TYPE_TEXT.0 {
+                    let txt = &rec.Data.TXT;
+                    let count = txt.dwStringCount as usize;
+                    let slice = std::slice::from_raw_parts(txt.pStringArray.as_ptr(), count);
+                    let joined = slice
+                        .iter()
+                        .map(|p| pwstr_to_string(*p))
+                        .collect::<Vec<_>>()
+                        .join("");
+                    results.push(DnsRecordResult {
+                        record_type: "TXT".to_string(),
+                        name: rec_name,
+                        target: None,
+                        port: None,
+                        priority: None,
+                        weight: None,
+                        address: None,
+                        text: Some(joined),
+                        ttl,
+                    });
+                }
+                cur = rec.pNext;
+            }
+            if !head.is_null() {
+                DnsFree(Some(head.cast()), DnsFreeRecordList);
+            }
+        }
+        sort_dns_records(&mut results);
+        return Ok(results);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = kind;
+        Ok(Vec::new())
+    }
+}
+
+pub fn plugin_net_tcp_connect(
+    plugins_dir: &Path,
+    plugin_id: &str,
+    host: &str,
+    port: u16,
+    timeout_ms: Option<u64>,
+) -> Result<TcpConnectResult, String> {
+    ensure_permission(plugins_dir, plugin_id, "net")?;
+    let host_clean = host.trim();
+    if host_clean.is_empty() {
+        return Err("UNKNOWN_HOST: 服务器地址不能为空".to_string());
+    }
+    let timeout = Duration::from_millis(timeout_ms.unwrap_or(5000).clamp(200, 30_000));
+    let addr_input = if host_clean.contains(':') && !host_clean.starts_with('[') {
+        format!("[{host_clean}]:{port}")
+    } else {
+        format!("{host_clean}:{port}")
+    };
+    let addrs: Vec<SocketAddr> = addr_input
+        .to_socket_addrs()
+        .map_err(|e| format!("UNKNOWN_HOST: 无法解析主机名 ({e})"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err("UNKNOWN_HOST: 无法解析主机名".to_string());
+    }
+
+    let start = Instant::now();
+    let mut last_err: Option<std::io::Error> = None;
+    let mut connected: Option<(TcpStream, SocketAddr)> = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => {
+                connected = Some((stream, addr));
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+
+    let (stream, peer) = connected.ok_or_else(|| {
+        last_err
+            .map(|e| format_connect_err(&e))
+            .unwrap_or_else(|| "CONNECT_ERROR: 无法连接到服务器".to_string())
+    })?;
+    let connect_ms = start.elapsed().as_millis() as u64;
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    let conn_id = TCP_NEXT_ID.fetch_add(1, Ordering::SeqCst);
+    {
+        let mut pool = tcp_pool().lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() >= 64 {
+            if let Some(&oldest_id) = pool.keys().min() {
+                pool.remove(&oldest_id);
+            }
+        }
+        pool.insert(
+            conn_id,
+            TcpSession {
+                plugin_id: plugin_id.to_string(),
+                stream,
+            },
+        );
+    }
+
+    Ok(TcpConnectResult {
+        conn_id,
+        peer_addr: peer.to_string(),
+        connect_ms,
+    })
+}
+
+pub fn plugin_net_tcp_write(
+    plugins_dir: &Path,
+    plugin_id: &str,
+    conn_id: u64,
+    data_base64: &str,
+) -> Result<(), String> {
+    ensure_permission(plugins_dir, plugin_id, "net")?;
+    let bytes = BASE64
+        .decode(data_base64.trim())
+        .map_err(|e| format!("无效的 Base64 数据: {e}"))?;
+    let mut stream = {
+        let pool = tcp_pool().lock().unwrap_or_else(|e| e.into_inner());
+        let sess = pool
+            .get(&conn_id)
+            .ok_or_else(|| format!("TCP 连接已关闭或不存在: {conn_id}"))?;
+        if sess.plugin_id != plugin_id {
+            return Err("无权操作其他插件的网络连接".to_string());
+        }
+        sess.stream
+            .try_clone()
+            .map_err(|e| format!("克隆套接字句柄失败: {e}"))?
+    };
+    stream
+        .write_all(&bytes)
+        .and_then(|_| stream.flush())
+        .map_err(|e| format!("WRITE_ERROR: {e}"))
+}
+
+pub fn plugin_net_tcp_read(
+    plugins_dir: &Path,
+    plugin_id: &str,
+    conn_id: u64,
+    max_bytes: Option<usize>,
+    timeout_ms: Option<u64>,
+) -> Result<TcpReadResult, String> {
+    ensure_permission(plugins_dir, plugin_id, "net")?;
+    let cap = max_bytes.unwrap_or(65_536).clamp(1, 262_144);
+    let mut stream = {
+        let pool = tcp_pool().lock().unwrap_or_else(|e| e.into_inner());
+        let sess = pool
+            .get(&conn_id)
+            .ok_or_else(|| format!("TCP 连接已关闭或不存在: {conn_id}"))?;
+        if sess.plugin_id != plugin_id {
+            return Err("无权操作其他插件的网络连接".to_string());
+        }
+        sess.stream
+            .try_clone()
+            .map_err(|e| format!("克隆套接字句柄失败: {e}"))?
+    };
+
+    if let Some(ms) = timeout_ms {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(ms.clamp(100, 30_000))));
+    }
+
+    let start = Instant::now();
+    let mut buf = vec![0u8; cap];
+    match stream.read(&mut buf) {
+        Ok(0) => Ok(TcpReadResult {
+            data_base64: String::new(),
+            eof: true,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+        }),
+        Ok(n) => Ok(TcpReadResult {
+            data_base64: BASE64.encode(&buf[..n]),
+            eof: false,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+        }),
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {
+            Err(format!("TIMEOUT: 读取超时 ({e})"))
+        }
+        Err(e) => Err(format!("READ_ERROR: {e}")),
+    }
+}
+
+pub fn plugin_net_tcp_close(
+    plugins_dir: &Path,
+    plugin_id: &str,
+    conn_id: u64,
+) -> Result<(), String> {
+    ensure_permission(plugins_dir, plugin_id, "net")?;
+    let mut pool = tcp_pool().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(sess) = pool.get(&conn_id) {
+        if sess.plugin_id != plugin_id {
+            return Err("无权关闭其他插件的网络连接".to_string());
+        }
+        let _ = sess.stream.shutdown(Shutdown::Both);
+        pool.remove(&conn_id);
+    }
+    Ok(())
+}
+
+pub fn plugin_net_udp_exchange(
+    plugins_dir: &Path,
+    plugin_id: &str,
+    host: &str,
+    port: u16,
+    data_base64: &str,
+    timeout_ms: Option<u64>,
+    max_bytes: Option<usize>,
+) -> Result<UdpExchangeResult, String> {
+    ensure_permission(plugins_dir, plugin_id, "net")?;
+    let host_clean = host.trim();
+    if host_clean.is_empty() {
+        return Err("UNKNOWN_HOST: 服务器地址不能为空".to_string());
+    }
+    let payload = BASE64
+        .decode(data_base64.trim())
+        .map_err(|e| format!("无效的 Base64 数据: {e}"))?;
+    let timeout = Duration::from_millis(timeout_ms.unwrap_or(4000).clamp(200, 30_000));
+    let cap = max_bytes.unwrap_or(4096).clamp(1, 65_535);
+
+    let addr_input = if host_clean.contains(':') && !host_clean.starts_with('[') {
+        format!("[{host_clean}]:{port}")
+    } else {
+        format!("{host_clean}:{port}")
+    };
+    let target = addr_input
+        .to_socket_addrs()
+        .map_err(|e| format!("UNKNOWN_HOST: 无法解析主机名 ({e})"))?
+        .next()
+        .ok_or_else(|| "UNKNOWN_HOST: 无法解析主机名".to_string())?;
+
+    let bind_addr = if target.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let sock = UdpSocket::bind(bind_addr).map_err(|e| format!("SOCKET_ERROR: {e}"))?;
+    let _ = sock.set_read_timeout(Some(timeout));
+    let _ = sock.set_write_timeout(Some(timeout));
+
+    let start = Instant::now();
+    sock.send_to(&payload, target)
+        .map_err(|e| format!("SEND_ERROR: {e}"))?;
+    let mut buf = vec![0u8; cap];
+    let (n, peer) = sock.recv_from(&mut buf).map_err(|e| {
+        if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) {
+            format!("TIMEOUT: UDP 等待响应超时 ({e})")
+        } else {
+            format!("RECV_ERROR: {e}")
+        }
+    })?;
+    let rtt_ms = start.elapsed().as_millis() as u64;
+
+    Ok(UdpExchangeResult {
+        data_base64: BASE64.encode(&buf[..n]),
+        peer_addr: peer.to_string(),
+        rtt_ms,
+    })
+}
+
+pub fn plugin_net_http_request(
+    plugins_dir: &Path,
+    plugin_id: &str,
+    opts: HttpRequestOptions,
+) -> Result<HttpResponseResult, String> {
+    ensure_permission(plugins_dir, plugin_id, "net")?;
+    let url = opts.url.trim();
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err("仅支持 http:// 或 https:// 请求地址".to_string());
+    }
+    let method = opts
+        .method
+        .as_deref()
+        .unwrap_or("GET")
+        .trim()
+        .to_ascii_uppercase();
+    let max_secs = (opts.timeout_ms.unwrap_or(10_000).clamp(500, 60_000) / 1000).max(1);
+
+    let mut cmd = Command::new("curl.exe");
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.args([
+        "-sS",
+        "-L",
+        "--max-time",
+        &max_secs.to_string(),
+        "--max-filesize",
+        "2097152",
+        "-X",
+        &method,
+        "-w",
+        "\n__SIDEPOCKET_STATUS__%{http_code}",
+    ]);
+    if let Some(headers) = &opts.headers {
+        for (k, v) in headers {
+            if !k.contains('\r') && !k.contains('\n') && !v.contains('\r') && !v.contains('\n') {
+                cmd.args(["-H", &format!("{k}: {v}")]);
+            }
+        }
+    }
+    if let Some(body) = &opts.body {
+        cmd.args(["--data-raw", body]);
+    }
+    cmd.arg(url).stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let out = cmd
+        .output()
+        .map_err(|e| format!("HTTP_ERROR: 调用请求器失败 ({e})"))?;
+    let marker = b"\n__SIDEPOCKET_STATUS__";
+    if let Some(pos) = out
+        .stdout
+        .windows(marker.len())
+        .rposition(|w| w == marker)
+    {
+        let body_bytes = &out.stdout[..pos];
+        let code_str = String::from_utf8_lossy(&out.stdout[pos + marker.len()..]);
+        let status = code_str.trim().parse::<u16>().unwrap_or(0);
+        if status == 0 && !out.status.success() {
+            return Err(format!(
+                "HTTP_ERROR: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        return Ok(HttpResponseResult {
+            status,
+            body_text: String::from_utf8_lossy(body_bytes).into_owned(),
+            body_base64: BASE64.encode(body_bytes),
+        });
+    }
+    Err(format!(
+        "HTTP_ERROR: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    ))
+}
+
+pub fn plugin_shell_exec(
+    plugins_dir: &Path,
+    plugin_id: &str,
+    program: &str,
+    args: Vec<String>,
+    cwd: Option<String>,
+    env: Option<HashMap<String, String>>,
+    timeout_ms: Option<u64>,
+) -> Result<ShellExecResult, String> {
+    ensure_permission(plugins_dir, plugin_id, "shell")?;
+    let prog = program.trim();
+    if prog.is_empty() {
+        return Err("要执行的程序名不能为空".to_string());
+    }
+    let timeout = Duration::from_millis(timeout_ms.unwrap_or(15_000).clamp(200, 60_000));
+
+    let mut cmd = Command::new(prog);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.args(&args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if let Some(dir) = cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.current_dir(dir);
+    }
+    if let Some(vars) = env {
+        cmd.envs(vars);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动命令「{prog}」失败: {e}"))?;
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut p) = stdout_pipe {
+            let _ = p.take(1_048_576).read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut p) = stderr_pipe {
+            let _ = p.take(1_048_576).read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+
+    let start = Instant::now();
+    let mut timed_out = false;
+    let exit_code = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.code().unwrap_or(-1),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break -1;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => return Err(format!("等待命令执行失败: {e}")),
+        }
+    };
+
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Ok(ShellExecResult {
+        exit_code,
+        stdout,
+        stderr,
+        timed_out,
+    })
+}
+
+pub fn plugin_shell_open(
+    plugins_dir: &Path,
+    plugin_id: &str,
+    target: &str,
+) -> Result<(), String> {
+    ensure_permission(plugins_dir, plugin_id, "shell")?;
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("打开目标不能为空".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("cmd")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["/C", "start", "", trimmed])
+            .spawn()
+            .map_err(|e| format!("打开目标失败: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("打开目标失败: {e}"))?;
+        Ok(())
+    }
+}
+
+pub fn plugin_fs_read_text(
+    plugins_dir: &Path,
+    plugin_id: &str,
+    path: &str,
+) -> Result<String, String> {
+    ensure_permission(plugins_dir, plugin_id, "fs")?;
+    let p = Path::new(path.trim());
+    let meta = fs::metadata(p).map_err(|e| format!("读取文件信息失败: {e}"))?;
+    if meta.len() > 4 * 1024 * 1024 {
+        return Err("文件超过 4 MB 文本读取上限".to_string());
+    }
+    fs::read_to_string(p).map_err(|e| format!("读取文本文件失败: {e}"))
+}
+
+pub fn plugin_fs_write_text(
+    plugins_dir: &Path,
+    plugin_id: &str,
+    path: &str,
+    content: &str,
+) -> Result<(), String> {
+    ensure_permission(plugins_dir, plugin_id, "fs")?;
+    let p = Path::new(path.trim());
+    if let Some(parent) = p.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
+        }
+    }
+    fs::write(p, content.as_bytes()).map_err(|e| format!("写入文件失败: {e}"))
+}
+
+pub fn plugin_fs_read_dir(
+    plugins_dir: &Path,
+    plugin_id: &str,
+    path: &str,
+) -> Result<Vec<PluginFsEntry>, String> {
+    ensure_permission(plugins_dir, plugin_id, "fs")?;
+    let entries = fs::read_dir(Path::new(path.trim())).map_err(|e| format!("读取目录失败: {e}"))?;
+    let mut out = Vec::new();
+    for entry in entries.flatten().take(500) {
+        let p = entry.path();
+        let meta = entry.metadata().ok();
+        let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+        let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let modified_ms = meta
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        out.push(PluginFsEntry {
+            name: entry.file_name().to_string_lossy().into_owned(),
+            path: p.to_string_lossy().into_owned(),
+            is_dir,
+            size_bytes,
+            modified_ms,
+        });
+    }
+    Ok(out)
+}
+
+pub fn plugin_fs_exists(
+    plugins_dir: &Path,
+    plugin_id: &str,
+    path: &str,
+) -> Result<bool, String> {
+    ensure_permission(plugins_dir, plugin_id, "fs")?;
+    Ok(Path::new(path.trim()).exists())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1156,6 +1927,63 @@ mod tests {
         let after = plugin_storage_get(&storage, "sample.stash", "card-1::items").unwrap();
         assert!(after.is_none());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_dns_ipv4_and_srv_sorting_and_net_perm() {
+        assert_eq!(ipv4_from_win32_dword(u32::from_le_bytes([127, 0, 0, 1])), "127.0.0.1");
+        assert_eq!(ipv4_from_win32_dword(u32::from_le_bytes([192, 168, 1, 20])), "192.168.1.20");
+
+        let mut recs = vec![
+            DnsRecordResult {
+                record_type: "SRV".into(),
+                name: "_minecraft._tcp.example.com".into(),
+                target: Some("b.example.com".into()),
+                port: Some(25566),
+                priority: Some(20),
+                weight: Some(100),
+                address: None,
+                text: None,
+                ttl: 60,
+            },
+            DnsRecordResult {
+                record_type: "SRV".into(),
+                name: "_minecraft._tcp.example.com".into(),
+                target: Some("a-low-w.example.com".into()),
+                port: Some(25565),
+                priority: Some(10),
+                weight: Some(10),
+                address: None,
+                text: None,
+                ttl: 60,
+            },
+            DnsRecordResult {
+                record_type: "SRV".into(),
+                name: "_minecraft._tcp.example.com".into(),
+                target: Some("a-high-w.example.com".into()),
+                port: Some(25577),
+                priority: Some(10),
+                weight: Some(50),
+                address: None,
+                text: None,
+                ttl: 60,
+            },
+        ];
+        sort_dns_records(&mut recs);
+        assert_eq!(recs[0].target.as_deref(), Some("a-high-w.example.com"));
+        assert_eq!(recs[1].target.as_deref(), Some("a-low-w.example.com"));
+        assert_eq!(recs[2].target.as_deref(), Some("b.example.com"));
+
+        // 未声明 net/shell/fs 权限的插件必须被拒绝
+        let root = temp_dir("ext-perms");
+        let plugins_dir = root.join("plugins");
+        let mut seeded_flag = false;
+        let mut seeded_ids = Vec::new();
+        seed_sample_plugins_if_needed(&plugins_dir, &mut seeded_flag, &mut seeded_ids);
+        assert!(plugin_net_dns_query(&plugins_dir, "sample.stash", "example.com", "A").is_err());
+        assert!(plugin_shell_exec(&plugins_dir, "sample.stash", "cmd", vec![], None, None, None).is_err());
+        assert!(plugin_fs_exists(&plugins_dir, "sample.stash", "C:\\").is_err());
         let _ = fs::remove_dir_all(&root);
     }
 }

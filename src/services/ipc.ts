@@ -8,18 +8,27 @@ import type {
   ClipboardImportResult,
   ClipboardPayload,
   DirectoryListing,
+  DnsRecordResult,
   DockSide,
   FileOpenMode,
   IngestSummary,
   InstalledPluginInfo,
   PluginBundle,
+  PluginFsEntry,
+  PluginHttpRequest,
+  PluginHttpResponse,
+  PluginImportPreview,
   PluginVaultFileInfo,
   RecentEntry,
   RichDropPayload,
   RunningWindowInfo,
   SearchableFile,
+  ShellExecResult,
   SpaceTab,
+  TcpConnectResult,
+  TcpReadResult,
   ThemeMode,
+  UdpExchangeResult,
   UninstallInfo,
   UninstallProgressEvent,
   UninstallRequest,
@@ -167,6 +176,9 @@ export const ipc = {
   setPluginEnabled: (pluginId: string, enabled: boolean) =>
     invoke<void>('set_plugin_enabled', { pluginId, enabled }),
   importPluginDialog: () => invoke<InstalledPluginInfo | null>('import_plugin_dialog'),
+  inspectPluginDialog: () => invoke<PluginImportPreview | null>('inspect_plugin_dialog'),
+  confirmImportPlugin: (sourceDir: string) =>
+    invoke<InstalledPluginInfo>('confirm_import_plugin', { sourceDir }),
   uninstallPlugin: (pluginId: string) =>
     invoke<void>('uninstall_plugin', { pluginId }),
   listMissingBuiltinPlugins: () =>
@@ -180,6 +192,80 @@ export const ipc = {
     invoke<void>('plugin_storage_set', { pluginId, key, value }),
   pluginStorageDelete: (pluginId: string, key: string) =>
     invoke<void>('plugin_storage_delete', { pluginId, key }),
+  pluginNetDnsQuery: (pluginId: string, name: string, recordType: string) =>
+    invoke<DnsRecordResult[]>('plugin_net_dns_query', { pluginId, name, recordType }),
+  pluginNetTcpConnect: (
+    pluginId: string,
+    host: string,
+    port: number,
+    timeoutMs?: number,
+  ) =>
+    invoke<TcpConnectResult>('plugin_net_tcp_connect', {
+      pluginId,
+      host,
+      port,
+      timeoutMs: timeoutMs ?? null,
+    }),
+  pluginNetTcpWrite: (pluginId: string, connId: number, dataBase64: string) =>
+    invoke<void>('plugin_net_tcp_write', { pluginId, connId, dataBase64 }),
+  pluginNetTcpRead: (
+    pluginId: string,
+    connId: number,
+    maxBytes?: number,
+    timeoutMs?: number,
+  ) =>
+    invoke<TcpReadResult>('plugin_net_tcp_read', {
+      pluginId,
+      connId,
+      maxBytes: maxBytes ?? null,
+      timeoutMs: timeoutMs ?? null,
+    }),
+  pluginNetTcpClose: (pluginId: string, connId: number) =>
+    invoke<void>('plugin_net_tcp_close', { pluginId, connId }),
+  pluginNetUdpExchange: (
+    pluginId: string,
+    host: string,
+    port: number,
+    dataBase64: string,
+    timeoutMs?: number,
+    maxBytes?: number,
+  ) =>
+    invoke<UdpExchangeResult>('plugin_net_udp_exchange', {
+      pluginId,
+      host,
+      port,
+      dataBase64,
+      timeoutMs: timeoutMs ?? null,
+      maxBytes: maxBytes ?? null,
+    }),
+  pluginNetHttpRequest: (pluginId: string, options: PluginHttpRequest) =>
+    invoke<PluginHttpResponse>('plugin_net_http_request', { pluginId, options }),
+  pluginShellExec: (
+    pluginId: string,
+    program: string,
+    args: string[] = [],
+    cwd?: string,
+    env?: Record<string, string>,
+    timeoutMs?: number,
+  ) =>
+    invoke<ShellExecResult>('plugin_shell_exec', {
+      pluginId,
+      program,
+      args,
+      cwd: cwd ?? null,
+      env: env ?? null,
+      timeoutMs: timeoutMs ?? null,
+    }),
+  pluginShellOpen: (pluginId: string, target: string) =>
+    invoke<void>('plugin_shell_open', { pluginId, target }),
+  pluginFsReadText: (pluginId: string, path: string) =>
+    invoke<string>('plugin_fs_read_text', { pluginId, path }),
+  pluginFsWriteText: (pluginId: string, path: string, content: string) =>
+    invoke<void>('plugin_fs_write_text', { pluginId, path, content }),
+  pluginFsReadDir: (pluginId: string, path: string) =>
+    invoke<PluginFsEntry[]>('plugin_fs_read_dir', { pluginId, path }),
+  pluginFsExists: (pluginId: string, path: string) =>
+    invoke<boolean>('plugin_fs_exists', { pluginId, path }),
   pluginVaultWriteBase64: (pluginId: string, fileName: string, base64Data: string) =>
     invoke<string>('plugin_vault_write_base64', { pluginId, fileName, base64Data }),
   pluginVaultReadBase64: (pluginId: string, fileName: string) =>
