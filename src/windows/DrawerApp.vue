@@ -2169,13 +2169,9 @@ onBeforeUnmount(() => {
         </div>
       </div>
       <template #footer>
-        <SpButton variant="ghost" @click="resolveConflict('skip')">跳过冲突</SpButton>
-        <SpButton variant="secondary" @click="resolveConflict('overwrite')">
-          覆盖（旧项进回收站）
-        </SpButton>
-        <SpButton variant="primary" @click="resolveConflict('rename')">
-          保留两者（自动编号）
-        </SpButton>
+        <SpButton variant="ghost" @click="resolveConflict('skip')">跳过</SpButton>
+        <SpButton variant="secondary" @click="resolveConflict('overwrite')">覆盖</SpButton>
+        <SpButton variant="primary" @click="resolveConflict('rename')">保留两者</SpButton>
       </template>
     </SpModal>
 

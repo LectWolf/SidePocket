@@ -683,15 +683,15 @@ onBeforeUnmount(() => {
                       </span>
                     </div>
                     <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
-                      随时在屏幕中央唤出快捷搜索（默认 Ctrl+Space，冲突时可重新录制）
+                      随时在屏幕中央唤出快捷搜索（默认 Shift+Space，冲突时可重新录制）
                     </div>
                   </div>
                   <div class="flex shrink-0 items-center gap-2">
                     <SpButton
-                      v-if="store.state.globalShortcut !== 'Ctrl+Space'"
+                      v-if="store.state.globalShortcut !== 'Shift+Space'"
                       size="sm"
                       variant="ghost"
-                      @click="onShortcutChange('Ctrl+Space')"
+                      @click="onShortcutChange('Shift+Space')"
                     >
                       恢复默认
                     </SpButton>

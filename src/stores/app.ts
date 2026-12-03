@@ -25,7 +25,7 @@ const DEFAULT_SNAPSHOT: AppStateSnapshot = {
   effectiveTheme: 'dark',
   visibilityPolicy: 'non-fullscreen',
   excludedProcesses: [],
-  globalShortcut: 'Ctrl+Space',
+  globalShortcut: 'Shift+Space',
   shortcutError: null,
   launchOnStartup: false,
   defaultCopyOnDrop: false,

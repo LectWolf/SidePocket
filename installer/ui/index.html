@@ -616,7 +616,7 @@
           </svg>
         </div>
         <div class="done-title" id="done-title">SidePocket 已安装就绪</div>
-        <div class="done-sub" id="done-sub">按 Ctrl + Space 可随时唤起中心启动台，或将鼠标移至屏幕侧边胶囊呼出抽屉。</div>
+        <div class="done-sub" id="done-sub">按 Shift + Space 可随时唤起中心启动台，或将鼠标移至屏幕侧边胶囊呼出抽屉。</div>
         <div class="footer-actions" style="margin-top: 8px;">
           <button class="btn-ghost" id="btn-done-close">完成退出</button>
           <button class="btn-primary" id="btn-launch-now">立即启动 SidePocket</button>
@@ -707,7 +707,7 @@
         state.mode = "installed";
         state.resultExePath = res.exePath;
         $("done-title").textContent = "SidePocket 已安装就绪";
-        $("done-sub").textContent = "按 Ctrl + Space 可随时唤起中心启动台，或将鼠标移至屏幕侧边胶囊呼出抽屉。";
+        $("done-sub").textContent = "按 Shift + Space 可随时唤起中心启动台，或将鼠标移至屏幕侧边胶囊呼出抽屉。";
         $("btn-launch-now").classList.remove("hidden");
         showView("view-done");
       } catch (err) {

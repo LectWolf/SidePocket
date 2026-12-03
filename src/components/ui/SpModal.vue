@@ -48,7 +48,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
           role="dialog"
           aria-modal="true"
           :class="widthClass"
-          class="sp-popover-surface w-full rounded-[14px] p-5"
+          class="sp-popover-surface w-full overflow-hidden rounded-[14px] p-5"
         >
           <div class="flex items-start justify-between gap-3">
             <div>
@@ -76,7 +76,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
             <slot />
           </div>
 
-          <div v-if="$slots.footer" class="mt-5 flex items-center justify-end gap-2">
+          <div v-if="$slots.footer" class="mt-5 flex flex-wrap items-center justify-end gap-2">
             <slot name="footer" />
           </div>
         </div>
