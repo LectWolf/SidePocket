@@ -49,6 +49,7 @@ pub fn compute_should_suppress(
 pub fn start_visibility_watcher(app: AppHandle) {
     thread::spawn(move || {
         let mut outside_since: Option<Instant> = None;
+        let mut external_drag_armed = false;
 
         loop {
             let (
@@ -78,6 +79,7 @@ pub fn start_visibility_watcher(app: AppHandle) {
             };
 
             if drawer_open {
+                external_drag_armed = false;
                 if !drawer_pinned
                     && !interaction_locked
                     && now_ms().saturating_sub(last_open_ms) > MOUSE_LEAVE_GRACE_MS
@@ -110,9 +112,15 @@ pub fn start_visibility_watcher(app: AppHandle) {
 
             outside_since = None;
             let left_down = win32::is_left_mouse_down();
-            if !prev_suppressed && left_down && !manager::is_handle_dragging() {
+            if !left_down {
+                external_drag_armed = false;
+            } else if !prev_suppressed && !manager::is_handle_dragging() {
                 if let Some(handle_win) = app.get_webview_window("handle") {
-                    if win32::is_cursor_inside_window(&handle_win, 6) {
+                    let inside_handle = win32::is_cursor_inside_window(&handle_win, 6);
+                    if !inside_handle {
+                        external_drag_armed = true;
+                    } else if external_drag_armed {
+                        external_drag_armed = false;
                         manager::open_drawer(&app, true);
                         thread::sleep(Duration::from_millis(40));
                         continue;

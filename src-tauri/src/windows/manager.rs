@@ -29,6 +29,12 @@ pub fn is_handle_dragging() -> bool {
     HANDLE_DRAGGING.load(Ordering::SeqCst)
 }
 
+fn is_drawer_open(app: &AppHandle) -> bool {
+    let state = app.state::<ManagedAppState>();
+    let guard = state.0.lock().expect("app state lock poisoned");
+    guard.drawer_open
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HandleMenuLayout {
@@ -235,7 +241,12 @@ pub fn init_windows(app: &AppHandle) {
         let app_handle = app.clone();
         handle_win.on_window_event(move |event| match event {
             WindowEvent::DragDrop(tauri::DragDropEvent::Enter { .. } | tauri::DragDropEvent::Over { .. }) => {
-                open_drawer(&app_handle, true);
+                if !is_drawer_open(&app_handle) {
+                    let app_bg = app_handle.clone();
+                    thread::spawn(move || {
+                        open_drawer(&app_bg, true);
+                    });
+                }
             }
             WindowEvent::Focused(false) => {
                 if HANDLE_MENU_OPEN.load(Ordering::SeqCst) {
