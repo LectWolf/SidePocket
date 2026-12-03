@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { FileText, Folder } from 'lucide-vue-next'
 import type { FileEntry } from '@/types/app'
 
@@ -22,7 +22,8 @@ const emit = defineEmits<{
   'dragging-change': [dragging: boolean]
 }>()
 
-// 悬浮完整文件名气泡（自研非原生）
+// 悬浮完整文件名气泡（按真实宽度居中并贴边防裁切）
+const tooltipEl = ref<HTMLElement | null>(null)
 const hoverTooltip = ref<{
   visible: boolean
   name: string
@@ -53,6 +54,7 @@ const ghostBox = ref<{
 
 const itemElMap = new Map<string, HTMLElement>()
 let armTimer: number | undefined
+let pendingClearPreviewTimer: number | undefined
 let pendingEntry: FileEntry | null = null
 let downX = 0
 let downY = 0
@@ -84,6 +86,7 @@ watch(
   () => props.entries,
   () => {
     if (!draggingPath.value) {
+      window.clearTimeout(pendingClearPreviewTimer)
       previewPaths.value = null
     }
   },
@@ -110,25 +113,33 @@ function onItemMouseEnter(entry: FileEntry, e: MouseEvent) {
   if (draggingPath.value) return
   const target = e.currentTarget as HTMLElement
   window.clearTimeout(tooltipTimer)
-  tooltipTimer = window.setTimeout(() => {
+  tooltipTimer = window.setTimeout(async () => {
     if (draggingPath.value) return
     const rect = target.getBoundingClientRect()
     const below = rect.top < 72
-    const maxX = Math.max(10, window.innerWidth - 250)
-    const x = Math.min(Math.max(10, rect.left + rect.width / 2 - 110), maxX)
     const y = below ? rect.bottom + 6 : rect.top - 6
     const meta = entry.isDir
       ? `文件夹${entry.modifiedMs ? ' · ' + formatDate(entry.modifiedMs) : ''}`
       : `${formatSize(entry.sizeBytes)}${entry.modifiedMs ? ' · ' + formatDate(entry.modifiedMs) : ''}`
+
     hoverTooltip.value = {
       visible: true,
       name: entry.name,
       meta,
-      x,
+      x: rect.left,
       y,
       below,
     }
-  }, 320)
+
+    await nextTick()
+    const tipW = tooltipEl.value?.getBoundingClientRect().width ?? 140
+    const centeredX = rect.left + rect.width / 2 - tipW / 2
+    const maxX = Math.max(8, window.innerWidth - tipW - 8)
+    hoverTooltip.value = {
+      ...hoverTooltip.value,
+      x: Math.min(Math.max(8, centeredX), maxX),
+    }
+  }, 300)
 }
 
 function hideHoverTooltip() {
@@ -197,7 +208,6 @@ function onWindowPointerMove(e: PointerEvent) {
     y: e.clientY - offsetY,
   }
 
-  // 计算目标插入索引：网格支持 2D 最近格点中心，列表支持垂直中线
   let bestTargetPath: string | null = null
   let insertAfter = false
 
@@ -265,7 +275,11 @@ function onWindowPointerUp(e: PointerEvent) {
         const orderedNames = finalPaths
           .map((p) => entryMap.get(p))
           .filter((n): n is string => Boolean(n))
-        previewPaths.value = null
+        // 保持新顺序直到父级 props.entries 随新配置刷新，彻底杜绝松手闪烁和重放动画
+        window.clearTimeout(pendingClearPreviewTimer)
+        pendingClearPreviewTimer = window.setTimeout(() => {
+          previewPaths.value = null
+        }, 600)
         emit('reorder', orderedNames)
         return
       }
@@ -289,6 +303,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.clearTimeout(tooltipTimer)
   window.clearTimeout(armTimer)
+  window.clearTimeout(pendingClearPreviewTimer)
   window.removeEventListener('pointermove', onWindowPointerMove)
   window.removeEventListener('pointerup', onWindowPointerUp)
   window.removeEventListener('pointercancel', onWindowPointerUp)
@@ -296,10 +311,10 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <!-- 网格视图（每行 4 列，最多 2 行文件名 + FLIP 动画） -->
+  <!-- 网格视图（仅在拖动过程中启用 FLIP 动画，切目录零动画抖动） -->
   <TransitionGroup
     v-if="viewMode === 'grid'"
-    name="sp-sort"
+    :name="draggingPath ? 'sp-sort' : ''"
     tag="div"
     class="grid grid-cols-4 gap-1.5"
   >
@@ -308,7 +323,7 @@ onBeforeUnmount(() => {
       :key="entry.path"
       :ref="(el) => setItemRef(entry.path, el)"
       type="button"
-      class="group flex flex-col items-center gap-1 rounded-[var(--sp-radius-control)] px-1.5 py-2 text-center transition-colors duration-120 cursor-pointer touch-none"
+      class="group flex flex-col items-center gap-1 rounded-[var(--sp-radius-control)] px-1 py-2 text-center transition-colors duration-120 cursor-pointer touch-none"
       :class="
         draggingPath === entry.path
           ? 'border border-dashed border-[var(--sp-accent)] bg-[var(--sp-accent-soft)] opacity-35'
@@ -336,7 +351,7 @@ onBeforeUnmount(() => {
           class="h-6 w-6 text-[var(--sp-text-secondary)]"
         />
       </div>
-      <span class="line-clamp-2 min-h-[28px] w-full break-all text-[11px] leading-[1.28] text-[var(--sp-text-primary)]">
+      <span class="line-clamp-2 min-h-[26px] w-full [overflow-wrap:anywhere] text-[10.5px] leading-[1.28] text-[var(--sp-text-primary)]">
         {{ entry.name }}
       </span>
     </button>
@@ -345,7 +360,7 @@ onBeforeUnmount(() => {
   <!-- 列表视图 -->
   <TransitionGroup
     v-else
-    name="sp-sort"
+    :name="draggingPath ? 'sp-sort' : ''"
     tag="div"
     class="space-y-1"
   >
@@ -408,7 +423,7 @@ onBeforeUnmount(() => {
     >
       <div
         v-if="viewMode === 'grid'"
-        class="flex h-full w-full flex-col items-center justify-center gap-1 px-1.5 py-2 text-center"
+        class="flex h-full w-full flex-col items-center justify-center gap-1 px-1 py-2 text-center"
       >
         <img
           v-if="getIcon(ghostBox.entry.path)"
@@ -422,7 +437,7 @@ onBeforeUnmount(() => {
           class="h-6 w-6 text-[var(--sp-accent)]"
         />
         <FileText v-else class="h-6 w-6 text-[var(--sp-text-secondary)]" />
-        <span class="line-clamp-2 w-full break-all text-[11px] leading-[1.28] text-[var(--sp-text-primary)]">
+        <span class="line-clamp-2 w-full [overflow-wrap:anywhere] text-[10.5px] leading-[1.28] text-[var(--sp-text-primary)]">
           {{ ghostBox.entry.name }}
         </span>
       </div>
@@ -447,7 +462,7 @@ onBeforeUnmount(() => {
     </div>
   </Teleport>
 
-  <!-- 悬浮完整文件名与信息气泡（防裁切自动定位） -->
+  <!-- 悬浮完整文件名与信息气泡（按真实宽度居中 + 自动贴边防溢出） -->
   <Teleport to="body">
     <Transition
       enter-active-class="transition duration-130 ease-out"
@@ -459,6 +474,7 @@ onBeforeUnmount(() => {
     >
       <div
         v-if="hoverTooltip.visible"
+        ref="tooltipEl"
         class="sp-popover-surface pointer-events-none fixed z-[85] max-w-[240px] rounded-[9px] px-2.5 py-1.5"
         :style="{
           left: `${hoverTooltip.x}px`,
@@ -466,7 +482,7 @@ onBeforeUnmount(() => {
           transform: hoverTooltip.below ? 'translateY(0)' : 'translateY(-100%)',
         }"
       >
-        <div class="break-all text-[11.5px] font-medium leading-snug text-[var(--sp-text-primary)]">
+        <div class="[overflow-wrap:anywhere] text-[11.5px] font-medium leading-snug text-[var(--sp-text-primary)]">
           {{ hoverTooltip.name }}
         </div>
         <div class="mt-0.5 text-[10px] text-[var(--sp-text-muted)]">

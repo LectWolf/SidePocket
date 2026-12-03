@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import {
   AlertTriangle,
@@ -79,6 +79,7 @@ const recentItems = ref<RecentEntry[]>([])
 const fileDragging = ref(false)
 
 // 最近使用长文件名悬浮气泡
+const recentTooltipEl = ref<HTMLElement | null>(null)
 const recentTooltip = ref<{
   visible: boolean
   name: string
@@ -419,6 +420,22 @@ async function refreshAllVisibleCards() {
   void ipc.syncWatchedDirs(watchDirs)
 }
 
+const shortcutKeys = computed(() =>
+  store.state.globalShortcut
+    .split('+')
+    .map((k) => k.trim())
+    .filter(Boolean),
+)
+
+watch(
+  () => store.state.workspace.cards,
+  () => {
+    if (!draggingCardId.value) {
+      previewOrderIds.value = null
+    }
+  },
+)
+
 watch(
   () => [activeSpaceId.value, store.state.workspace.cards.length, store.state.vaultPath],
   () => {
@@ -640,21 +657,35 @@ async function onRecentMenuSelect(actionId: string) {
 function onRecentMouseEnter(item: RecentEntry, e: MouseEvent) {
   const target = e.currentTarget as HTMLElement
   window.clearTimeout(recentTooltipTimer)
-  recentTooltipTimer = window.setTimeout(() => {
+  recentTooltipTimer = window.setTimeout(async () => {
     const rect = target.getBoundingClientRect()
     const below = rect.top < 72
-    const maxX = Math.max(10, window.innerWidth - 250)
-    const x = Math.min(Math.max(10, rect.left + 8), maxX)
     const y = below ? rect.bottom + 6 : rect.top - 6
     recentTooltip.value = {
       visible: true,
       name: item.name,
       path: item.path,
-      x,
+      x: rect.left,
       y,
       below,
     }
-  }, 320)
+    await nextTick()
+    const tipW = recentTooltipEl.value?.getBoundingClientRect().width ?? 160
+    const centeredX = rect.left + rect.width / 2 - tipW / 2
+    const maxX = Math.max(8, window.innerWidth - tipW - 8)
+    recentTooltip.value = {
+      ...recentTooltip.value,
+      x: Math.min(Math.max(8, centeredX), maxX),
+    }
+  }, 300)
+}
+
+function resetCardRoot(card: CardInstance) {
+  if (!cardSubPaths.value[card.id]) return
+  const next = { ...cardSubPaths.value }
+  delete next[card.id]
+  cardSubPaths.value = next
+  void refreshCardListing(card)
 }
 
 function hideRecentTooltip() {
@@ -919,6 +950,10 @@ async function onGlobalPointerUp() {
       .map((c) => c.id)
     if (finalOrder.join(',') !== originalOrder.join(',')) {
       await store.reorderCards(activeSpaceId.value, finalOrder)
+      window.setTimeout(() => {
+        if (!draggingCardId.value) previewOrderIds.value = null
+      }, 450)
+      return
     }
     previewOrderIds.value = null
     return
@@ -1224,9 +1259,13 @@ onBeforeUnmount(() => {
         </SpInput>
       </div>
 
-      <!-- 卡片列表区域（极简卡片头 + FLIP 动画 + 物理浮动拖动） -->
+      <!-- 卡片列表区域（仅在拖拽卡片时启用 FLIP 动画，切空间标签瞬间切换） -->
       <SpScrollArea>
-        <TransitionGroup name="sp-sort" tag="div" class="space-y-2.5 px-3.5 pb-3.5">
+        <TransitionGroup
+          :name="draggingCardId ? 'sp-sort' : ''"
+          tag="div"
+          class="space-y-2.5 px-3.5 pb-3.5"
+        >
           <section
             v-for="card in filteredCards"
             :key="card.id"
@@ -1259,7 +1298,7 @@ onBeforeUnmount(() => {
               }}
             </div>
 
-            <!-- 极简卡片头部：仅保留折叠箭头 + 标题（类型与视图切换移入右键菜单） -->
+            <!-- 极简卡片头部：子目录返回按钮集成在标题栏，不占内容区域 -->
             <div
               class="flex items-center justify-between gap-2 touch-none"
               :class="draggingCardId === card.id ? 'cursor-grabbing' : 'cursor-grab'"
@@ -1270,9 +1309,37 @@ onBeforeUnmount(() => {
                   class="h-3.5 w-3.5 shrink-0 text-[var(--sp-text-muted)] transition-transform duration-150"
                   :class="card.collapsed ? '-rotate-90' : ''"
                 />
-                <span class="truncate text-[12.5px] font-semibold text-[var(--sp-text-primary)]">
+                <button
+                  v-if="cardSubPaths[card.id]"
+                  type="button"
+                  aria-label="返回上级目录"
+                  class="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-[var(--sp-surface-subtle)] text-[var(--sp-accent-text)] transition-colors hover:bg-[var(--sp-accent-soft)] cursor-pointer"
+                  @pointerdown.stop
+                  @click.stop="navigateUp(card)"
+                >
+                  <ArrowLeft class="h-3 w-3" />
+                </button>
+                <button
+                  v-if="cardSubPaths[card.id]"
+                  type="button"
+                  class="shrink-0 text-[12.5px] font-semibold text-[var(--sp-text-secondary)] hover:text-[var(--sp-text-primary)] cursor-pointer"
+                  @pointerdown.stop
+                  @click.stop="resetCardRoot(card)"
+                >
+                  {{ card.title }}
+                </button>
+                <span
+                  v-else
+                  class="truncate text-[12.5px] font-semibold text-[var(--sp-text-primary)]"
+                >
                   {{ card.title }}
                 </span>
+                <template v-if="cardSubPaths[card.id]">
+                  <span class="shrink-0 text-[11px] text-[var(--sp-text-muted)]">/</span>
+                  <span class="truncate text-[12px] font-semibold text-[var(--sp-text-primary)]">
+                    {{ cardSubPaths[card.id]?.split(/[/\\]/).pop() }}
+                  </span>
+                </template>
               </div>
             </div>
 
@@ -1285,24 +1352,6 @@ onBeforeUnmount(() => {
                   card.pluginId === 'core.folder-mirror'
                 "
               >
-                <!-- 子目录面包屑导航 -->
-                <div
-                  v-if="cardSubPaths[card.id]"
-                  class="mb-2 flex items-center justify-between gap-2 rounded-[var(--sp-radius-control)] bg-[var(--sp-surface-subtle)] px-2 py-1"
-                >
-                  <button
-                    type="button"
-                    class="flex items-center gap-1 text-[11px] font-medium text-[var(--sp-accent-text)] hover:underline cursor-pointer"
-                    @click="navigateUp(card)"
-                  >
-                    <ArrowLeft class="h-3 w-3" />
-                    <span>返回上级</span>
-                  </button>
-                  <span class="truncate text-[11px] text-[var(--sp-text-muted)]">
-                    {{ cardSubPaths[card.id]?.split(/[/\\]/).pop() }}
-                  </span>
-                </div>
-
                 <!-- 映射目录失效提示 -->
                 <div
                   v-if="
@@ -1412,13 +1461,23 @@ onBeforeUnmount(() => {
         </TransitionGroup>
       </SpScrollArea>
 
-      <!-- 底部极简状态条 -->
+      <!-- 底部操作引导与描边快捷键徽章 -->
       <footer class="flex h-8 shrink-0 items-center justify-between border-t border-[var(--sp-card-border)] px-3.5 text-[11px] text-[var(--sp-text-muted)]">
-        <span class="flex items-center gap-1.5">
-          <Puzzle class="h-3 w-3" />
-          <span>长按标题或文件拖动排序 · {{ store.state.globalShortcut }}</span>
+        <span class="flex items-center gap-1.5 truncate">
+          <Puzzle class="h-3 w-3 shrink-0" />
+          <span class="truncate">拖入文件即可收纳 · 长按可调序</span>
         </span>
-        <span>{{ store.state.dockSide === 'right' ? '右侧停靠' : '左侧停靠' }}</span>
+        <div class="flex shrink-0 items-center gap-1">
+          <span class="mr-0.5 text-[10.5px]">搜索</span>
+          <template v-for="(key, idx) in shortcutKeys" :key="key + idx">
+            <span v-if="idx > 0" class="text-[10px] opacity-60">+</span>
+            <kbd
+              class="rounded-[5px] border border-[var(--sp-card-border)] bg-[var(--sp-surface-subtle)] px-1.5 py-[1px] font-mono text-[10px] font-medium text-[var(--sp-text-secondary)]"
+            >
+              {{ key }}
+            </kbd>
+          </template>
+        </div>
       </footer>
     </aside>
 
@@ -1457,6 +1516,7 @@ onBeforeUnmount(() => {
       >
         <div
           v-if="recentTooltip.visible"
+          ref="recentTooltipEl"
           class="sp-popover-surface pointer-events-none fixed z-[85] max-w-[240px] rounded-[9px] px-2.5 py-1.5"
           :style="{
             left: `${recentTooltip.x}px`,
@@ -1464,7 +1524,7 @@ onBeforeUnmount(() => {
             transform: recentTooltip.below ? 'translateY(0)' : 'translateY(-100%)',
           }"
         >
-          <div class="break-all text-[11.5px] font-medium leading-snug text-[var(--sp-text-primary)]">
+          <div class="[overflow-wrap:anywhere] text-[11.5px] font-medium leading-snug text-[var(--sp-text-primary)]">
             {{ recentTooltip.name }}
           </div>
           <div class="mt-0.5 break-all text-[10px] text-[var(--sp-text-muted)]">
@@ -1569,6 +1629,6 @@ onBeforeUnmount(() => {
       @dismiss="handleDismissRecovery"
     />
 
-    <SpToastHost />
+    <SpToastHost bottom-class="bottom-11" />
   </div>
 </template>

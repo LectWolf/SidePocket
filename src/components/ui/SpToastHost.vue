@@ -1,6 +1,15 @@
 <script setup lang="ts">
 import { useToast, type ToastItem } from '@/composables/useToast'
 
+withDefaults(
+  defineProps<{
+    bottomClass?: string
+  }>(),
+  {
+    bottomClass: 'bottom-4',
+  },
+)
+
 const { toasts, dismiss } = useToast()
 
 async function runAction(item: ToastItem) {
@@ -12,7 +21,10 @@ async function runAction(item: ToastItem) {
 
 <template>
   <Teleport to="body">
-    <div class="pointer-events-none fixed bottom-4 left-1/2 z-[120] flex -translate-x-1/2 flex-col items-center gap-1.5">
+    <div
+      class="pointer-events-none fixed left-1/2 z-[120] flex -translate-x-1/2 flex-col items-center gap-1.5"
+      :class="bottomClass"
+    >
       <TransitionGroup
         enter-active-class="transition duration-180 ease-out"
         enter-from-class="opacity-0 translate-y-2 scale-95"
