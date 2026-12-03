@@ -35,7 +35,10 @@ fn now_ms() -> u64 {
 }
 
 #[tauri::command]
-pub fn get_app_state(app: AppHandle) -> AppStateSnapshot {
+pub fn get_app_state(app: AppHandle, window: tauri::WebviewWindow) -> AppStateSnapshot {
+    if window.label() == "handle" {
+        manager::ensure_handle_drop_wake_target(&app);
+    }
     manager::get_snapshot(&app)
 }
 
@@ -207,8 +210,8 @@ pub fn report_system_theme(app: AppHandle, is_dark: bool) {
 }
 
 #[tauri::command]
-pub fn drag_handle_to(app: AppHandle, persist: Option<bool>) {
-    manager::drag_handle_to(&app, persist.unwrap_or(false));
+pub fn drag_handle_to(app: AppHandle, persist: Option<bool>, grab_offset_y: Option<f64>) {
+    manager::drag_handle_to(&app, persist.unwrap_or(false), grab_offset_y);
 }
 
 #[tauri::command]

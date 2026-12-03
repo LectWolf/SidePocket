@@ -1968,6 +1968,127 @@ mod imp {
             }
         });
     }
+
+    #[implement(IDropTarget)]
+    struct HandleWakeDropTarget {
+        app: AppHandle,
+        active: UnsafeCell<bool>,
+    }
+
+    impl IDropTarget_Impl for HandleWakeDropTarget_Impl {
+        fn DragEnter(
+            &self,
+            pdataobj: Option<&IDataObject>,
+            _grfkeystate: MODIFIERKEYS_FLAGS,
+            _pt: &POINTL,
+            pdweffect: *mut DROPEFFECT,
+        ) -> windows::core::Result<()> {
+            unsafe {
+                let valid = pdataobj
+                    .map(|d| !detect_kind_quick(d).is_empty())
+                    .unwrap_or(false);
+                *self.active.get() = valid;
+                *pdweffect = if valid { DROPEFFECT_COPY } else { DROPEFFECT_NONE };
+                if valid && !crate::windows::manager::is_handle_dragging() {
+                    let app_bg = self.app.clone();
+                    thread::spawn(move || {
+                        if !crate::windows::manager::is_drawer_open(&app_bg) {
+                            crate::windows::manager::open_drawer(&app_bg, true);
+                        }
+                    });
+                }
+                Ok(())
+            }
+        }
+
+        fn DragOver(
+            &self,
+            _grfkeystate: MODIFIERKEYS_FLAGS,
+            _pt: &POINTL,
+            pdweffect: *mut DROPEFFECT,
+        ) -> windows::core::Result<()> {
+            unsafe {
+                let valid = *self.active.get();
+                *pdweffect = if valid { DROPEFFECT_COPY } else { DROPEFFECT_NONE };
+                Ok(())
+            }
+        }
+
+        fn DragLeave(&self) -> windows::core::Result<()> {
+            unsafe {
+                *self.active.get() = false;
+                Ok(())
+            }
+        }
+
+        fn Drop(
+            &self,
+            _pdataobj: Option<&IDataObject>,
+            _grfkeystate: MODIFIERKEYS_FLAGS,
+            _pt: &POINTL,
+            pdweffect: *mut DROPEFFECT,
+        ) -> windows::core::Result<()> {
+            unsafe {
+                *self.active.get() = false;
+                *pdweffect = DROPEFFECT_NONE;
+                Ok(())
+            }
+        }
+    }
+
+    /// 仅当真实 OLE 拖放（文件、图片、网页内容或文本）进入胶囊时唤醒抽屉，避免浏览器滚动条或框选文本误触发
+    pub fn install_handle_drop_wake_target(window: &WebviewWindow, app: &AppHandle) {
+        let Ok(raw_hwnd) = window.hwnd() else {
+            return;
+        };
+        let root_hwnd = HWND(raw_hwnd.0);
+        let root_key = root_hwnd.0 as isize;
+
+        RICH_DROP_TARGETS.with(|cell| {
+            let mut map = cell.borrow_mut();
+            let existing = map.entry(root_key).or_default();
+            existing.retain(|(hwnd_raw, _)| unsafe {
+                IsWindow(HWND(*hwnd_raw as *mut c_void)).as_bool()
+            });
+
+            let mut candidate_hwnds: Vec<HWND> = vec![root_hwnd];
+            unsafe extern "system" fn enum_child_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+                let list = &mut *(lparam.0 as *mut Vec<HWND>);
+                list.push(hwnd);
+                BOOL(1)
+            }
+            unsafe {
+                let _ = EnumChildWindows(
+                    root_hwnd,
+                    Some(enum_child_cb),
+                    LPARAM((&mut candidate_hwnds as *mut Vec<HWND>) as isize),
+                );
+            }
+
+            let mut installed_set: HashSet<isize> =
+                existing.iter().map(|(h, _)| *h).collect();
+
+            for hwnd in candidate_hwnds {
+                let hwnd_key = hwnd.0 as isize;
+                if installed_set.contains(&hwnd_key) {
+                    continue;
+                }
+                let target: IDropTarget = HandleWakeDropTarget {
+                    app: app.clone(),
+                    active: UnsafeCell::new(false),
+                }
+                .into();
+                unsafe {
+                    if RevokeDragDrop(hwnd) != Err(DRAGDROP_E_INVALIDHWND.into())
+                        && RegisterDragDrop(hwnd, &target).is_ok()
+                    {
+                        installed_set.insert(hwnd_key);
+                        existing.push((hwnd_key, target));
+                    }
+                }
+            }
+        });
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -2102,6 +2223,8 @@ mod imp {
     }
 
     pub fn install_rich_drop_target(_window: &WebviewWindow, _app: &AppHandle) {}
+
+    pub fn install_handle_drop_wake_target(_window: &WebviewWindow, _app: &AppHandle) {}
 }
 
 pub fn list_monitors() -> Vec<MonitorInfo> {
@@ -2220,6 +2343,10 @@ pub fn start_external_text_drag(
 
 pub fn install_rich_drop_target(window: &WebviewWindow, app: &tauri::AppHandle) {
     imp::install_rich_drop_target(window, app)
+}
+
+pub fn install_handle_drop_wake_target(window: &WebviewWindow, app: &tauri::AppHandle) {
+    imp::install_handle_drop_wake_target(window, app)
 }
 
 #[cfg(all(test, target_os = "windows"))]

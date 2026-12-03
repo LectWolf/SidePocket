@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
-import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { ArrowLeftRight, FolderOpen, Monitor, Power, Search, Settings } from 'lucide-vue-next'
 import SidePocketMark from '@/components/common/SidePocketMark.vue'
 import SpContextMenu from '@/components/ui/SpContextMenu.vue'
@@ -14,6 +13,7 @@ const dragging = ref(false)
 const capsuleTop = ref(0)
 const menuResizing = ref(false)
 const menuState = ref({ visible: false, x: 0, y: 0 })
+const capsuleEl = ref<HTMLElement | null>(null)
 
 const nextFrame = () => new Promise<void>((r) => window.requestAnimationFrame(() => r()))
 
@@ -23,6 +23,8 @@ let dragInFlight = false
 let dragStartY = 0
 let dragStartX = 0
 let dragMoved = false
+let dragGrabOffsetY = 86
+let suppressOpenUntil = 0
 let activePointerId: number | null = null
 let activeCaptureEl: HTMLElement | null = null
 
@@ -71,13 +73,21 @@ function onMouseLeave() {
   window.clearTimeout(hoverOpenTimer)
 }
 
-function onOpenZoneEnter() {
-  if (store.state.hoverToOpen && !dragging.value && !menuState.value.visible) {
-    window.clearTimeout(hoverOpenTimer)
-    hoverOpenTimer = window.setTimeout(() => {
-      void store.openDrawer(true)
-    }, 100)
+function onOpenZoneEnter(e: MouseEvent) {
+  if (
+    !store.state.hoverToOpen ||
+    dragging.value ||
+    menuState.value.visible ||
+    e.buttons !== 0 ||
+    Date.now() < suppressOpenUntil
+  ) {
+    return
   }
+  window.clearTimeout(hoverOpenTimer)
+  hoverOpenTimer = window.setTimeout(() => {
+    if (dragging.value || menuState.value.visible || Date.now() < suppressOpenUntil) return
+    void store.openDrawer(true)
+  }, 100)
 }
 
 function cancelHoverOpen() {
@@ -88,6 +98,14 @@ function onGripPointerDown(e: PointerEvent) {
   if (e.button !== 0) return
   e.preventDefault()
   cancelHoverOpen()
+  if (menuState.value.visible) {
+    void closeMenu()
+  }
+  const rect = capsuleEl.value?.getBoundingClientRect()
+  dragGrabOffsetY = rect
+    ? Math.max(0, Math.min(96, e.clientY - rect.top))
+    : Math.max(0, Math.min(96, e.clientY - capsuleTop.value))
+  suppressOpenUntil = Date.now() + 1000
   dragging.value = true
   dragMoved = false
   dragStartX = e.screenX
@@ -104,6 +122,8 @@ function onGripPointerDown(e: PointerEvent) {
 function stopDrag() {
   if (!dragging.value) return
   dragging.value = false
+  cancelHoverOpen()
+  suppressOpenUntil = Date.now() + 450
   if (rafId !== undefined) {
     window.cancelAnimationFrame(rafId)
     rafId = undefined
@@ -119,8 +139,10 @@ function stopDrag() {
   }
   activePointerId = null
   activeCaptureEl = null
-  if (dragMoved) {
-    void ipc.dragHandleTo(true)
+  const moved = dragMoved
+  dragMoved = false
+  if (moved) {
+    void ipc.dragHandleTo(true, dragGrabOffsetY)
   }
 }
 
@@ -133,12 +155,13 @@ function onGripPointerMove(e: PointerEvent) {
   if (Math.abs(e.screenX - dragStartX) > 3 || Math.abs(e.screenY - dragStartY) > 3) {
     dragMoved = true
   }
+  if (!dragMoved) return
   if (rafId === undefined && !dragInFlight) {
     rafId = window.requestAnimationFrame(() => {
       rafId = undefined
       if (!dragging.value) return
       dragInFlight = true
-      void ipc.dragHandleTo(false).finally(() => {
+      void ipc.dragHandleTo(false, dragGrabOffsetY).finally(() => {
         dragInFlight = false
       })
     })
@@ -146,7 +169,7 @@ function onGripPointerMove(e: PointerEvent) {
 }
 
 function onPillClick() {
-  if (dragMoved || dragging.value) {
+  if (dragMoved || dragging.value || Date.now() < suppressOpenUntil) {
     dragMoved = false
     return
   }
@@ -199,7 +222,6 @@ function onMenuSelect(id: string) {
   else if (id === 'exit') void store.exitApp()
 }
 
-let unlistenDrop: (() => void) | null = null
 let unlistenCloseMenu: (() => void) | null = null
 
 onMounted(async () => {
@@ -212,12 +234,6 @@ onMounted(async () => {
     capsuleTop.value = 0
     menuResizing.value = false
   })
-  unlistenDrop = await getCurrentWebview().onDragDropEvent((event) => {
-    if (event.payload.type === 'enter' || event.payload.type === 'over') {
-      closeMenu()
-      void store.openDrawer(true)
-    }
-  })
 })
 
 onBeforeUnmount(() => {
@@ -227,7 +243,6 @@ onBeforeUnmount(() => {
   window.removeEventListener('pointercancel', stopDrag)
   window.removeEventListener('blur', stopDrag)
   unlistenCloseMenu?.()
-  unlistenDrop?.()
   store.dispose()
 })
 </script>
@@ -245,6 +260,7 @@ onBeforeUnmount(() => {
   >
     <!-- 贴死显示器边缘零留白：上部大面积展开热区 + 底部紧凑抓手条 -->
     <div
+      ref="capsuleEl"
       class="flex h-[96px] w-[30px] flex-col overflow-hidden backdrop-blur-xl"
       :class="[
         menuResizing

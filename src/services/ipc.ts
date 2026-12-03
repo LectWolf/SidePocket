@@ -62,7 +62,8 @@ export const ipc = {
     invoke<void>('set_file_open_mode', { mode }),
   setThemeMode: (mode: ThemeMode) => invoke<void>('set_theme_mode', { mode }),
   reportSystemTheme: (isDark: boolean) => invoke<void>('report_system_theme', { isDark }),
-  dragHandleTo: (persist = false) => invoke<void>('drag_handle_to', { persist }),
+  dragHandleTo: (persist = false, grabOffsetY?: number) =>
+    invoke<void>('drag_handle_to', { persist, grabOffsetY }),
   openSettings: () => invoke<void>('open_settings'),
   setHandleMenuOpen: (open: boolean, itemCount = 0) =>
     invoke<{ capsuleTop: number; menuX: number; menuY: number } | null>('set_handle_menu_open', {

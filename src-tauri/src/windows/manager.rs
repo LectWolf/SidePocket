@@ -23,13 +23,20 @@ const DRAWER_HIDE_DELAY_MS: u64 = 150;
 static DRAWER_CLOSE_GEN: AtomicU64 = AtomicU64::new(0);
 static HANDLE_MENU_OPEN: AtomicBool = AtomicBool::new(false);
 static HANDLE_DRAGGING: AtomicBool = AtomicBool::new(false);
+static LAST_HANDLE_DRAG_END_MS: AtomicU64 = AtomicU64::new(0);
 static WINDOW_BUILD_LOCK: Mutex<()> = Mutex::new(());
 
+const HANDLE_DRAG_COOLDOWN_MS: u64 = 400;
+
 pub fn is_handle_dragging() -> bool {
-    HANDLE_DRAGGING.load(Ordering::SeqCst)
+    if HANDLE_DRAGGING.load(Ordering::SeqCst) {
+        return true;
+    }
+    let ended = LAST_HANDLE_DRAG_END_MS.load(Ordering::SeqCst);
+    ended != 0 && (now_ms() as u64).saturating_sub(ended) < HANDLE_DRAG_COOLDOWN_MS
 }
 
-fn is_drawer_open(app: &AppHandle) -> bool {
+pub fn is_drawer_open(app: &AppHandle) -> bool {
     let state = app.state::<ManagedAppState>();
     let guard = state.0.lock().expect("app state lock poisoned");
     guard.drawer_open
@@ -213,6 +220,16 @@ pub fn ensure_settings_window(app: &AppHandle) -> Option<WebviewWindow> {
     Some(settings_win)
 }
 
+pub fn ensure_handle_drop_wake_target(app: &AppHandle) {
+    let Some(handle_win) = app.get_webview_window("handle") else {
+        return;
+    };
+    let app_drop = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        win32::install_handle_drop_wake_target(&handle_win, &app_drop);
+    });
+}
+
 pub fn init_windows(app: &AppHandle) {
     let has_recovery_issues = {
         let state = app.state::<ManagedAppState>();
@@ -245,15 +262,8 @@ pub fn init_windows(app: &AppHandle) {
         }
 
         let app_handle = app.clone();
+        ensure_handle_drop_wake_target(app);
         handle_win.on_window_event(move |event| match event {
-            WindowEvent::DragDrop(tauri::DragDropEvent::Enter { .. } | tauri::DragDropEvent::Over { .. }) => {
-                if !is_drawer_open(&app_handle) {
-                    let app_bg = app_handle.clone();
-                    thread::spawn(move || {
-                        open_drawer(&app_bg, true);
-                    });
-                }
-            }
             WindowEvent::Focused(false) => {
                 if HANDLE_MENU_OPEN.load(Ordering::SeqCst) {
                     set_handle_menu_open(&app_handle, false, 0);
@@ -282,6 +292,7 @@ pub fn init_windows(app: &AppHandle) {
     let app_prewarm = app.clone();
     thread::spawn(move || {
         thread::sleep(Duration::from_millis(180));
+        ensure_handle_drop_wake_target(&app_prewarm);
         let app_drawer = app_prewarm.clone();
         let _ = app_prewarm.run_on_main_thread(move || {
             let _ = ensure_drawer_window(&app_drawer);
@@ -292,6 +303,9 @@ pub fn init_windows(app: &AppHandle) {
         let _ = app_prewarm.run_on_main_thread(move || {
             let _ = ensure_launcher_window(&app_launcher);
         });
+
+        thread::sleep(Duration::from_millis(700));
+        ensure_handle_drop_wake_target(&app_prewarm);
     });
 }
 
@@ -499,6 +513,7 @@ pub fn close_drawer(app: &AppHandle) {
             if let Some(handle_win) = app_handle.get_webview_window("handle") {
                 position_handle_window(&app_handle, &handle_win);
                 let _ = handle_win.show();
+                ensure_handle_drop_wake_target(&app_handle);
             }
         }
         emit_state(&app_handle);
@@ -848,14 +863,29 @@ pub fn open_uninstall(app: &AppHandle, exit_on_close: bool) {
     }
 }
 
-pub fn drag_handle_to(app: &AppHandle, persist: bool) {
+fn compute_handle_y_ratio(
+    cy: i32,
+    min_y: i32,
+    max_y: i32,
+    scale: f64,
+    grab_offset_logical_y: f64,
+) -> f64 {
+    let span = (max_y - min_y).max(1) as f64;
+    let grab_px =
+        (grab_offset_logical_y.clamp(0.0, HANDLE_LOGICAL_HEIGHT) * scale).round() as i32;
+    ((cy - grab_px - min_y) as f64 / span).clamp(0.0, 1.0)
+}
+
+pub fn drag_handle_to(app: &AppHandle, persist: bool, grab_offset_y: Option<f64>) {
     let Some(handle_win) = app.get_webview_window("handle") else {
         return;
     };
 
     if !persist {
         if !win32::is_left_mouse_down() {
-            HANDLE_DRAGGING.store(false, Ordering::SeqCst);
+            if HANDLE_DRAGGING.swap(false, Ordering::SeqCst) {
+                LAST_HANDLE_DRAG_END_MS.store(now_ms() as u64, Ordering::SeqCst);
+            }
             return;
         }
         HANDLE_DRAGGING.store(true, Ordering::SeqCst);
@@ -868,9 +898,14 @@ pub fn drag_handle_to(app: &AppHandle, persist: bool) {
         let pad_y = (16.0 * mon.scale).round() as i32;
         let min_y = mon.work_top + pad_y;
         let max_y = (mon.work_bottom - h - pad_y).max(min_y);
-        let span = (max_y - min_y).max(1) as f64;
 
-        let ratio = ((cy - h / 2 - min_y) as f64 / span).clamp(0.0, 1.0);
+        let ratio = compute_handle_y_ratio(
+            cy,
+            min_y,
+            max_y,
+            mon.scale,
+            grab_offset_y.unwrap_or(HANDLE_LOGICAL_HEIGHT / 2.0),
+        );
         let mid_x = mon.work_left + mon.work_width() / 2;
         let next_side = if cx < mid_x {
             DockSide::Left
@@ -896,6 +931,7 @@ pub fn drag_handle_to(app: &AppHandle, persist: bool) {
     }
 
     HANDLE_DRAGGING.store(false, Ordering::SeqCst);
+    LAST_HANDLE_DRAG_END_MS.store(now_ms() as u64, Ordering::SeqCst);
     {
         let state = app.state::<ManagedAppState>();
         let mut guard = state.0.lock().expect("app state lock poisoned");
@@ -950,4 +986,35 @@ pub fn apply_restored_state(app: &AppHandle) {
         }
     }
     emit_state(app);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{compute_handle_y_ratio, HANDLE_LOGICAL_HEIGHT};
+
+    #[test]
+    fn test_compute_handle_y_ratio_anchors_grab_point() {
+        // 1080p (1.0x), work_height = 1040, pad = 16 -> min_y = 16, max_y = 1040 - 96 - 16 = 928
+        let min_y = 16;
+        let max_y = 928;
+        let grab_offset = 86.0;
+        let desired_top = 500;
+        let cy = desired_top + 86;
+        let ratio = compute_handle_y_ratio(cy, min_y, max_y, 1.0, grab_offset);
+        let computed_top = (min_y as f64 + (max_y - min_y) as f64 * ratio).round() as i32;
+        assert_eq!(computed_top, desired_top);
+
+        // 1.5x DPI
+        let scale = 1.5;
+        let h_px = (HANDLE_LOGICAL_HEIGHT * scale).round() as i32;
+        let pad_px = (16.0 * scale).round() as i32;
+        let min_y_hi = pad_px;
+        let max_y_hi = 1440 - h_px - pad_px;
+        let desired_top_hi = 600;
+        let cy_hi = desired_top_hi + (grab_offset * scale).round() as i32;
+        let ratio_hi = compute_handle_y_ratio(cy_hi, min_y_hi, max_y_hi, scale, grab_offset);
+        let computed_top_hi =
+            (min_y_hi as f64 + (max_y_hi - min_y_hi) as f64 * ratio_hi).round() as i32;
+        assert_eq!(computed_top_hi, desired_top_hi);
+    }
 }
