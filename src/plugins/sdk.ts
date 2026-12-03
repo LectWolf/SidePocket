@@ -1,5 +1,6 @@
 import { ipc } from '@/services/ipc'
 import type {
+  ClipboardImportResult,
   ClipboardPayload,
   EffectiveTheme,
   PluginDragStartPayload,
@@ -26,13 +27,17 @@ export interface CardSDK {
     delete: (fileName: string) => Promise<void>
     importFile: (sourcePath: string) => Promise<PluginVaultFileInfo>
     fetchImageUrl: (url: string, referer?: string) => Promise<PluginVaultFileInfo>
+    importClipboard: () => Promise<ClipboardImportResult>
     resolvePath: (fileName: string) => Promise<string>
+    mediaUrl: (fileName: string) => string
     openFile: (fileName: string, revealInExplorer?: boolean) => Promise<void>
   }
   clipboard: {
     copyText: (text: string, html?: string) => Promise<void>
     copyFiles: (paths: string[]) => Promise<void>
     copyImage: (pngBase64: string, filePath?: string) => Promise<void>
+    copyImageFile: (filePath: string) => Promise<void>
+    copyImageBytes: (pngBytes: ArrayBuffer, filePath?: string) => Promise<void>
     read: () => Promise<ClipboardPayload>
   }
   drag: {
@@ -118,27 +123,38 @@ export function createCardSdk(opts: {
         if (!hasPerm('vault')) {
           throw new Error(`插件 ${opts.pluginId} 未声明 vault 权限`)
         }
-        return ipc.pluginVaultReadBase64(opts.pluginId, scopedFileName(fileName))
+        try {
+          return await ipc.pluginVaultReadBase64(opts.pluginId, fileName)
+        } catch {
+          return ipc.pluginVaultReadBase64(opts.pluginId, scopedFileName(fileName))
+        }
       },
       async delete(fileName: string): Promise<void> {
         if (!hasPerm('vault')) {
           throw new Error(`插件 ${opts.pluginId} 未声明 vault 权限`)
         }
-        await ipc.pluginVaultDelete(opts.pluginId, scopedFileName(fileName))
+        await Promise.all([
+          ipc.pluginVaultDelete(opts.pluginId, fileName),
+          ipc.pluginVaultDelete(opts.pluginId, scopedFileName(fileName)),
+        ])
       },
       async importFile(sourcePath: string): Promise<PluginVaultFileInfo> {
         if (!hasPerm('vault')) {
           throw new Error(`插件 ${opts.pluginId} 未声明 vault 权限`)
         }
-        const info = await ipc.pluginVaultImportFile(opts.pluginId, sourcePath)
-        // strip scoped prefix? vault commands already store flat files; store exact fileName returned
-        return info
+        return ipc.pluginVaultImportFile(opts.pluginId, sourcePath)
       },
       async fetchImageUrl(url: string, referer?: string): Promise<PluginVaultFileInfo> {
         if (!hasPerm('vault')) {
           throw new Error(`插件 ${opts.pluginId} 未声明 vault 权限`)
         }
         return ipc.pluginVaultFetchImageUrl(opts.pluginId, url, referer)
+      },
+      async importClipboard(): Promise<ClipboardImportResult> {
+        if (!hasPerm('vault') || !hasPerm('clipboard')) {
+          throw new Error(`插件 ${opts.pluginId} 需要 vault 与 clipboard 权限`)
+        }
+        return ipc.pluginVaultImportClipboard(opts.pluginId)
       },
       async resolvePath(fileName: string): Promise<string> {
         if (!hasPerm('vault')) {
@@ -149,6 +165,9 @@ export function createCardSdk(opts: {
         } catch {
           return ipc.pluginVaultResolvePath(opts.pluginId, scopedFileName(fileName))
         }
+      },
+      mediaUrl(fileName: string): string {
+        return `http://spvault.localhost/${encodeURIComponent(opts.pluginId)}/${encodeURIComponent(fileName)}`
       },
       async openFile(fileName: string, revealInExplorer = false): Promise<void> {
         const fullPath = await this.resolvePath(fileName)
@@ -177,6 +196,18 @@ export function createCardSdk(opts: {
           throw new Error(`插件 ${opts.pluginId} 未声明 clipboard 权限`)
         }
         await ipc.copyImageToClipboard(pngBase64, filePath)
+      },
+      async copyImageFile(filePath: string): Promise<void> {
+        if (!hasPerm('clipboard')) {
+          throw new Error(`插件 ${opts.pluginId} 未声明 clipboard 权限`)
+        }
+        await ipc.copyImageFileToClipboard(filePath)
+      },
+      async copyImageBytes(pngBytes: ArrayBuffer, filePath?: string): Promise<void> {
+        if (!hasPerm('clipboard')) {
+          throw new Error(`插件 ${opts.pluginId} 未声明 clipboard 权限`)
+        }
+        await ipc.copyImageBytesToClipboard(pngBytes, filePath)
       },
       async read(): Promise<ClipboardPayload> {
         if (!hasPerm('clipboard')) {

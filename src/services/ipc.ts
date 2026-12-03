@@ -5,6 +5,7 @@ import type {
   BackupSummary,
   BuiltinPluginBrief,
   CardInstance,
+  ClipboardImportResult,
   ClipboardPayload,
   DirectoryListing,
   DockSide,
@@ -192,6 +193,8 @@ export const ipc = {
       url,
       referer: referer ?? null,
     }),
+  pluginVaultImportClipboard: (pluginId: string) =>
+    invoke<ClipboardImportResult>('plugin_vault_import_clipboard', { pluginId }),
   pluginVaultResolvePath: (pluginId: string, fileName: string) =>
     invoke<string>('plugin_vault_resolve_path', { pluginId, fileName }),
   copyTextToClipboard: (text: string, html?: string) =>
@@ -203,6 +206,14 @@ export const ipc = {
       pngBase64,
       filePath: filePath ?? null,
     }),
+  copyImageFileToClipboard: (path: string) =>
+    invoke<void>('copy_image_file_to_clipboard', { path }),
+  copyImageBytesToClipboard: (pngBytes: ArrayBuffer, filePath?: string) =>
+    invoke<void>(
+      'copy_image_bytes_to_clipboard',
+      pngBytes,
+      filePath ? { headers: { 'x-file-path': encodeURIComponent(filePath) } } : undefined,
+    ),
   readClipboardPayload: () => invoke<ClipboardPayload>('read_clipboard_payload'),
 
   onStateChanged: (handler: (snapshot: AppStateSnapshot) => void): Promise<UnlistenFn> =>

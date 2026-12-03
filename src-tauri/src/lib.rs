@@ -66,6 +66,21 @@ pub fn run() {
             None,
         ))
         .plugin(tauri_plugin_dialog::init())
+        .register_asynchronous_uri_scheme_protocol("spvault", |ctx, request, responder| {
+            let app = ctx.app_handle().clone();
+            let (plugins_dir, vault_path) = {
+                let state = app.state::<ManagedAppState>();
+                let guard = state.0.lock().expect("app state lock poisoned");
+                (
+                    guard.storage.plugins_dir(),
+                    guard.settings.vault_path.clone(),
+                )
+            };
+            tauri::async_runtime::spawn_blocking(move || {
+                let resp = plugins::handle_spvault_request(&plugins_dir, &vault_path, &request);
+                responder.respond(resp);
+            });
+        })
         .setup(move |app| {
             app.state::<DirWatcherManager>()
                 .attach_app(app.handle().clone());
@@ -191,10 +206,13 @@ pub fn run() {
             commands::plugin_vault_delete,
             commands::plugin_vault_import_file,
             commands::plugin_vault_fetch_image_url,
+            commands::plugin_vault_import_clipboard,
             commands::plugin_vault_resolve_path,
             commands::copy_text_to_clipboard,
             commands::copy_files_to_clipboard,
             commands::copy_image_to_clipboard,
+            commands::copy_image_file_to_clipboard,
+            commands::copy_image_bytes_to_clipboard,
             commands::read_clipboard_payload,
             commands::set_update_channel,
             commands::set_update_cdn_url,

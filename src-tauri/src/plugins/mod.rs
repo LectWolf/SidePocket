@@ -2,12 +2,14 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
+use tauri::http::{header, Request, Response, StatusCode};
 
 use crate::storage::engine::StorageEngine;
 
@@ -76,6 +78,7 @@ pub struct PluginVaultFileInfo {
     pub path: String,
     pub size_bytes: u64,
     pub is_image: bool,
+    pub media_kind: String,
     pub mime: String,
 }
 
@@ -604,17 +607,219 @@ fn now_millis() -> u128 {
         .unwrap_or(0)
 }
 
-fn detect_image_mime_by_ext(ext: &str) -> Option<&'static str> {
-    match ext.to_ascii_lowercase().as_str() {
-        "png" => Some("image/png"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "webp" => Some("image/webp"),
-        "gif" => Some("image/gif"),
-        "bmp" => Some("image/bmp"),
-        "svg" => Some("image/svg+xml"),
-        "ico" => Some("image/x-icon"),
-        _ => None,
+pub fn detect_media_by_ext(ext: &str) -> (&'static str, &'static str) {
+    match ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+        "png" => ("image", "image/png"),
+        "apng" => ("image", "image/apng"),
+        "jpg" | "jpeg" => ("image", "image/jpeg"),
+        "webp" => ("image", "image/webp"),
+        "gif" => ("image", "image/gif"),
+        "bmp" => ("image", "image/bmp"),
+        "svg" => ("image", "image/svg+xml"),
+        "avif" => ("image", "image/avif"),
+        "ico" => ("image", "image/x-icon"),
+        "mp4" | "m4v" => ("video", "video/mp4"),
+        "webm" => ("video", "video/webm"),
+        "mov" => ("video", "video/quicktime"),
+        "mkv" => ("video", "video/x-matroska"),
+        "avi" => ("video", "video/x-msvideo"),
+        "ogv" => ("video", "video/ogg"),
+        "mp3" => ("audio", "audio/mpeg"),
+        "wav" => ("audio", "audio/wav"),
+        "ogg" | "opus" => ("audio", "audio/ogg"),
+        "flac" => ("audio", "audio/flac"),
+        "m4a" | "aac" => ("audio", "audio/mp4"),
+        _ => ("file", "application/octet-stream"),
     }
+}
+
+pub fn plugin_vault_write_bytes(
+    plugins_dir: &Path,
+    vault_path: &str,
+    plugin_id: &str,
+    file_name: &str,
+    bytes: &[u8],
+) -> Result<PluginVaultFileInfo, String> {
+    let dir = plugin_vault_dir(plugins_dir, vault_path, plugin_id)?;
+    let safe_name = validate_safe_filename(file_name)?;
+    let dest = dir.join(&safe_name);
+    fs::write(&dest, bytes).map_err(|e| format!("写入托管文件失败: {e}"))?;
+    let ext = Path::new(&safe_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    let (media_kind, mime) = detect_media_by_ext(ext);
+    Ok(PluginVaultFileInfo {
+        file_name: safe_name,
+        path: dest.to_string_lossy().into_owned(),
+        size_bytes: bytes.len() as u64,
+        is_image: media_kind == "image",
+        media_kind: media_kind.to_string(),
+        mime: mime.to_string(),
+    })
+}
+
+fn percent_decode_utf8(input: &str) -> Result<String, ()> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(());
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).map_err(|_| ())?;
+            let val = u8::from_str_radix(hex, 16).map_err(|_| ())?;
+            out.push(val);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| ())
+}
+
+fn parse_byte_range(range_header: &str, total_len: u64) -> Option<Result<(u64, u64), ()>> {
+    let spec = range_header.trim().strip_prefix("bytes=")?;
+    let first = spec.split(',').next()?.trim();
+    let (start_s, end_s) = first.split_once('-')?;
+    if total_len == 0 {
+        return Some(Err(()));
+    }
+    const MAX_STREAM_CHUNK: u64 = 2 * 1024 * 1024;
+    if start_s.is_empty() {
+        let suffix_len = end_s.parse::<u64>().ok()?;
+        if suffix_len == 0 {
+            return Some(Err(()));
+        }
+        let take = suffix_len.min(total_len).min(MAX_STREAM_CHUNK);
+        let start = total_len - take;
+        return Some(Ok((start, total_len - 1)));
+    }
+    let start = start_s.parse::<u64>().ok()?;
+    if start >= total_len {
+        return Some(Err(()));
+    }
+    let end = if end_s.is_empty() {
+        (start.saturating_add(MAX_STREAM_CHUNK - 1)).min(total_len - 1)
+    } else {
+        let parsed = end_s.parse::<u64>().ok()?;
+        if parsed < start {
+            return Some(Err(()));
+        }
+        parsed.min(total_len - 1)
+    };
+    Some(Ok((start, end)))
+}
+
+fn spvault_error_response(status: StatusCode, msg: &str) -> Response<Vec<u8>> {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .body(msg.as_bytes().to_vec())
+        .unwrap_or_else(|_| Response::new(Vec::new()))
+}
+
+pub fn handle_spvault_request(
+    plugins_dir: &Path,
+    vault_path: &str,
+    request: &Request<Vec<u8>>,
+) -> Response<Vec<u8>> {
+    if request.method() == "OPTIONS" {
+        return Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
+            .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "Range, Content-Type")
+            .body(Vec::new())
+            .unwrap_or_else(|_| Response::new(Vec::new()));
+    }
+
+    let raw_path = request.uri().path().trim_start_matches('/');
+    let Some((raw_plugin_id, raw_file_name)) = raw_path.split_once('/') else {
+        return spvault_error_response(StatusCode::BAD_REQUEST, "无效的资源路径");
+    };
+    let Ok(plugin_id) = percent_decode_utf8(raw_plugin_id) else {
+        return spvault_error_response(StatusCode::BAD_REQUEST, "插件 ID 编码无效");
+    };
+    let Ok(file_name) = percent_decode_utf8(raw_file_name) else {
+        return spvault_error_response(StatusCode::BAD_REQUEST, "文件名编码无效");
+    };
+    if validate_plugin_id(&plugin_id).is_err() {
+        return spvault_error_response(StatusCode::BAD_REQUEST, "非法插件 ID");
+    }
+    let Ok(safe_name) = validate_safe_filename(&file_name) else {
+        return spvault_error_response(StatusCode::BAD_REQUEST, "非法文件名");
+    };
+    let Ok(dir) = plugin_vault_dir(plugins_dir, vault_path, &plugin_id) else {
+        return spvault_error_response(StatusCode::FORBIDDEN, "插件无权访问托管目录");
+    };
+
+    let file_path = dir.join(&safe_name);
+    if !file_path.is_file() {
+        return spvault_error_response(StatusCode::NOT_FOUND, "文件不存在");
+    }
+    let Ok(mut file) = File::open(&file_path) else {
+        return spvault_error_response(StatusCode::NOT_FOUND, "无法打开文件");
+    };
+    let Ok(meta) = file.metadata() else {
+        return spvault_error_response(StatusCode::INTERNAL_SERVER_ERROR, "无法读取文件信息");
+    };
+    let total_len = meta.len();
+    let ext = Path::new(&safe_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    let (_, mime) = detect_media_by_ext(ext);
+
+    let range_hdr = request
+        .headers()
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok());
+
+    if let Some(range_str) = range_hdr {
+        if let Some(parsed) = parse_byte_range(range_str, total_len) {
+            let Ok((start, end)) = parsed else {
+                return Response::builder()
+                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header(header::CONTENT_RANGE, format!("bytes */{total_len}"))
+                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                    .body(Vec::new())
+                    .unwrap_or_else(|_| Response::new(Vec::new()));
+            };
+            let chunk_len = (end - start + 1) as usize;
+            let mut buf = vec![0u8; chunk_len];
+            if file.seek(SeekFrom::Start(start)).is_err() || file.read_exact(&mut buf).is_err() {
+                return spvault_error_response(StatusCode::INTERNAL_SERVER_ERROR, "读取文件分片失败");
+            }
+            return Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(header::CONTENT_TYPE, mime)
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{total_len}"))
+                .header(header::CONTENT_LENGTH, chunk_len.to_string())
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .header(header::CACHE_CONTROL, "private, max-age=3600")
+                .body(buf)
+                .unwrap_or_else(|_| Response::new(Vec::new()));
+        }
+    }
+
+    let mut full = Vec::with_capacity(total_len as usize);
+    if file.read_to_end(&mut full).is_err() {
+        return spvault_error_response(StatusCode::INTERNAL_SERVER_ERROR, "读取文件失败");
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, full.len().to_string())
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header(header::CACHE_CONTROL, "private, max-age=3600")
+        .body(full)
+        .unwrap_or_else(|_| Response::new(Vec::new()))
 }
 
 fn detect_image_by_magic(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
@@ -698,13 +903,14 @@ pub fn plugin_vault_import_file(
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("");
-    let mime = detect_image_mime_by_ext(ext);
+    let (media_kind, mime) = detect_media_by_ext(ext);
     Ok(PluginVaultFileInfo {
         file_name: safe_name,
         path: dest.to_string_lossy().into_owned(),
         size_bytes,
-        is_image: mime.is_some(),
-        mime: mime.unwrap_or("application/octet-stream").to_string(),
+        is_image: media_kind == "image",
+        media_kind: media_kind.to_string(),
+        mime: mime.to_string(),
     })
 }
 
@@ -783,6 +989,7 @@ pub fn plugin_vault_fetch_image_url(
         path: dest.to_string_lossy().into_owned(),
         size_bytes: bytes.len() as u64,
         is_image: true,
+        media_kind: "image".to_string(),
         mime: mime.to_string(),
     })
 }
@@ -906,9 +1113,9 @@ mod tests {
         .unwrap();
         assert_eq!(read_back, "SGVsbG8=");
 
-        // test plugin_vault_import_file
-        let sample_src = root.join("hello.png");
-        fs::write(&sample_src, b"\x89PNG\r\n\x1a\n").unwrap();
+        // test plugin_vault_import_file & media detection
+        let sample_src = root.join("hello.webp");
+        fs::write(&sample_src, b"RIFF1234WEBP").unwrap();
         let imported = plugin_vault_import_file(
             &plugins_dir,
             root.to_str().unwrap(),
@@ -917,8 +1124,39 @@ mod tests {
         )
         .unwrap();
         assert!(imported.is_image);
-        assert_eq!(imported.mime, "image/png");
+        assert_eq!(imported.media_kind, "image");
+        assert_eq!(imported.mime, "image/webp");
         assert!(Path::new(&imported.path).is_file());
+
+        // test binary write + spvault 200 & 206 Range streaming
+        assert_eq!(detect_media_by_ext("apng"), ("image", "image/apng"));
+        assert_eq!(detect_media_by_ext("mp4"), ("video", "video/mp4"));
+        let bin_info = plugin_vault_write_bytes(
+            &plugins_dir,
+            root.to_str().unwrap(),
+            "sample.stash",
+            "动图演示.gif",
+            b"GIF89a_payload_0123456789",
+        )
+        .unwrap();
+        assert_eq!(bin_info.media_kind, "image");
+
+        let full_req = Request::builder()
+            .uri("http://spvault.localhost/sample.stash/%E5%8A%A8%E5%9B%BE%E6%BC%94%E7%A4%BA.gif")
+            .body(Vec::new())
+            .unwrap();
+        let full_resp = handle_spvault_request(&plugins_dir, root.to_str().unwrap(), &full_req);
+        assert_eq!(full_resp.status(), StatusCode::OK);
+        assert_eq!(full_resp.body(), b"GIF89a_payload_0123456789");
+
+        let range_req = Request::builder()
+            .uri("http://spvault.localhost/sample.stash/%E5%8A%A8%E5%9B%BE%E6%BC%94%E7%A4%BA.gif")
+            .header(header::RANGE, "bytes=6-12")
+            .body(Vec::new())
+            .unwrap();
+        let range_resp = handle_spvault_request(&plugins_dir, root.to_str().unwrap(), &range_req);
+        assert_eq!(range_resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(range_resp.body(), b"_payloa");
 
         let _ = fs::remove_dir_all(&root);
     }

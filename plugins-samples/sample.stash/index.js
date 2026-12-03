@@ -4,6 +4,10 @@ const CAPACITIES = [10, 20, 50, 100]
 const HEIGHT_MODES = ['compact', 'medium', 'tall']
 const MAX_UNDO_STACK = 20
 
+const IMAGE_EXTS = new Set(['png', 'apng', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg', 'avif', 'ico'])
+const VIDEO_EXTS = new Set(['mp4', 'm4v', 'webm', 'mov', 'mkv', 'avi', 'ogv'])
+const AUDIO_EXTS = new Set(['mp3', 'wav', 'ogg', 'opus', 'flac', 'm4a', 'aac'])
+
 function escapeHtml(str) {
   return String(str ?? '')
     .replace(/&/g, '&amp;')
@@ -25,16 +29,74 @@ function formatTime(ms) {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
 }
 
-function base64ToBlob(b64, mime = 'image/png') {
-  const raw = atob(b64)
-  const arr = new Uint8Array(raw.length)
-  for (let i = 0; i < raw.length; i++) {
-    arr[i] = raw.charCodeAt(i)
-  }
-  return new Blob([arr], { type: mime })
+function extOf(name) {
+  const m = String(name || '').match(/\.([^.]+)$/)
+  return m ? m[1].toLowerCase() : ''
 }
 
-async function imageUrlToPngBase64(srcUrl) {
+function extBadge(name) {
+  const ext = extOf(name)
+  return ext ? ext.slice(0, 4).toUpperCase() : 'FILE'
+}
+
+function inferMediaKindFromName(name) {
+  const ext = extOf(name)
+  if (IMAGE_EXTS.has(ext)) return 'image'
+  if (VIDEO_EXTS.has(ext)) return 'video'
+  if (AUDIO_EXTS.has(ext)) return 'audio'
+  return 'file'
+}
+
+function inferMimeFromName(name) {
+  switch (extOf(name)) {
+    case 'png':
+      return 'image/png'
+    case 'apng':
+      return 'image/apng'
+    case 'gif':
+      return 'image/gif'
+    case 'webp':
+      return 'image/webp'
+    case 'jpg':
+    case 'jpeg':
+      return 'image/jpeg'
+    case 'bmp':
+      return 'image/bmp'
+    case 'svg':
+      return 'image/svg+xml'
+    case 'avif':
+      return 'image/avif'
+    case 'mp4':
+    case 'm4v':
+      return 'video/mp4'
+    case 'webm':
+      return 'video/webm'
+    case 'mov':
+      return 'video/quicktime'
+    case 'mkv':
+      return 'video/x-matroska'
+    case 'avi':
+      return 'video/x-msvideo'
+    case 'ogv':
+      return 'video/ogg'
+    case 'mp3':
+      return 'audio/mpeg'
+    case 'wav':
+      return 'audio/wav'
+    case 'ogg':
+    case 'opus':
+      return 'audio/ogg'
+    case 'flac':
+      return 'audio/flac'
+    case 'm4a':
+    case 'aac':
+      return 'audio/mp4'
+    default:
+      return 'application/octet-stream'
+  }
+}
+
+async function imageUrlToPngArrayBuffer(srcUrl) {
   const img = new Image()
   img.crossOrigin = 'anonymous'
   await new Promise((resolve, reject) => {
@@ -48,14 +110,10 @@ async function imageUrlToPngBase64(srcUrl) {
   const ctx = canvas.getContext('2d')
   if (!ctx) throw new Error('画布上下文不可用')
   ctx.drawImage(img, 0, 0)
-  const dataUrl = canvas.toDataURL('image/png')
-  const comma = dataUrl.indexOf(',')
-  return comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl
-}
-
-function extBadge(name) {
-  const m = String(name || '').match(/\.([^.]+)$/)
-  return m ? m[1].slice(0, 4).toUpperCase() : 'FILE'
+  const blob = await new Promise((resolve, reject) => {
+    canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('生成 PNG 失败'))), 'image/png')
+  })
+  return blob.arrayBuffer()
 }
 
 function extractHtmlFragment(rawHtml) {
@@ -83,8 +141,6 @@ function sanitizeRichHtml(rawHtml) {
       .forEach((el) => el.remove())
 
     const allowedStyleProps = new Set([
-      'color',
-      'background-color',
       'font-weight',
       'font-style',
       'text-decoration',
@@ -112,13 +168,7 @@ function sanitizeRichHtml(rawHtml) {
             .join('; ')
           if (kept) el.setAttribute('style', kept)
           else el.removeAttribute('style')
-        } else if (
-          name !== 'href' &&
-          name !== 'color' &&
-          name !== 'face' &&
-          name !== 'colspan' &&
-          name !== 'rowspan'
-        ) {
+        } else if (name !== 'href' && name !== 'colspan' && name !== 'rowspan') {
           el.removeAttribute(attr.name)
         }
       }
@@ -137,11 +187,11 @@ export default {
     let contextMenu = null // { itemId, x, y }
     let previewState = null // { itemId, x, y }
     let previewTimer = null
+    let hidePreviewTimer = null
     let disposed = false
 
-    const previewUrls = new Map() // fileName -> objectURL
     const resolvedPaths = new Map() // fileName -> absolute disk path
-    const loadingPreviews = new Set()
+    const failedMedia = new Set() // fileName -> load failed flag
 
     let pendingDrag = null // { item, downX, downY, rect }
     let dragTriggered = false
@@ -159,12 +209,24 @@ export default {
       }
     }
 
+    function normalizeStoredItem(it) {
+      if (!it || typeof it !== 'object') return it
+      if (it.kind === 'text' || !it.fileName) return it
+      const inferredKind = inferMediaKindFromName(it.fileName)
+      const inferredMime = inferMimeFromName(it.fileName)
+      return {
+        ...it,
+        kind: inferredKind,
+        mime: it.mime && it.mime !== 'application/octet-stream' ? it.mime : inferredMime,
+      }
+    }
+
     const [savedItems, savedLegacyCfg] = await Promise.all([
       sdk.storage.get(STORAGE_ITEMS),
       sdk.storage.get(STORAGE_CONFIG),
     ])
     if (Array.isArray(savedItems)) {
-      items = savedItems
+      items = savedItems.map(normalizeStoredItem)
     }
     const cardCfgRaw = sdk.getConfig()
     const parsedCardCfg = normalizeConfig(cardCfgRaw)
@@ -181,19 +243,11 @@ export default {
       await sdk.storage.set(STORAGE_ITEMS, items)
     }
 
-    function revokePreview(fileName) {
-      const url = previewUrls.get(fileName)
-      if (url) {
-        URL.revokeObjectURL(url)
-        previewUrls.delete(fileName)
-      }
-      resolvedPaths.delete(fileName)
-    }
-
     async function purgeVaultFiles(list) {
       for (const it of list) {
         if (it.fileName) {
-          revokePreview(it.fileName)
+          resolvedPaths.delete(it.fileName)
+          failedMedia.delete(it.fileName)
           try {
             await sdk.vault.delete(it.fileName)
           } catch {
@@ -246,60 +300,86 @@ export default {
       return evicted.length
     }
 
+    async function resolveItemPath(item) {
+      if (!item.fileName) return null
+      const cached = resolvedPaths.get(item.fileName)
+      if (cached) return cached
+      try {
+        const full = await sdk.vault.resolvePath(item.fileName)
+        if (!disposed && full) {
+          resolvedPaths.set(item.fileName, full)
+          return full
+        }
+      } catch {
+        // ignore missing file
+      }
+      return null
+    }
+
+    function hydrateAllPaths() {
+      for (const it of items) {
+        if (it.fileName && !resolvedPaths.has(it.fileName)) {
+          void resolveItemPath(it)
+        }
+      }
+    }
+
     async function addItemAndSave(newItem) {
       const pinned = items.filter((i) => i.pinned)
       const normal = items.filter((i) => !i.pinned)
       items = [...pinned, newItem, ...normal]
       await enforceCapacity()
       await persistItems()
-      void hydrateItemMetadata(newItem)
+      void resolveItemPath(newItem)
       render()
     }
 
-    async function hydrateItemMetadata(item) {
-      if (!item.fileName || disposed) return
-      if (!resolvedPaths.has(item.fileName)) {
-        try {
-          const full = await sdk.vault.resolvePath(item.fileName)
-          if (!disposed && full) {
-            resolvedPaths.set(item.fileName, full)
-          }
-        } catch {
-          // ignore resolve failure
-        }
+    async function createVaultMediaItem(info, fallbackTitle) {
+      const nameOnly = fallbackTitle || info.fileName
+      const kind = info.mediaKind || (info.isImage ? 'image' : inferMediaKindFromName(info.fileName))
+      if (info.path) {
+        resolvedPaths.set(info.fileName, info.path)
       }
-      if (
-        item.kind === 'image' &&
-        !previewUrls.has(item.fileName) &&
-        !loadingPreviews.has(item.fileName)
-      ) {
-        loadingPreviews.add(item.fileName)
-        try {
-          const b64 = await sdk.vault.readBase64(item.fileName)
-          if (disposed) return
-          const blob = base64ToBlob(b64, item.mime || 'image/png')
-          const url = URL.createObjectURL(blob)
-          previewUrls.set(item.fileName, url)
-          render()
-        } catch {
-          // ignore preview load failure
-        } finally {
-          loadingPreviews.delete(item.fileName)
-        }
-      }
-    }
-
-    function hydrateAll() {
-      for (const it of items) {
-        void hydrateItemMetadata(it)
-      }
+      await addItemAndSave({
+        id: `st-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        kind,
+        title: nameOnly,
+        fileName: info.fileName,
+        mime: info.mime || inferMimeFromName(info.fileName),
+        sizeBytes: info.sizeBytes,
+        pinned: false,
+        createdAt: Date.now(),
+      })
     }
 
     function hideHoverPreview() {
       clearTimeout(previewTimer)
+      clearTimeout(hidePreviewTimer)
       if (previewState) {
         previewState = null
         renderPreviewEl()
+      }
+    }
+
+    function scheduleHideHoverPreview() {
+      clearTimeout(previewTimer)
+      clearTimeout(hidePreviewTimer)
+      hidePreviewTimer = setTimeout(() => {
+        if (previewState) {
+          previewState = null
+          renderPreviewEl()
+        }
+      }, 140)
+    }
+
+    function onWindowWheel(e) {
+      if (!previewState) return
+      const richEl = container.querySelector('.sp-stash-preview-rich')
+      if (!richEl) return
+      if (richEl.scrollHeight > richEl.clientHeight + 2) {
+        e.preventDefault()
+        e.stopPropagation()
+        richEl.scrollTop += e.deltaY
       }
     }
 
@@ -311,7 +391,7 @@ export default {
       items = [...toRestore, ...items]
       items.sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)))
       await persistItems()
-      hydrateAll()
+      hydrateAllPaths()
       render()
       sdk.toast.show('已撤回删除', 'success')
     }
@@ -340,27 +420,32 @@ export default {
           sdk.toast.show(htmlToCopy ? '已复制文本（含格式）' : '已复制文本', 'success')
           return
         }
-        if (item.kind === 'image') {
-          let url = previewUrls.get(item.fileName)
-          const b64 = await sdk.vault.readBase64(item.fileName)
-          let pngB64 = b64
-          if (item.mime && item.mime !== 'image/png') {
-            if (!url) {
-              const blob = base64ToBlob(b64, item.mime)
-              url = URL.createObjectURL(blob)
-              previewUrls.set(item.fileName, url)
-            }
-            pngB64 = await imageUrlToPngBase64(url)
-          }
-          const fullPath =
-            resolvedPaths.get(item.fileName) ||
-            (await sdk.vault.resolvePath(item.fileName).catch(() => undefined))
-          await sdk.clipboard.copyImage(pngB64, fullPath)
-          sdk.toast.show('已复制图片到剪贴板', 'success')
+
+        const fullPath = await resolveItemPath(item)
+        if (!fullPath) {
+          sdk.toast.show('文件不存在或已被移除', 'danger')
           return
         }
-        const fullPath =
-          resolvedPaths.get(item.fileName) || (await sdk.vault.resolvePath(item.fileName))
+
+        if (item.kind === 'image') {
+          if (item.mime === 'image/png' || item.mime === 'image/apng') {
+            await sdk.clipboard.copyImageFile(fullPath)
+            sdk.toast.show('已复制图片到剪贴板', 'success')
+            return
+          }
+          try {
+            const mediaUrl = sdk.vault.mediaUrl(item.fileName)
+            const pngBuf = await imageUrlToPngArrayBuffer(mediaUrl)
+            await sdk.clipboard.copyImageBytes(pngBuf, fullPath)
+            sdk.toast.show('已复制图片到剪贴板', 'success')
+          } catch {
+            // SVG 或特殊编码无法走画布转 PNG 时，回退为复制原始文件引用
+            await sdk.clipboard.copyFiles([fullPath])
+            sdk.toast.show(`已复制图片文件「${item.title}」`, 'success')
+          }
+          return
+        }
+
         await sdk.clipboard.copyFiles([fullPath])
         sdk.toast.show(`已复制文件「${item.title}」`, 'success')
       } catch (err) {
@@ -375,37 +460,18 @@ export default {
           for (const p of payload.paths) {
             const info = await sdk.vault.importFile(p)
             const nameOnly = p.split(/[/\\]/).pop() || info.fileName
-            await addItemAndSave({
-              id: `st-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-              kind: info.isImage ? 'image' : 'file',
-              title: nameOnly,
-              fileName: info.fileName,
-              mime: info.mime,
-              sizeBytes: info.sizeBytes,
-              pinned: false,
-              createdAt: Date.now(),
-            })
+            await createVaultMediaItem(info, nameOnly)
             count += 1
           }
           if (count > 0) {
-            sdk.toast.show(`已暂存 ${count} 项文件`, 'success')
+            sdk.toast.show(`已暂存 ${count} 项`, 'success')
           }
           return
         }
 
-        if (payload.imageBase64) {
-          const fileName = `img-${Date.now()}-${Math.random().toString(36).slice(2, 5)}.png`
-          await sdk.vault.writeBase64(fileName, payload.imageBase64)
-          await addItemAndSave({
-            id: `st-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-            kind: 'image',
-            title: `图片 ${formatTime(Date.now())}`,
-            fileName,
-            mime: 'image/png',
-            sizeBytes: Math.round((payload.imageBase64.length * 3) / 4),
-            pinned: false,
-            createdAt: Date.now(),
-          })
+        if (payload.stagedImagePath) {
+          const info = await sdk.vault.importFile(payload.stagedImagePath)
+          await createVaultMediaItem(info, `图片 ${formatTime(Date.now())}`)
           sdk.toast.show('已暂存图片', 'success')
           return
         }
@@ -414,16 +480,10 @@ export default {
           try {
             const info = await sdk.vault.fetchImageUrl(payload.imageSrc, payload.url || undefined)
             const rawName = payload.imageSrc.split('?')[0].split('/').pop() || info.fileName
-            await addItemAndSave({
-              id: `st-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-              kind: 'image',
-              title: rawName.slice(0, 48) || `图片 ${formatTime(Date.now())}`,
-              fileName: info.fileName,
-              mime: info.mime,
-              sizeBytes: info.sizeBytes,
-              pinned: false,
-              createdAt: Date.now(),
-            })
+            await createVaultMediaItem(
+              info,
+              rawName.slice(0, 48) || `图片 ${formatTime(Date.now())}`,
+            )
             sdk.toast.show('已暂存图片', 'success')
             return
           } catch (fetchErr) {
@@ -467,19 +527,33 @@ export default {
 
     async function pasteFromClipboard() {
       try {
-        const clip = await sdk.clipboard.read()
-        if (!clip || clip.kind === 'empty') {
+        const res = await sdk.vault.importClipboard()
+        if (!res || res.kind === 'empty') {
           sdk.toast.show('剪贴板里暂无可存入的内容', 'warning')
           return
         }
-        await ingestExternalPayload({
-          type: 'drop',
-          kind: clip.kind,
-          paths: clip.paths || [],
-          text: clip.text,
-          html: clip.html,
-          imageBase64: clip.imageBase64,
-        })
+        if (res.kind === 'files' && Array.isArray(res.files) && res.files.length > 0) {
+          for (const info of res.files) {
+            const stripped = info.fileName.replace(/^\d+-/, '') || info.fileName
+            await createVaultMediaItem(info, stripped)
+          }
+          sdk.toast.show(`已暂存 ${res.files.length} 项文件`, 'success')
+          return
+        }
+        if (res.kind === 'image' && Array.isArray(res.files) && res.files.length > 0) {
+          await createVaultMediaItem(res.files[0], `截图 ${formatTime(Date.now())}`)
+          sdk.toast.show('已暂存剪贴板图片', 'success')
+          return
+        }
+        if (res.kind === 'text' && res.text) {
+          await ingestExternalPayload({
+            type: 'drop',
+            kind: 'text',
+            paths: [],
+            text: res.text,
+            html: res.html,
+          })
+        }
       } catch (err) {
         sdk.toast.show(`读取剪贴板失败: ${String(err)}`, 'danger')
       }
@@ -504,23 +578,17 @@ export default {
         })
         return
       }
-      let fullPath = resolvedPaths.get(item.fileName)
-      if (!fullPath && item.fileName) {
-        try {
-          fullPath = await sdk.vault.resolvePath(item.fileName)
-          resolvedPaths.set(item.fileName, fullPath)
-        } catch (err) {
-          sdk.toast.show(`无法定位文件: ${String(err)}`, 'danger')
-          return
-        }
+      const fullPath = await resolveItemPath(item)
+      if (!fullPath) {
+        sdk.toast.show('无法定位暂存文件', 'danger')
+        return
       }
-      if (!fullPath) return
       sdk.drag.start({
         dragKind: 'file',
         title: item.title,
         filePath: fullPath,
         isDir: false,
-        previewUrl: item.kind === 'image' ? previewUrls.get(item.fileName) : undefined,
+        previewUrl: item.kind === 'image' ? sdk.vault.mediaUrl(item.fileName) : undefined,
         clientX,
         clientY,
         offsetX,
@@ -579,12 +647,20 @@ export default {
       const item = items.find((i) => i.id === previewState.itemId)
       if (!item) return
 
+      const mediaUrl = item.fileName ? sdk.vault.mediaUrl(item.fileName) : ''
       let bodyHtml = ''
       if (item.kind === 'image') {
-        const thumbUrl = previewUrls.get(item.fileName)
-        bodyHtml = thumbUrl
-          ? `<img class="sp-stash-preview-img" src="${escapeHtml(thumbUrl)}" alt="" />`
-          : `<div class="sp-stash-preview-rich">正在加载图片预览...</div>`
+        bodyHtml =
+          mediaUrl && !failedMedia.has(item.fileName)
+            ? `<img class="sp-stash-preview-img" src="${escapeHtml(mediaUrl)}" alt="" />`
+            : `<div class="sp-stash-preview-rich">图片文件不存在或无法预览</div>`
+      } else if (item.kind === 'video') {
+        bodyHtml =
+          mediaUrl && !failedMedia.has(item.fileName)
+            ? `<video class="sp-stash-preview-video" src="${escapeHtml(mediaUrl)}" autoplay muted loop playsinline controls></video>`
+            : `<div class="sp-stash-preview-rich">视频文件不存在或无法播放</div>`
+      } else if (item.kind === 'audio') {
+        bodyHtml = `<audio class="sp-stash-preview-audio" src="${escapeHtml(mediaUrl)}" controls preload="metadata"></audio>`
       } else if (item.kind === 'text') {
         const inner = item.html
           ? sanitizeRichHtml(item.html)
@@ -612,12 +688,34 @@ export default {
       const root = container.querySelector('.sp-stash')
       if (root) {
         root.appendChild(box)
-        // 根据渲染后的真实宽高防止溢出右侧或底部窗口边界
-        const r = box.getBoundingClientRect()
-        const maxX = Math.max(8, window.innerWidth - r.width - 8)
-        const maxY = Math.max(8, window.innerHeight - r.height - 8)
-        box.style.left = `${Math.min(Math.max(8, previewState.x), maxX)}px`
-        box.style.top = `${Math.min(Math.max(8, previewState.y), maxY)}px`
+        box.addEventListener('mouseenter', () => {
+          clearTimeout(hidePreviewTimer)
+        })
+        box.addEventListener('mouseleave', () => {
+          scheduleHideHoverPreview()
+        })
+
+        const richEl = box.querySelector('.sp-stash-preview-rich')
+        if (richEl && richEl.scrollHeight > richEl.clientHeight + 2) {
+          const metaRight = box.querySelector('.sp-stash-preview-meta span:last-child')
+          if (metaRight) {
+            metaRight.textContent = `${metaRight.textContent} · 滚轮滚动`
+          }
+        }
+
+        const clampBox = () => {
+          const r = box.getBoundingClientRect()
+          const maxX = Math.max(8, window.innerWidth - r.width - 8)
+          const maxY = Math.max(8, window.innerHeight - r.height - 8)
+          box.style.left = `${Math.min(Math.max(8, previewState.x), maxX)}px`
+          box.style.top = `${Math.min(Math.max(8, previewState.y), maxY)}px`
+        }
+        clampBox()
+        const mediaEl = box.querySelector('img, video')
+        if (mediaEl) {
+          mediaEl.addEventListener('load', clampBox, { once: true })
+          mediaEl.addEventListener('loadedmetadata', clampBox, { once: true })
+        }
       }
     }
 
@@ -628,7 +726,7 @@ export default {
       const listHtml =
         items.length === 0
           ? `<div class="sp-stash-empty">
-              <div>拖入图片、文字或文件暂存</div>
+              <div>拖入图片、动图、文字或文件暂存</div>
               <div>点击即复制 · 拖出可放到桌面或其它分组</div>
               <div>右键卡片可调整保留上限与窗口高度</div>
             </div>`
@@ -636,16 +734,36 @@ export default {
               .map((item) => {
                 const pinHtml = item.pinned ? '<span class="sp-stash-tile-pin">钉</span>' : ''
                 if (item.kind === 'image') {
-                  const thumbUrl = previewUrls.get(item.fileName)
+                  const mediaUrl = sdk.vault.mediaUrl(item.fileName)
+                  const ext = extOf(item.fileName)
+                  const animatedTag =
+                    ext === 'gif' || ext === 'webp' || ext === 'apng'
+                      ? `<span class="sp-stash-tile-media-tag">${ext.toUpperCase()}</span>`
+                      : ''
                   return `<button type="button" class="sp-stash-tile is-image${
                     item.pinned ? ' is-pinned' : ''
                   }" data-item-id="${escapeHtml(item.id)}">
                     ${pinHtml}
                     ${
-                      thumbUrl
-                        ? `<img class="sp-stash-tile-img" src="${escapeHtml(thumbUrl)}" alt="" draggable="false" />`
-                        : '<div class="sp-stash-tile-img-placeholder">IMG</div>'
+                      !failedMedia.has(item.fileName)
+                        ? `<img class="sp-stash-tile-img" src="${escapeHtml(mediaUrl)}" alt="" draggable="false" />`
+                        : '<div class="sp-stash-tile-img-placeholder">丢失</div>'
                     }
+                    ${animatedTag}
+                  </button>`
+                }
+                if (item.kind === 'video') {
+                  const mediaUrl = sdk.vault.mediaUrl(item.fileName)
+                  return `<button type="button" class="sp-stash-tile is-image${
+                    item.pinned ? ' is-pinned' : ''
+                  }" data-item-id="${escapeHtml(item.id)}">
+                    ${pinHtml}
+                    ${
+                      !failedMedia.has(item.fileName)
+                        ? `<video class="sp-stash-tile-video" src="${escapeHtml(mediaUrl)}" muted playsinline preload="metadata"></video>`
+                        : '<div class="sp-stash-tile-img-placeholder">视频</div>'
+                    }
+                    <span class="sp-stash-tile-media-tag">▶ ${escapeHtml(extBadge(item.title))}</span>
                   </button>`
                 }
                 if (item.kind === 'text') {
@@ -730,8 +848,21 @@ export default {
         const item = items.find((i) => i.id === id)
         if (!item) return
 
+        const mediaEl = btn.querySelector('img, video')
+        if (mediaEl && item.fileName) {
+          mediaEl.addEventListener(
+            'error',
+            () => {
+              failedMedia.add(item.fileName)
+              render()
+            },
+            { once: true },
+          )
+        }
+
         btn.addEventListener('mouseenter', () => {
           if (pendingDrag || dragTriggered || contextMenu) return
+          clearTimeout(hidePreviewTimer)
           clearTimeout(previewTimer)
           previewTimer = setTimeout(() => {
             if (disposed || pendingDrag || dragTriggered || contextMenu) return
@@ -742,11 +873,11 @@ export default {
               y: rect.bottom + 6,
             }
             renderPreviewEl()
-          }, 220)
+          }, 200)
         })
 
         btn.addEventListener('mouseleave', () => {
-          hideHoverPreview()
+          scheduleHideHoverPreview()
         })
 
         btn.addEventListener('pointerdown', (e) => {
@@ -861,13 +992,15 @@ export default {
     window.addEventListener('pointercancel', onDocPointerUp)
     window.addEventListener('pointerdown', onDocPointerDownOutside)
     window.addEventListener('keydown', onDocKeyDown)
+    window.addEventListener('wheel', onWindowWheel, { passive: false })
 
-    hydrateAll()
+    hydrateAllPaths()
     render()
 
     this._cleanup = () => {
       disposed = true
       clearTimeout(previewTimer)
+      clearTimeout(hidePreviewTimer)
       unlistenDrop?.()
       unlistenConfig?.()
       unlistenAction?.()
@@ -876,11 +1009,9 @@ export default {
       window.removeEventListener('pointercancel', onDocPointerUp)
       window.removeEventListener('pointerdown', onDocPointerDownOutside)
       window.removeEventListener('keydown', onDocKeyDown)
-      for (const url of previewUrls.values()) {
-        URL.revokeObjectURL(url)
-      }
-      previewUrls.clear()
+      window.removeEventListener('wheel', onWindowWheel)
       resolvedPaths.clear()
+      failedMedia.clear()
     }
   },
   unmount() {

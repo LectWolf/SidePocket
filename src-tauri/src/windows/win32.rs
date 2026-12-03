@@ -3,6 +3,15 @@ use tauri::WebviewWindow;
 
 use crate::storage::models::{MonitorDescriptor, RunningWindowInfo};
 
+#[derive(Debug, Clone)]
+pub struct RawClipboardData {
+    pub kind: String,
+    pub text: Option<String>,
+    pub html: Option<String>,
+    pub paths: Vec<String>,
+    pub image_png_bytes: Option<Vec<u8>>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClipboardPayload {
@@ -25,7 +34,7 @@ pub struct RichDropPayload {
     pub html: Option<String>,
     pub url: Option<String>,
     pub image_src: Option<String>,
-    pub image_base64: Option<String>,
+    pub staged_image_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -86,7 +95,10 @@ impl MonitorInfo {
 
 #[cfg(target_os = "windows")]
 mod imp {
-    use super::{ClipboardPayload, MonitorInfo, RichDropPayload, RichDropPosition, RunningWindowInfo};
+    use super::{
+        ClipboardPayload, MonitorInfo, RawClipboardData, RichDropPayload, RichDropPosition,
+        RunningWindowInfo,
+    };
     use base64::engine::general_purpose::STANDARD as BASE64;
     use base64::Engine as _;
     use std::cell::{RefCell, UnsafeCell};
@@ -1215,7 +1227,7 @@ mod imp {
         Ok(())
     }
 
-    pub fn read_clipboard_payload() -> Result<ClipboardPayload, String> {
+    pub fn read_clipboard_binary() -> Result<RawClipboardData, String> {
         let _guard = open_clipboard_with_retry()?;
         unsafe {
             if IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() {
@@ -1235,12 +1247,12 @@ mod imp {
                         }
                     }
                     if !paths.is_empty() {
-                        return Ok(ClipboardPayload {
+                        return Ok(RawClipboardData {
                             kind: "files".to_string(),
                             text: None,
                             html: None,
                             paths,
-                            image_base64: None,
+                            image_png_bytes: None,
                         });
                     }
                 }
@@ -1251,12 +1263,12 @@ mod imp {
                 if let Ok(handle) = GetClipboardData(png_fmt) {
                     if let Some(bytes) = read_hglobal_bytes(HGLOBAL(handle.0)) {
                         if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-                            return Ok(ClipboardPayload {
+                            return Ok(RawClipboardData {
                                 kind: "image".to_string(),
                                 text: None,
                                 html: None,
                                 paths: Vec::new(),
-                                image_base64: Some(BASE64.encode(&bytes)),
+                                image_png_bytes: Some(bytes),
                             });
                         }
                     }
@@ -1267,12 +1279,12 @@ mod imp {
                 if let Ok(handle) = GetClipboardData(CF_DIB.0 as u32) {
                     if let Some(dib_bytes) = read_hglobal_bytes(HGLOBAL(handle.0)) {
                         if let Some(png_bytes) = dib_bytes_to_png_bytes(&dib_bytes) {
-                            return Ok(ClipboardPayload {
+                            return Ok(RawClipboardData {
                                 kind: "image".to_string(),
                                 text: None,
                                 html: None,
                                 paths: Vec::new(),
-                                image_base64: Some(BASE64.encode(&png_bytes)),
+                                image_png_bytes: Some(png_bytes),
                             });
                         }
                     }
@@ -1299,12 +1311,12 @@ mod imp {
                                     }
                                 }
                             }
-                            return Ok(ClipboardPayload {
+                            return Ok(RawClipboardData {
                                 kind: "text".to_string(),
                                 text: Some(text),
                                 html,
                                 paths: Vec::new(),
-                                image_base64: None,
+                                image_png_bytes: None,
                             });
                         }
                     }
@@ -1312,12 +1324,23 @@ mod imp {
             }
         }
 
-        Ok(ClipboardPayload {
+        Ok(RawClipboardData {
             kind: "empty".to_string(),
             text: None,
             html: None,
             paths: Vec::new(),
-            image_base64: None,
+            image_png_bytes: None,
+        })
+    }
+
+    pub fn read_clipboard_payload() -> Result<ClipboardPayload, String> {
+        let raw = read_clipboard_binary()?;
+        Ok(ClipboardPayload {
+            kind: raw.kind,
+            text: raw.text,
+            html: raw.html,
+            paths: raw.paths,
+            image_base64: raw.image_png_bytes.map(|b| BASE64.encode(&b)),
         })
     }
 
@@ -1707,7 +1730,7 @@ mod imp {
                             html: None,
                             url: None,
                             image_src: None,
-                            image_base64: None,
+                            staged_image_path: None,
                         },
                     );
                 }
@@ -1737,7 +1760,7 @@ mod imp {
                             html: None,
                             url: None,
                             image_src: None,
-                            image_base64: None,
+                            staged_image_path: None,
                         },
                     );
                 }
@@ -1761,7 +1784,7 @@ mod imp {
                             html: None,
                             url: None,
                             image_src: None,
-                            image_base64: None,
+                            staged_image_path: None,
                         },
                     );
                 }
@@ -1790,24 +1813,35 @@ mod imp {
                 };
 
                 let paths = extract_paths_from_data_object(data_obj);
-                let mut image_base64: Option<String> = None;
+                let mut staged_image_path: Option<String> = None;
                 let mut image_src: Option<String> = None;
                 let mut url: Option<String> = None;
                 let mut text: Option<String> = None;
                 let mut html: Option<String> = None;
 
-                let png_fmt = RegisterClipboardFormatW(w!("PNG")) as u16;
-                if png_fmt != 0 {
-                    if let Some(bytes) = get_data_hglobal(data_obj, png_fmt) {
-                        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-                            image_base64 = Some(BASE64.encode(&bytes));
+                if paths.is_empty() {
+                    let mut raw_png: Option<Vec<u8>> = None;
+                    let png_fmt = RegisterClipboardFormatW(w!("PNG")) as u16;
+                    if png_fmt != 0 {
+                        if let Some(bytes) = get_data_hglobal(data_obj, png_fmt) {
+                            if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                                raw_png = Some(bytes);
+                            }
                         }
                     }
-                }
-                if image_base64.is_none() {
-                    if let Some(dib) = get_data_hglobal(data_obj, CF_DIB.0) {
-                        if let Some(png_bytes) = dib_bytes_to_png_bytes(&dib) {
-                            image_base64 = Some(BASE64.encode(&png_bytes));
+                    if raw_png.is_none() {
+                        if let Some(dib) = get_data_hglobal(data_obj, CF_DIB.0) {
+                            raw_png = dib_bytes_to_png_bytes(&dib);
+                        }
+                    }
+                    if let Some(png_bytes) = raw_png {
+                        let ts = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis())
+                            .unwrap_or(0);
+                        let tmp = std::env::temp_dir().join(format!("sidepocket-drop-{ts}.png"));
+                        if std::fs::write(&tmp, &png_bytes).is_ok() {
+                            staged_image_path = Some(tmp.to_string_lossy().into_owned());
                         }
                     }
                 }
@@ -1845,7 +1879,7 @@ mod imp {
 
                 let kind = if !paths.is_empty() {
                     "files"
-                } else if image_base64.is_some() || image_src.is_some() {
+                } else if staged_image_path.is_some() || image_src.is_some() {
                     "image"
                 } else if text.is_some() || url.is_some() {
                     "text"
@@ -1871,7 +1905,7 @@ mod imp {
                         html,
                         url,
                         image_src,
-                        image_base64,
+                        staged_image_path,
                     },
                 );
                 Ok(())
@@ -1938,7 +1972,7 @@ mod imp {
 
 #[cfg(not(target_os = "windows"))]
 mod imp {
-    use super::{ClipboardPayload, MonitorInfo, RunningWindowInfo};
+    use super::{ClipboardPayload, MonitorInfo, RawClipboardData, RunningWindowInfo};
     use tauri::{AppHandle, WebviewWindow};
 
     pub fn list_monitors() -> Vec<MonitorInfo> {
@@ -2037,6 +2071,16 @@ mod imp {
         _file_path: Option<&str>,
     ) -> Result<(), String> {
         Err("当前平台暂不支持图片剪贴板写入".to_string())
+    }
+
+    pub fn read_clipboard_binary() -> Result<RawClipboardData, String> {
+        Ok(RawClipboardData {
+            kind: "empty".to_string(),
+            text: None,
+            html: None,
+            paths: Vec::new(),
+            image_png_bytes: None,
+        })
     }
 
     pub fn read_clipboard_payload() -> Result<ClipboardPayload, String> {
@@ -2156,6 +2200,10 @@ pub fn copy_files_to_clipboard(paths: &[String]) -> Result<(), String> {
 
 pub fn copy_image_to_clipboard(png_bytes: &[u8], file_path: Option<&str>) -> Result<(), String> {
     imp::copy_image_to_clipboard(png_bytes, file_path)
+}
+
+pub fn read_clipboard_binary() -> Result<RawClipboardData, String> {
+    imp::read_clipboard_binary()
 }
 
 pub fn read_clipboard_payload() -> Result<ClipboardPayload, String> {

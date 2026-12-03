@@ -1602,6 +1602,138 @@ pub async fn plugin_vault_fetch_image_url(
     .map_err(|e| format!("后台抓取网页图片任务异常: {e}"))?
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipboardImportResult {
+    pub kind: String,
+    pub files: Vec<PluginVaultFileInfo>,
+    pub text: Option<String>,
+    pub html: Option<String>,
+}
+
+fn decode_header_path(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
+            let val = u8::from_str_radix(hex, 16).ok()?;
+            out.push(val);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let s = String::from_utf8(out).ok()?;
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+#[tauri::command]
+pub async fn plugin_vault_import_clipboard(
+    app: AppHandle,
+    plugin_id: String,
+) -> Result<ClipboardImportResult, String> {
+    let (plugins_dir, vault_path) = {
+        let state = app.state::<ManagedAppState>();
+        let guard = state.0.lock().expect("app state lock poisoned");
+        (
+            guard.storage.plugins_dir(),
+            guard.settings.vault_path.clone(),
+        )
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let raw = win32::read_clipboard_binary()?;
+        match raw.kind.as_str() {
+            "files" => {
+                let mut files = Vec::with_capacity(raw.paths.len());
+                for p in raw.paths {
+                    files.push(plugins::plugin_vault_import_file(
+                        &plugins_dir,
+                        &vault_path,
+                        &plugin_id,
+                        &p,
+                    )?);
+                }
+                Ok(ClipboardImportResult {
+                    kind: "files".to_string(),
+                    files,
+                    text: None,
+                    html: None,
+                })
+            }
+            "image" => {
+                let bytes = raw
+                    .image_png_bytes
+                    .ok_or_else(|| "剪贴板中未读取到图片数据".to_string())?;
+                let ts = now_ms();
+                let info = plugins::plugin_vault_write_bytes(
+                    &plugins_dir,
+                    &vault_path,
+                    &plugin_id,
+                    &format!("img-{ts}.png"),
+                    &bytes,
+                )?;
+                Ok(ClipboardImportResult {
+                    kind: "image".to_string(),
+                    files: vec![info],
+                    text: None,
+                    html: None,
+                })
+            }
+            "text" => Ok(ClipboardImportResult {
+                kind: "text".to_string(),
+                files: Vec::new(),
+                text: raw.text,
+                html: raw.html,
+            }),
+            _ => Ok(ClipboardImportResult {
+                kind: "empty".to_string(),
+                files: Vec::new(),
+                text: None,
+                html: None,
+            }),
+        }
+    })
+    .await
+    .map_err(|e| format!("读取剪贴板任务异常: {e}"))?
+}
+
+#[tauri::command]
+pub fn copy_image_file_to_clipboard(path: String) -> Result<(), String> {
+    let trimmed = path.trim();
+    let p = Path::new(trimmed);
+    if !p.is_file() {
+        return Err(format!("图片文件不存在: {path}"));
+    }
+    let bytes = std::fs::read(p).map_err(|e| format!("读取图片文件失败: {e}"))?;
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        win32::copy_image_to_clipboard(&bytes, Some(trimmed))
+    } else {
+        win32::copy_files_to_clipboard(&[trimmed.to_string()])
+    }
+}
+
+#[tauri::command]
+pub fn copy_image_bytes_to_clipboard(request: tauri::ipc::Request<'_>) -> Result<(), String> {
+    let bytes = match request.body() {
+        tauri::ipc::InvokeBody::Raw(data) => data.as_slice(),
+        _ => return Err("仅支持原始二进制 PNG 图片数据".to_string()),
+    };
+    let file_path = request
+        .headers()
+        .get("x-file-path")
+        .and_then(|v| v.to_str().ok())
+        .and_then(decode_header_path);
+    win32::copy_image_to_clipboard(bytes, file_path.as_deref())
+}
+
 #[tauri::command]
 pub fn plugin_vault_resolve_path(
     app: AppHandle,

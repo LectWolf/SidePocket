@@ -123,8 +123,9 @@
   flex-direction: column;
   align-items: stretch;
   justify-content: space-between;
-  height: 70px;
-  padding: 4px;
+  height: 74px;
+  padding: 6px;
+  gap: 4px;
   border-radius: 9px;
   border: 1px solid var(--sp-card-border);
   background: var(--sp-surface-subtle);
@@ -152,12 +153,29 @@
   padding: 0;
 }
 
-.sp-stash-tile-img {
+.sp-stash-tile-img,
+.sp-stash-tile-video {
   width: 100%;
   height: 100%;
   object-fit: cover;
   display: block;
   pointer-events: none;
+}
+
+.sp-stash-tile-media-tag {
+  position: absolute;
+  left: 4px;
+  bottom: 4px;
+  z-index: 2;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: rgba(15, 18, 24, 0.72);
+  color: #f4f6fa;
+  font-size: 8.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  line-height: 1.2;
+  backdrop-filter: blur(6px);
 }
 
 .sp-stash-tile-img-placeholder {
@@ -186,15 +204,16 @@
 }
 
 .sp-stash-tile-snippet {
-  flex: 1;
+  flex: 1 1 auto;
   min-height: 0;
+  max-height: calc(1.35em * 3);
   overflow: hidden;
   display: -webkit-box;
   -webkit-line-clamp: 3;
   -webkit-box-orient: vertical;
-  word-break: break-all;
-  font-size: 9.5px;
-  line-height: 1.32;
+  word-break: break-word;
+  font-size: 10px;
+  line-height: 1.35;
   color: var(--sp-text-primary);
 }
 
@@ -203,7 +222,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 3px;
-  margin-top: 2px;
+  flex-shrink: 0;
 }
 
 .sp-stash-pill {
@@ -265,13 +284,13 @@
   color: var(--sp-text-primary);
 }
 
-/* 悬浮大图与富文本预览浮层 */
+/* 悬浮大图与富文本预览浮层（支持长文本鼠标滚轮滚动） */
 .sp-stash-preview {
   position: fixed;
   z-index: 88;
-  pointer-events: none;
   width: max-content;
-  max-width: 268px;
+  min-width: 196px;
+  max-width: 286px;
   padding: 8px;
   border-radius: 11px;
   border: 1px solid var(--sp-drawer-border);
@@ -285,24 +304,113 @@
 
 .sp-stash-preview-img {
   display: block;
-  max-width: 250px;
-  max-height: 196px;
+  max-width: 266px;
+  max-height: 204px;
   border-radius: 7px;
   object-fit: contain;
   background: var(--sp-surface-subtle);
 }
 
+.sp-stash-preview-video {
+  display: block;
+  max-width: 266px;
+  max-height: 204px;
+  border-radius: 7px;
+  background: #000;
+}
+
+.sp-stash-preview-audio {
+  display: block;
+  width: 244px;
+  height: 36px;
+}
+
 .sp-stash-preview-rich {
-  max-height: 190px;
-  overflow: hidden;
-  padding: 6px 8px;
+  max-height: 220px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 8px 10px;
   border-radius: 7px;
   background: var(--sp-surface-subtle);
   font-size: 11.5px;
-  line-height: 1.48;
+  line-height: 1.5;
   color: var(--sp-text-primary);
   word-break: break-word;
-  user-select: none;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(130, 140, 155, 0.4) transparent;
+}
+
+.sp-stash-preview-rich::-webkit-scrollbar {
+  width: 4px;
+}
+
+.sp-stash-preview-rich::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: rgba(130, 140, 155, 0.4);
+}
+
+.sp-stash-preview-rich * {
+  background: transparent !important;
+  color: inherit !important;
+  max-width: 100%;
+}
+
+.sp-stash-preview-rich h1,
+.sp-stash-preview-rich h2,
+.sp-stash-preview-rich h3,
+.sp-stash-preview-rich h4,
+.sp-stash-preview-rich p {
+  margin: 0 0 6px 0;
+  font-size: inherit;
+}
+
+.sp-stash-preview-rich h1,
+.sp-stash-preview-rich h2,
+.sp-stash-preview-rich h3 {
+  font-weight: 700;
+}
+
+.sp-stash-preview-rich ul,
+.sp-stash-preview-rich ol {
+  margin: 0 0 6px 0;
+  padding-left: 16px;
+}
+
+.sp-stash-preview-rich li {
+  margin: 2px 0;
+}
+
+.sp-stash-preview-rich p:last-child,
+.sp-stash-preview-rich ul:last-child,
+.sp-stash-preview-rich ol:last-child {
+  margin-bottom: 0;
+}
+
+.sp-stash-preview-rich pre,
+.sp-stash-preview-rich code {
+  background: rgba(120, 130, 145, 0.14) !important;
+  border-radius: 4px;
+  padding: 1px 4px;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 10.5px;
+}
+
+.sp-stash-preview-rich pre {
+  padding: 6px 8px;
+  overflow-x: auto;
+  margin: 4px 0;
+}
+
+.sp-stash-preview-rich blockquote {
+  margin: 4px 0;
+  padding-left: 8px;
+  border-left: 2px solid var(--sp-accent);
+  color: var(--sp-text-secondary) !important;
+}
+
+.sp-stash-preview-rich a {
+  color: var(--sp-accent-text) !important;
+  text-decoration: underline;
 }
 
 .sp-stash-preview-meta {

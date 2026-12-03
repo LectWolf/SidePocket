@@ -198,11 +198,14 @@ export interface BuiltinPluginBrief {
   name: string
 }
 
+export type MediaKind = 'image' | 'video' | 'audio' | 'file'
+
 export interface PluginVaultFileInfo {
   fileName: string
   path: string
   sizeBytes: number
   isImage: boolean
+  mediaKind: MediaKind
   mime: string
 }
 
@@ -214,6 +217,13 @@ export interface ClipboardPayload {
   imageBase64: string | null
 }
 
+export interface ClipboardImportResult {
+  kind: 'empty' | 'text' | 'files' | 'image'
+  files: PluginVaultFileInfo[]
+  text: string | null
+  html: string | null
+}
+
 export interface RichDropPayload {
   type: 'enter' | 'over' | 'leave' | 'drop'
   position: { x: number; y: number }
@@ -223,7 +233,7 @@ export interface RichDropPayload {
   html: string | null
   url: string | null
   imageSrc: string | null
-  imageBase64: string | null
+  stagedImagePath: string | null
 }
 
 export interface PluginDragStartPayload {

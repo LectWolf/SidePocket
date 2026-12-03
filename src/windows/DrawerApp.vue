@@ -1727,7 +1727,7 @@ async function onGlobalPointerUp() {
       html: drag.htmlContent ?? null,
       url: null,
       imageSrc: null,
-      imageBase64: null,
+      stagedImagePath: null,
     })
 
     if (drag.targetCardId && drag.targetCardId !== drag.sourceCardId) {
