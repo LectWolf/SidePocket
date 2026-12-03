@@ -262,7 +262,7 @@ pub fn get_uninstall_info(app: &AppHandle) -> UninstallInfo {
     let total_cache_bytes = cache_dirs.iter().map(|c| c.size_bytes).sum();
 
     UninstallInfo {
-        version: env!("CARGO_PKG_VERSION").to_string(),
+        version: env!("SIDEPOCKET_APP_VERSION").to_string(),
         install_dir: install_dir.to_string_lossy().into_owned(),
         exe_path: exe_path.to_string_lossy().into_owned(),
         install_size_bytes,

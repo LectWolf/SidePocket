@@ -5,18 +5,26 @@ use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
 use crate::storage::models::UpdateChannel;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+const CURRENT_VERSION: &str = env!("SIDEPOCKET_APP_VERSION");
 const CURRENT_GIT_SHA: &str = env!("SIDEPOCKET_GIT_SHA");
 const CURRENT_BUILD_CHANNEL: &str = env!("SIDEPOCKET_BUILD_CHANNEL");
 const CURRENT_BUILD_TIME: &str = env!("SIDEPOCKET_BUILD_TIME");
 
-const DEFAULT_CDN_SOURCES: [(&str, &str); 3] = [
+const DEFAULT_CDN_SOURCES: [(&str, &str); 5] = [
+    (
+        "Gcore jsDelivr",
+        "https://gcore.jsdelivr.net/gh/LectWolf/SidePocket@main/update.json",
+    ),
+    (
+        "GitHub 镜像源",
+        "https://gh-proxy.com/https://raw.githubusercontent.com/LectWolf/SidePocket/main/update.json",
+    ),
     (
         "jsDelivr CDN",
         "https://cdn.jsdelivr.net/gh/LectWolf/SidePocket@main/update.json",
@@ -30,6 +38,7 @@ const DEFAULT_CDN_SOURCES: [(&str, &str); 3] = [
         "https://raw.githubusercontent.com/LectWolf/SidePocket/main/update.json",
     ),
 ];
+const MULTI_SOURCE_GRACE_MS: u64 = 1_800;
 const GITHUB_RELEASES_API: &str = "https://api.github.com/repos/LectWolf/SidePocket/releases?per_page=10";
 
 #[derive(Debug, Clone, Deserialize)]
@@ -102,6 +111,8 @@ struct GhReleaseAsset {
 #[derive(Debug, Clone, Deserialize)]
 struct GhReleaseItem {
     tag_name: String,
+    #[serde(default)]
+    name: String,
     prerelease: bool,
     draft: bool,
     html_url: String,
@@ -174,6 +185,66 @@ pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
     std::cmp::Ordering::Equal
 }
 
+fn is_four_part_version(raw: &str) -> bool {
+    parse_version_tuple(raw).len() >= 4
+}
+
+fn compare_base_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    let pa = parse_version_tuple(a);
+    let pb = parse_version_tuple(b);
+    for i in 0..3 {
+        let va = *pa.get(i).unwrap_or(&0);
+        let vb = *pb.get(i).unwrap_or(&0);
+        match va.cmp(&vb) {
+            std::cmp::Ordering::Equal => continue,
+            ord => return ord,
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+fn extract_dotted_version(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            let mut j = i;
+            while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'.') {
+                j += 1;
+            }
+            let cand = text[start..j].trim_matches('.');
+            let parts: Vec<&str> = cand.split('.').collect();
+            if parts.len() >= 3 && parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())) {
+                return Some(parts.join("."));
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+pub fn extract_version_from_release(tag: &str, name: &str, asset_name: &str) -> String {
+    let stripped_tag = tag.trim().trim_start_matches(['v', 'V']);
+    if stripped_tag
+        .chars()
+        .next()
+        .map(|c| c.is_ascii_digit())
+        .unwrap_or(false)
+    {
+        return stripped_tag.to_string();
+    }
+    if let Some(v) = extract_dotted_version(name) {
+        return v;
+    }
+    if let Some(v) = extract_dotted_version(asset_name) {
+        return v;
+    }
+    stripped_tag.to_string()
+}
+
 #[cfg(test)]
 pub fn is_newer_version(current: &str, latest: &str) -> bool {
     compare_versions(latest, current) == std::cmp::Ordering::Greater
@@ -196,10 +267,10 @@ pub fn evaluate_has_update(
             if ver_cmp == std::cmp::Ordering::Greater {
                 return true;
             }
-            // 用户从预览版切回稳定版且稳定版版本 >= 当前版本号时，提供切回正式版选项
+            // 用户从四段/预览版切回稳定版且稳定版主次修订号 >= 当前基础版本号时，允许切回正式版
             cur_build_channel.eq_ignore_ascii_case("preview")
                 && !latest_is_prerelease
-                && ver_cmp == std::cmp::Ordering::Equal
+                && compare_base_versions(latest_ver, cur_ver) != std::cmp::Ordering::Less
         }
         UpdateChannel::Preview => {
             if ver_cmp == std::cmp::Ordering::Greater {
@@ -230,7 +301,9 @@ fn pick_channel_manifest(
             UpdateChannel::Stable => root.stable.map(|m| (m, false)),
             UpdateChannel::Preview => {
                 if let Some(prev) = root.preview {
-                    let is_pre = prev.tag.contains("preview") || prev.version.contains("preview");
+                    let is_pre = is_four_part_version(&prev.version)
+                        || prev.tag.contains("preview")
+                        || prev.version.contains("preview");
                     Some((prev, is_pre))
                 } else {
                     root.stable.map(|m| (m, false))
@@ -240,6 +313,8 @@ fn pick_channel_manifest(
     }
 
     if !root.version.trim().is_empty() {
+        let is_pre =
+            channel == UpdateChannel::Preview || is_four_part_version(&root.version);
         let m = ChannelManifest {
             version: root.version,
             tag: root.tag,
@@ -250,9 +325,26 @@ fn pick_channel_manifest(
             release_url: root.release_url,
             installer: root.installer,
         };
-        return Some((m, channel == UpdateChannel::Preview));
+        return Some((m, is_pre));
     }
     None
+}
+
+#[derive(Debug, Clone)]
+struct ManifestCandidate {
+    priority_idx: usize,
+    source_name: String,
+    source_url: String,
+    manifest: ChannelManifest,
+    is_prerelease: bool,
+}
+
+fn select_freshest_candidate(candidates: Vec<ManifestCandidate>) -> Option<ManifestCandidate> {
+    candidates.into_iter().max_by(|a, b| {
+        compare_versions(&a.manifest.version, &b.manifest.version)
+            .then_with(|| a.manifest.published_ts.cmp(&b.manifest.published_ts))
+            .then_with(|| b.priority_idx.cmp(&a.priority_idx))
+    })
 }
 
 fn curl_fetch_text(url: &str, timeout_secs: u64) -> Result<String, String> {
@@ -260,7 +352,7 @@ fn curl_fetch_text(url: &str, timeout_secs: u64) -> Result<String, String> {
         .args([
             "-fsSL",
             "--connect-timeout",
-            "6",
+            "5",
             "--max-time",
             &timeout_secs.to_string(),
             "-H",
@@ -334,28 +426,95 @@ pub fn check_for_updates(
     channel: UpdateChannel,
     custom_cdn_url: &str,
 ) -> Result<UpdateCheckResult, String> {
-    let mut sources: Vec<(String, String)> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
     let trimmed_custom = custom_cdn_url.trim();
     if !trimmed_custom.is_empty() {
-        sources.push(("自定义更新源".to_string(), trimmed_custom.to_string()));
-    }
-    for (name, url) in DEFAULT_CDN_SOURCES {
-        sources.push((name.to_string(), url.to_string()));
-    }
-
-    let mut errors: Vec<String> = Vec::new();
-    for (name, url) in sources {
-        match curl_fetch_text(&url, 10) {
+        match curl_fetch_text(trimmed_custom, 10) {
             Ok(body) => {
                 if let Some((manifest, is_pre)) = pick_channel_manifest(&body, channel) {
                     return Ok(build_result_from_manifest(
-                        manifest, is_pre, channel, &name, &url,
+                        manifest,
+                        is_pre,
+                        channel,
+                        "自定义更新源",
+                        trimmed_custom,
                     ));
                 }
-                errors.push(format!("{name}: 清单 JSON 格式不匹配"));
+                errors.push("自定义更新源: 清单 JSON 格式不匹配".to_string());
             }
             Err(err) => errors.push(err),
         }
+    }
+
+    // 并发拉取全部内置镜像/CDN 源，取版本号最新且 publishedTs 最高的一份，避免被滞后缓存误判
+    let (tx, rx) = std::sync::mpsc::channel::<Result<ManifestCandidate, String>>();
+    let total_sources = DEFAULT_CDN_SOURCES.len();
+    for (idx, (name, url)) in DEFAULT_CDN_SOURCES.iter().enumerate() {
+        let tx = tx.clone();
+        let name = (*name).to_string();
+        let url = (*url).to_string();
+        std::thread::spawn(move || {
+            let outcome = match curl_fetch_text(&url, 7) {
+                Ok(body) => {
+                    if let Some((manifest, is_pre)) = pick_channel_manifest(&body, channel) {
+                        Ok(ManifestCandidate {
+                            priority_idx: idx,
+                            source_name: name,
+                            source_url: url,
+                            manifest,
+                            is_prerelease: is_pre,
+                        })
+                    } else {
+                        Err(format!("{name}: 清单 JSON 格式不匹配"))
+                    }
+                }
+                Err(err) => Err(err),
+            };
+            let _ = tx.send(outcome);
+        });
+    }
+    drop(tx);
+
+    let mut candidates: Vec<ManifestCandidate> = Vec::new();
+    let mut received = 0usize;
+    let mut grace_deadline: Option<Instant> = None;
+
+    while received < total_sources {
+        let msg = if let Some(deadline) = grace_deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match rx.recv_timeout(remaining) {
+                Ok(m) => m,
+                Err(_) => break,
+            }
+        } else {
+            match rx.recv() {
+                Ok(m) => m,
+                Err(_) => break,
+            }
+        };
+        received += 1;
+        match msg {
+            Ok(cand) => {
+                candidates.push(cand);
+                if grace_deadline.is_none() {
+                    grace_deadline = Some(Instant::now() + Duration::from_millis(MULTI_SOURCE_GRACE_MS));
+                }
+            }
+            Err(err) => errors.push(err),
+        }
+    }
+
+    if let Some(best) = select_freshest_candidate(candidates) {
+        return Ok(build_result_from_manifest(
+            best.manifest,
+            best.is_prerelease,
+            channel,
+            &best.source_name,
+            &best.source_url,
+        ));
     }
 
     // 最终兜底：直连 GitHub Releases API
@@ -385,7 +544,9 @@ pub fn check_for_updates(
                 .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
         });
 
-    let latest_version = picked.tag_name.trim_start_matches(['v', 'V']).to_string();
+    let asset_name_for_ver = setup_asset.map(|a| a.name.as_str()).unwrap_or("");
+    let latest_version =
+        extract_version_from_release(&picked.tag_name, &picked.name, asset_name_for_ver);
     let cur_ts = CURRENT_BUILD_TIME.parse::<u64>().unwrap_or(0);
     let has_update = evaluate_has_update(
         channel,
@@ -729,5 +890,113 @@ mod tests {
         let (pv, pre2) = pick_channel_manifest(raw, UpdateChannel::Preview).unwrap();
         assert_eq!(pv.tag, "preview");
         assert!(pre2);
+    }
+
+    #[test]
+    fn test_four_part_preview_version_rules() {
+        assert!(evaluate_has_update(
+            UpdateChannel::Preview,
+            "0.1.2",
+            "ef3fd0b",
+            "stable",
+            100,
+            "0.1.2.1",
+            "042e4b7",
+            200,
+            true
+        ));
+        assert!(evaluate_has_update(
+            UpdateChannel::Preview,
+            "0.1.2.1",
+            "042e4b7",
+            "preview",
+            200,
+            "0.1.2.2",
+            "abc1234",
+            300,
+            true
+        ));
+        assert!(evaluate_has_update(
+            UpdateChannel::Preview,
+            "0.1.2.2",
+            "abc1234",
+            "preview",
+            300,
+            "0.1.3",
+            "def5678",
+            400,
+            false
+        ));
+        // 从 0.1.2.1 预览版切回 0.1.2 稳定版时应允许切换
+        assert!(evaluate_has_update(
+            UpdateChannel::Stable,
+            "0.1.2.1",
+            "042e4b7",
+            "preview",
+            200,
+            "0.1.2",
+            "b6bc569",
+            100,
+            false
+        ));
+    }
+
+    #[test]
+    fn test_select_freshest_candidate_prefers_newer_version_and_timestamp() {
+        let stale = ManifestCandidate {
+            priority_idx: 3,
+            source_name: "Fastly jsDelivr".to_string(),
+            source_url: "https://fastly.jsdelivr.net/...".to_string(),
+            manifest: ChannelManifest {
+                version: "0.1.1".to_string(),
+                tag: "v0.1.1".to_string(),
+                commit: "509b945".to_string(),
+                published_at: String::new(),
+                published_ts: 1796301017,
+                notes: String::new(),
+                release_url: String::new(),
+                installer: None,
+            },
+            is_prerelease: false,
+        };
+        let fresh = ManifestCandidate {
+            priority_idx: 0,
+            source_name: "Gcore jsDelivr".to_string(),
+            source_url: "https://gcore.jsdelivr.net/...".to_string(),
+            manifest: ChannelManifest {
+                version: "0.1.2.1".to_string(),
+                tag: "preview".to_string(),
+                commit: "042e4b7".to_string(),
+                published_at: String::new(),
+                published_ts: 1796308572,
+                notes: String::new(),
+                release_url: String::new(),
+                installer: None,
+            },
+            is_prerelease: true,
+        };
+        let picked = select_freshest_candidate(vec![stale, fresh]).unwrap();
+        assert_eq!(picked.manifest.version, "0.1.2.1");
+        assert_eq!(picked.source_name, "Gcore jsDelivr");
+    }
+
+    #[test]
+    fn test_extract_version_from_release() {
+        assert_eq!(
+            extract_version_from_release("v0.1.2", "SidePocket v0.1.2", ""),
+            "0.1.2"
+        );
+        assert_eq!(
+            extract_version_from_release(
+                "preview",
+                "SidePocket v0.1.2.1",
+                "SidePocket-Setup-0.1.2.1-x64.exe"
+            ),
+            "0.1.2.1"
+        );
+        assert_eq!(
+            extract_version_from_release("preview", "Preview Build", "SidePocket-Setup-0.1.2.3-x64.exe"),
+            "0.1.2.3"
+        );
     }
 }

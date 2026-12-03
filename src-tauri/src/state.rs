@@ -125,7 +125,7 @@ impl AppRuntimeState {
             data_dir: self.storage.base_dir().to_string_lossy().into_owned(),
             update_channel: self.settings.update_channel,
             update_cdn_url: self.settings.update_cdn_url.clone(),
-            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            app_version: env!("SIDEPOCKET_APP_VERSION").to_string(),
             build_channel: env!("SIDEPOCKET_BUILD_CHANNEL").to_string(),
             git_sha: env!("SIDEPOCKET_GIT_SHA").to_string(),
             disabled_plugins: self.settings.disabled_plugins.clone(),

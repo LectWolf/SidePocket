@@ -75,11 +75,23 @@ jobs:
           $inputVer = "${{ inputs.version }}".Trim().TrimStart('v', 'V')
 
           $pkgVer = (Get-Content "package.json" -Raw | ConvertFrom-Json).version
+          $curPreviewVer = ""
+          if (Test-Path "update.json") {
+            try {
+              $curPreviewVer = [string]((Get-Content "update.json" -Raw | ConvertFrom-Json).preview.version)
+            } catch {}
+          }
+
+          $nextPreviewVer = if ($curPreviewVer -match ('^' + [regex]::Escape($pkgVer) + '\.(\d+)$')) {
+            "$pkgVer.$([int]$Matches[1] + 1)"
+          } else {
+            "$pkgVer.1"
+          }
 
           if ($eventName -eq "push" -and $ref.StartsWith("refs/tags/v")) {
             $tagName = $refName
             $ver = $tagName.TrimStart('v', 'V')
-            if ($tagName -match '-(preview|beta|alpha|rc)') {
+            if ($tagName -match '-(preview|beta|alpha|rc)' -or $ver -match '^\d+\.\d+\.\d+\.\d+$') {
               $channel = "preview"
               $isPrerelease = "true"
             } else {
@@ -90,20 +102,25 @@ jobs:
             $channel = "preview"
             $isPrerelease = "true"
             $tagName = "preview"
-            $ver = "$pkgVer-preview"
+            $ver = $nextPreviewVer
           } else {
             $channel = if ($inputChannel -eq "preview") { "preview" } else { "stable" }
             $isPrerelease = if ($channel -eq "preview") { "true" } else { "false" }
             if ($channel -eq "preview") {
-              $ver = if ($inputVer) { $inputVer } else { "$pkgVer-preview" }
-              $tagName = if ($inputVer) { "v$inputVer" } else { "preview" }
+              $ver = if ($inputVer) { $inputVer } else { $nextPreviewVer }
+              $tagName = if ($inputVer) { "v$ver" } else { "preview" }
             } else {
               $ver = if ($inputVer) { $inputVer } else { $pkgVer }
               $tagName = "v$ver"
             }
           }
 
-          $cleanSemver = ($ver -split '[-+]')[0]
+          $semverParts = (($ver -split '[-+]')[0]) -split '\.'
+          $cleanSemver = if ($semverParts.Count -ge 3) {
+            "$($semverParts[0]).$($semverParts[1]).$($semverParts[2])"
+          } else {
+            ($ver -split '[-+]')[0]
+          }
           $shortSha = (git rev-parse --short=7 HEAD).Trim()
 
           "channel=$channel" >> $env:GITHUB_OUTPUT
@@ -113,6 +130,7 @@ jobs:
           "semver=$cleanSemver" >> $env:GITHUB_OUTPUT
           "short_sha=$shortSha" >> $env:GITHUB_OUTPUT
           "SIDEPOCKET_BUILD_CHANNEL=$channel" >> $env:GITHUB_ENV
+          "SIDEPOCKET_APP_VERSION=$ver" >> $env:GITHUB_ENV
 
       - name: Check SignPath signing configuration
         id: sign_cfg
@@ -136,17 +154,18 @@ jobs:
           "policy_slug=$policy" >> $env:GITHUB_OUTPUT
           Write-Host "SignPath code signing enabled=$enabled (channel=$channel, project=$proj, policy=$policy)"
 
-      - name: Sync version files when specified
-        if: inputs.version != ''
+      - name: Sync version files for build
         shell: pwsh
         run: |
           $ver = "${{ steps.meta.outputs.semver }}"
           $dispVer = "${{ steps.meta.outputs.asset_ver }}"
-          (Get-Content "package.json" -Raw) -replace '"version":\s*"[^"]+"', "`"version`": `"$ver`"" | Set-Content "package.json" -NoNewline
-          (Get-Content "src-tauri/Cargo.toml" -Raw) -replace '(?m)^version = "[^"]+"', "version = `"$ver`"" | Set-Content "src-tauri/Cargo.toml" -NoNewline
-          (Get-Content "src-tauri/tauri.conf.json" -Raw) -replace '"version":\s*"[^"]+"', "`"version`": `"$ver`"" | Set-Content "src-tauri/tauri.conf.json" -NoNewline
-          (Get-Content "installer/src-tauri/Cargo.toml" -Raw) -replace '(?m)^version = "[^"]+"', "version = `"$ver`"" | Set-Content "installer/src-tauri/Cargo.toml" -NoNewline
-          (Get-Content "installer/src-tauri/tauri.conf.json" -Raw) -replace '"version":\s*"[^"]+"', "`"version`": `"$ver`"" | Set-Content "installer/src-tauri/tauri.conf.json" -NoNewline
+          if ("${{ inputs.version }}" -ne "") {
+            (Get-Content "package.json" -Raw) -replace '"version":\s*"[^"]+"', "`"version`": `"$ver`"" | Set-Content "package.json" -NoNewline
+            (Get-Content "src-tauri/Cargo.toml" -Raw) -replace '(?m)^version = "[^"]+"', "version = `"$ver`"" | Set-Content "src-tauri/Cargo.toml" -NoNewline
+            (Get-Content "src-tauri/tauri.conf.json" -Raw) -replace '"version":\s*"[^"]+"', "`"version`": `"$ver`"" | Set-Content "src-tauri/tauri.conf.json" -NoNewline
+            (Get-Content "installer/src-tauri/Cargo.toml" -Raw) -replace '(?m)^version = "[^"]+"', "version = `"$ver`"" | Set-Content "installer/src-tauri/Cargo.toml" -NoNewline
+            (Get-Content "installer/src-tauri/tauri.conf.json" -Raw) -replace '"version":\s*"[^"]+"', "`"version`": `"$ver`"" | Set-Content "installer/src-tauri/tauri.conf.json" -NoNewline
+          }
           (Get-Content "installer/src-tauri/src/main.rs" -Raw) -replace 'const APP_VERSION: &str = "[^"]+";', "const APP_VERSION: &str = `"$dispVer`";" | Set-Content "installer/src-tauri/src/main.rs" -NoNewline
           (Get-Content "installer/ui/index.html" -Raw) -replace 'id="version-badge">v[^<]+<', "id=`"version-badge`">v$dispVer<" | Set-Content "installer/ui/index.html" -NoNewline
 
@@ -317,7 +336,7 @@ jobs:
           $baseDl = "https://github.com/${{ github.repository }}/releases/download/$tag"
 
           git fetch origin main
-          git checkout -B main origin/main
+          git checkout -f -B main origin/main
 
           $manifest = Get-Content "update.json" -Raw | ConvertFrom-Json
           $entry = [ordered]@{
