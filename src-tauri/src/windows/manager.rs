@@ -83,6 +83,7 @@ pub fn ensure_drawer_window(app: &AppHandle) -> Option<WebviewWindow> {
         .skip_taskbar(true)
         .resizable(false)
         .shadow(false)
+        .disable_drag_drop_handler()
         .visible(false);
 
     let Ok(drawer_win) = builder.build() else {
@@ -93,6 +94,11 @@ pub fn ensure_drawer_window(app: &AppHandle) -> Option<WebviewWindow> {
     // 抽屉在显示器工作区内通过 CSS GPU transform 滑入/滑出，禁用整窗 Acrylic 与系统圆角
     win32::apply_dwm_appearance(&drawer_win, is_dark, false, false);
     position_drawer_window(app, &drawer_win);
+    let win_drop = drawer_win.clone();
+    let app_drop = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        win32::install_rich_drop_target(&win_drop, &app_drop);
+    });
 
     let app_handle = app.clone();
     drawer_win.on_window_event(move |event| match event {
@@ -429,6 +435,11 @@ pub fn open_drawer(app: &AppHandle, triggered_by_pointer: bool) {
 
     if let Some(drawer_win) = ensure_drawer_window(app) {
         position_drawer_window(app, &drawer_win);
+        let win_drop = drawer_win.clone();
+        let app_drop = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            win32::install_rich_drop_target(&win_drop, &app_drop);
+        });
         let _ = drawer_win.show();
         let _ = drawer_win.set_focus();
     }

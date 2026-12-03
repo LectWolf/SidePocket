@@ -44,6 +44,7 @@ import { useAppStore } from '@/stores/app'
 import { formatBackupReason } from '@/utils/backup'
 import type {
   BackupSummary,
+  BuiltinPluginBrief,
   DockSide,
   FileOpenMode,
   InstalledPluginInfo,
@@ -71,6 +72,7 @@ const backups = ref<BackupSummary[]>([])
 const backupBusy = ref(false)
 const restoreTarget = ref<BackupSummary | null>(null)
 const installedPlugins = ref<InstalledPluginInfo[]>([])
+const missingBuiltins = ref<BuiltinPluginBrief[]>([])
 const pluginsBusy = ref(false)
 const armedUninstallId = ref<string | null>(null)
 const vaultMigrating = ref(false)
@@ -485,9 +487,32 @@ function formatBytes(bytes: number): string {
 
 async function refreshInstalledPlugins() {
   try {
-    installedPlugins.value = await ipc.listInstalledPlugins()
+    const [installed, missing] = await Promise.all([
+      ipc.listInstalledPlugins(),
+      ipc.listMissingBuiltinPlugins(),
+    ])
+    installedPlugins.value = installed
+    missingBuiltins.value = missing
   } catch {
     // ignore
+  }
+}
+
+async function handleRestoreBuiltinPlugins(pluginId?: string) {
+  pluginsBusy.value = true
+  try {
+    const restored = await ipc.restoreBuiltinPlugins(pluginId)
+    await refreshInstalledPlugins()
+    if (restored.length > 0) {
+      toast.show(
+        pluginId ? '已恢复该内置插件' : `已恢复 ${restored.length} 个内置插件`,
+        'success',
+      )
+    }
+  } catch (err) {
+    toast.show(String(err), 'danger')
+  } finally {
+    pluginsBusy.value = false
   }
 }
 
@@ -539,7 +564,16 @@ async function handleUninstallPlugin(plugin: InstalledPluginInfo) {
   try {
     await ipc.uninstallPlugin(id)
     await refreshInstalledPlugins()
-    toast.show(`已卸载插件「${plugin.manifest.name}」`, 'danger')
+    if (plugin.isSample) {
+      toast.show(`已卸载内置插件「${plugin.manifest.name}」`, 'danger', 6000, {
+        label: '撤回',
+        onClick: async () => {
+          await handleRestoreBuiltinPlugins(id)
+        },
+      })
+    } else {
+      toast.show(`已卸载插件「${plugin.manifest.name}」`, 'danger')
+    }
   } catch (err) {
     toast.show(String(err), 'danger')
   }
@@ -1200,6 +1234,16 @@ onBeforeUnmount(() => {
               </div>
 
               <div class="flex shrink-0 items-center gap-2">
+                <SpButton
+                  v-if="missingBuiltins.length > 0"
+                  size="sm"
+                  variant="secondary"
+                  :disabled="pluginsBusy"
+                  @click="handleRestoreBuiltinPlugins()"
+                >
+                  <RotateCcw class="h-3.5 w-3.5" />
+                  <span>恢复内置 ({{ missingBuiltins.length }})</span>
+                </SpButton>
                 <SpButton
                   size="sm"
                   variant="secondary"

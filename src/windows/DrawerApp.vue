@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { getCurrentWebview } from '@tauri-apps/api/webview'
 import {
   AlertTriangle,
   ArrowLeft,
@@ -13,6 +12,7 @@ import {
   FolderInput,
   FolderOpen,
   FolderPlus,
+  Inbox,
   LayoutGrid,
   List,
   Mic,
@@ -54,7 +54,9 @@ import type {
   FileEntry,
   IngestSummary,
   InstalledPluginInfo,
+  PluginDragStartPayload,
   RecentEntry,
+  RichDropPayload,
   SpaceTab,
 } from '@/types/app'
 import { matchPinyin } from '@/utils/search'
@@ -105,11 +107,13 @@ const recentTooltip = ref<{
 })
 let recentTooltipTimer: number | undefined
 
-// 拖放状态（外部 OS 拖入 + 内部跨分组/跨空间/拖出外部）
+// 拖放状态（外部 OS/浏览器富媒体拖入 + 内部跨分组/跨空间/拖出外部）
 const dragActive = ref(false)
 const dragTargetCardId = ref<string | null>(null)
 const externalHoverSpaceId = ref<string | null>(null)
 const ctrlHeld = ref(false)
+const pluginDropHandlers = new Map<string, (payload: RichDropPayload) => void | Promise<void>>()
+const pluginDropCapableIds = ref<Set<string>>(new Set())
 const internalFileDrag = ref<{
   sourceCardId: string
   sourceSpaceId: string
@@ -122,6 +126,9 @@ const internalFileDrag = ref<{
   width: number
   height: number
   defaultCopy: boolean
+  dragKind?: 'file' | 'text'
+  textContent?: string
+  previewUrl?: string
   targetCardId: string | null
   hoverSpaceId: string | null
   handedOffToOs: boolean
@@ -402,6 +409,7 @@ watch(
 function resolvePluginIcon(iconKey: string) {
   if (iconKey === 'timer') return Timer
   if (iconKey === 'mic') return Mic
+  if (iconKey === 'inbox') return Inbox
   return Puzzle
 }
 
@@ -1169,6 +1177,27 @@ async function resolveConflict(policy: 'rename' | 'overwrite' | 'skip') {
   reportIngestFeedback(summary)
 }
 
+function registerPluginDropHandler(
+  cardId: string,
+  handler: ((payload: RichDropPayload) => void | Promise<void>) | null,
+) {
+  const next = new Set(pluginDropCapableIds.value)
+  if (handler) {
+    pluginDropHandlers.set(cardId, handler)
+    next.add(cardId)
+  } else {
+    pluginDropHandlers.delete(cardId)
+    next.delete(cardId)
+  }
+  pluginDropCapableIds.value = next
+}
+
+function hitTestPluginDropAtLogical(x: number, y: number): string | null {
+  const el = document.elementFromPoint(x, y)
+  const pluginEl = el?.closest('[data-plugin-drop-id]') as HTMLElement | null
+  return pluginEl?.dataset.pluginDropId ?? null
+}
+
 function hitTestDropCardAtLogical(x: number, y: number): string | null {
   const el = document.elementFromPoint(x, y)
   const cardEl = el?.closest('[data-card-drop-id]') as HTMLElement | null
@@ -1181,14 +1210,24 @@ function hitTestSpaceTabAtLogical(x: number, y: number): string | null {
   return spaceEl?.dataset.spaceDropId ?? null
 }
 
-function hitTestDropCard(physX: number, physY: number): string | null {
+function hitTestDropTarget(physX: number, physY: number, kind: string): string | null {
   const dpr = window.devicePixelRatio || 1
-  const exact = hitTestDropCardAtLogical(physX / dpr, physY / dpr)
-  if (exact) return exact
-  const fallback = activeSpaceCards.value.find(
-    (c) => c.pluginId === 'core.pocket-group' || c.pluginId === 'core.folder-mirror',
-  )
-  return fallback?.id ?? null
+  const lx = physX / dpr
+  const ly = physY / dpr
+  const pluginHit = hitTestPluginDropAtLogical(lx, ly)
+  if (pluginHit && pluginDropHandlers.has(pluginHit)) {
+    return pluginHit
+  }
+  if (kind === 'files') {
+    const exactCard = hitTestDropCardAtLogical(lx, ly)
+    if (exactCard) return exactCard
+    const fallback = activeSpaceCards.value.find(
+      (c) => c.pluginId === 'core.pocket-group' || c.pluginId === 'core.folder-mirror',
+    )
+    if (fallback) return fallback.id
+  }
+  const pluginFallback = activeSpaceCards.value.find((c) => pluginDropHandlers.has(c.id))
+  return pluginFallback?.id ?? null
 }
 
 function scheduleSpaceAutoSwitch(spaceId: string | null) {
@@ -1217,11 +1256,20 @@ function scheduleSpaceAutoSwitch(spaceId: string | null) {
   }, 320)
 }
 
-function findFirstDropCardInSpace(spaceId: string): CardInstance | undefined {
+function findFirstDropCardInSpace(spaceId: string, allowFileCards = true): CardInstance | undefined {
+  if (allowFileCards) {
+    const fileCard = store.state.workspace.cards.find(
+      (c) =>
+        c.spaceId === spaceId &&
+        (c.pluginId === 'core.pocket-group' || c.pluginId === 'core.folder-mirror'),
+    )
+    if (fileCard) return fileCard
+  }
   return store.state.workspace.cards.find(
     (c) =>
       c.spaceId === spaceId &&
-      (c.pluginId === 'core.pocket-group' || c.pluginId === 'core.folder-mirror'),
+      c.pluginId === 'sample.stash' &&
+      !store.state.disabledPlugins.includes(c.pluginId),
   )
 }
 
@@ -1241,6 +1289,42 @@ async function dropPathsIntoCard(targetCardId: string, paths: string[], copyMode
   }
   reportIngestFeedback(summary)
   void refreshAllVisibleCards()
+}
+
+function onPluginDragStart(cardId: string, payload: PluginDragStartPayload) {
+  const isText = payload.dragKind === 'text'
+  const filePath = payload.filePath || ''
+  const fileName = filePath.split(/[/\\]/).pop() || payload.title
+  const extIdx = fileName.lastIndexOf('.')
+  internalFileDrag.value = {
+    sourceCardId: cardId,
+    sourceSpaceId: activeSpaceId.value,
+    entry: {
+      name: payload.title,
+      fileName,
+      path: filePath,
+      isDir: Boolean(payload.isDir),
+      sizeBytes: 0,
+      modifiedMs: Date.now(),
+      extension:
+        !isText && !payload.isDir && extIdx > 0 ? fileName.slice(extIdx + 1).toLowerCase() : '',
+    },
+    viewMode: 'list',
+    x: payload.clientX - payload.offsetX,
+    y: payload.clientY - payload.offsetY,
+    offsetX: payload.offsetX,
+    offsetY: payload.offsetY,
+    width: payload.width,
+    height: payload.height,
+    defaultCopy: true,
+    dragKind: payload.dragKind,
+    textContent: payload.textContent,
+    previewUrl: payload.previewUrl,
+    targetCardId: null,
+    hoverSpaceId: null,
+    handedOffToOs: false,
+  }
+  fileDragging.value = true
 }
 
 function onCardFileDragStart(payload: {
@@ -1266,6 +1350,7 @@ function onCardFileDragStart(payload: {
     width: payload.width,
     height: payload.height,
     defaultCopy: false,
+    dragKind: 'file',
     targetCardId: null,
     hoverSpaceId: null,
     handedOffToOs: false,
@@ -1282,6 +1367,12 @@ function triggerExternalFileDrag(paths: string[]) {
     .finally(() => {
       void refreshAllVisibleCards()
     })
+}
+
+function triggerExternalTextDrag(text: string) {
+  void ipc.startExternalTextDrag(text).catch((err) => {
+    toast.show(String(err), 'danger')
+  })
 }
 
 // 长按或拖动空间标签页调整前后顺序
@@ -1400,15 +1491,22 @@ function onGlobalPointerMove(e: PointerEvent) {
       leavingLeft || leavingRight || e.clientY <= 4 || e.clientY >= window.innerHeight - 4
 
     if (leavingEdge) {
+      const dragKind = drag.dragKind ?? 'file'
       const dragPaths = [drag.entry.path]
+      const dragText = drag.textContent ?? ''
       scheduleSpaceAutoSwitch(null)
       internalFileDrag.value = { ...drag, handedOffToOs: true }
       internalFileDrag.value = null
       fileDragging.value = false
-      triggerExternalFileDrag(dragPaths)
+      if (dragKind === 'text') {
+        triggerExternalTextDrag(dragText)
+      } else {
+        triggerExternalFileDrag(dragPaths)
+      }
       return
     }
 
+    const allowFileCards = drag.dragKind !== 'text'
     const hoveredSpace = hitTestSpaceTabAtLogical(e.clientX, e.clientY)
     const nextHoverSpace =
       hoveredSpace && hoveredSpace !== activeSpaceId.value ? hoveredSpace : null
@@ -1416,9 +1514,14 @@ function onGlobalPointerMove(e: PointerEvent) {
 
     let nextTargetCard: string | null = null
     if (!nextHoverSpace) {
-      const hitCard = hitTestDropCardAtLogical(e.clientX, e.clientY)
-      if (hitCard && hitCard !== drag.sourceCardId) {
-        nextTargetCard = hitCard
+      const hitPlugin = hitTestPluginDropAtLogical(e.clientX, e.clientY)
+      if (hitPlugin && hitPlugin !== drag.sourceCardId && pluginDropHandlers.has(hitPlugin)) {
+        nextTargetCard = hitPlugin
+      } else if (allowFileCards) {
+        const hitCard = hitTestDropCardAtLogical(e.clientX, e.clientY)
+        if (hitCard && hitCard !== drag.sourceCardId) {
+          nextTargetCard = hitCard
+        }
       }
     }
 
@@ -1519,20 +1622,45 @@ async function onGlobalPointerUp() {
     if (drag.handedOffToOs) return
 
     const copyMode = drag.defaultCopy ? true : ctrlHeld.value
+    const allowFileCards = drag.dragKind !== 'text'
+    const buildPluginDrop = (): RichDropPayload => ({
+      type: 'drop',
+      position: { x: drag.x, y: drag.y },
+      kind: drag.dragKind === 'text' ? 'text' : 'files',
+      paths: drag.dragKind === 'text' ? [] : [drag.entry.path],
+      text: drag.textContent ?? null,
+      url: null,
+      imageSrc: null,
+      imageBase64: null,
+    })
+
     if (drag.targetCardId && drag.targetCardId !== drag.sourceCardId) {
-      await dropPathsIntoCard(drag.targetCardId, [drag.entry.path], copyMode)
+      const pluginHandler = pluginDropHandlers.get(drag.targetCardId)
+      if (pluginHandler) {
+        await pluginHandler(buildPluginDrop())
+      } else if (allowFileCards) {
+        await dropPathsIntoCard(drag.targetCardId, [drag.entry.path], copyMode)
+      }
       return
     }
     if (drag.hoverSpaceId && drag.hoverSpaceId !== activeSpaceId.value) {
-      const targetCard = findFirstDropCardInSpace(drag.hoverSpaceId)
+      const targetCard = findFirstDropCardInSpace(drag.hoverSpaceId, allowFileCards)
       if (!targetCard) {
-        toast.show('目标空间暂无收纳或文件夹卡片', 'danger')
+        toast.show(
+          allowFileCards ? '目标空间暂无收纳或暂存卡片' : '目标空间暂无可接收文本的暂存篮卡片',
+          'danger',
+        )
         return
       }
       if (targetCard.id !== drag.sourceCardId) {
         await store.setActiveSpace(drag.hoverSpaceId)
         await nextTick()
-        await dropPathsIntoCard(targetCard.id, [drag.entry.path], copyMode)
+        const pluginHandler = pluginDropHandlers.get(targetCard.id)
+        if (pluginHandler) {
+          await pluginHandler(buildPluginDrop())
+        } else if (allowFileCards) {
+          await dropPathsIntoCard(targetCard.id, [drag.entry.path], copyMode)
+        }
       }
       return
     }
@@ -1698,8 +1826,7 @@ onMounted(async () => {
   unlistenPlugins = await ipc.onPluginsChanged(() => {
     void refreshInstalledPlugins()
   })
-  unlistenDrop = await getCurrentWebview().onDragDropEvent(async (event) => {
-    const payload = event.payload
+  unlistenDrop = await ipc.onDrawerRichDrop(async (payload) => {
     if (payload.type === 'enter' || payload.type === 'over') {
       dragActive.value = true
       const dpr = window.devicePixelRatio || 1
@@ -1712,7 +1839,7 @@ onMounted(async () => {
       scheduleSpaceAutoSwitch(externalHoverSpaceId.value)
       dragTargetCardId.value = externalHoverSpaceId.value
         ? null
-        : hitTestDropCard(payload.position.x, payload.position.y)
+        : hitTestDropTarget(payload.position.x, payload.position.y, payload.kind)
     } else if (payload.type === 'leave') {
       dragActive.value = false
       dragTargetCardId.value = null
@@ -1725,25 +1852,36 @@ onMounted(async () => {
         payload.position.y / dpr,
       )
       let targetId =
-        hitTestDropCard(payload.position.x, payload.position.y) ?? dragTargetCardId.value
+        hitTestDropTarget(payload.position.x, payload.position.y, payload.kind) ??
+        dragTargetCardId.value
       dragActive.value = false
       dragTargetCardId.value = null
       externalHoverSpaceId.value = null
       scheduleSpaceAutoSwitch(null)
-      if (payload.paths.length === 0) return
 
       if (droppedSpace && droppedSpace !== activeSpaceId.value) {
-        const spaceCard = findFirstDropCardInSpace(droppedSpace)
+        const allowFileCards = payload.kind === 'files' && payload.paths.length > 0
+        const spaceCard = findFirstDropCardInSpace(droppedSpace, allowFileCards)
         if (spaceCard) {
           await store.setActiveSpace(droppedSpace)
           await nextTick()
           targetId = spaceCard.id
         } else {
-          toast.show('目标空间暂无收纳或文件夹卡片', 'danger')
+          toast.show(
+            allowFileCards ? '目标空间暂无收纳或暂存卡片' : '目标空间暂无可接收图片/文本的暂存篮',
+            'danger',
+          )
           return
         }
       }
       if (!targetId) return
+
+      const pluginHandler = pluginDropHandlers.get(targetId)
+      if (pluginHandler) {
+        await pluginHandler(payload)
+        return
+      }
+      if (payload.paths.length === 0) return
 
       const copyMode = store.state.defaultCopyOnDrop || ctrlHeld.value
       await dropPathsIntoCard(targetId, payload.paths, copyMode)
@@ -1980,6 +2118,7 @@ onBeforeUnmount(() => {
                 ? card.id
                 : undefined
             "
+            :data-plugin-drop-id="pluginDropCapableIds.has(card.id) ? card.id : undefined"
             class="sp-glass-card relative rounded-[var(--sp-radius-card)] p-3"
             :class="[
               draggingCardId === card.id
@@ -2001,13 +2140,15 @@ onBeforeUnmount(() => {
               class="pointer-events-none mb-2 flex items-center justify-center rounded-md bg-[var(--sp-accent)] px-2 py-1 text-[11px] font-medium text-white"
             >
               {{
-                internalFileDrag
-                  ? internalFileDrag.defaultCopy || ctrlHeld
-                    ? '松手复制到此分组'
-                    : '松手移入此分组'
-                  : store.state.defaultCopyOnDrop || ctrlHeld
-                    ? '松手复制到此处'
-                    : '松手移入此处'
+                pluginDropCapableIds.has(card.id)
+                  ? '松手存入此卡片'
+                  : internalFileDrag
+                    ? internalFileDrag.defaultCopy || ctrlHeld
+                      ? '松手复制到此分组'
+                      : '松手移入此分组'
+                    : store.state.defaultCopyOnDrop || ctrlHeld
+                      ? '松手复制到此处'
+                      : '松手移入此处'
               }}
             </div>
 
@@ -2240,6 +2381,8 @@ onBeforeUnmount(() => {
                   :card="card"
                   :theme="store.state.effectiveTheme"
                   :disabled="store.state.disabledPlugins.includes(card.pluginId)"
+                  :register-drop-handler="registerPluginDropHandler"
+                  @plugin-drag-start="onPluginDragStart"
                 />
               </template>
             </div>
@@ -2297,7 +2440,14 @@ onBeforeUnmount(() => {
       >
         <div class="flex items-center gap-2 px-2 py-1.5">
           <img
-            v-if="getIcon(internalFileDrag.entry.path)"
+            v-if="internalFileDrag.previewUrl"
+            :src="internalFileDrag.previewUrl"
+            alt=""
+            class="h-7 w-7 shrink-0 rounded object-cover"
+            draggable="false"
+          />
+          <img
+            v-else-if="internalFileDrag.entry.path && getIcon(internalFileDrag.entry.path)"
             :src="getIcon(internalFileDrag.entry.path)"
             alt=""
             class="h-6 w-6 shrink-0 object-contain"

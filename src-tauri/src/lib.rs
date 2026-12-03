@@ -27,10 +27,10 @@ pub fn run() {
     if !is_uninstall_mode
         && plugins::seed_sample_plugins_if_needed(
             &initial_state.storage.plugins_dir(),
-            initial_state.settings.sample_plugins_seeded,
+            &mut initial_state.settings.sample_plugins_seeded,
+            &mut initial_state.settings.seeded_builtin_plugins,
         )
     {
-        initial_state.settings.sample_plugins_seeded = true;
         let s = initial_state.settings.clone();
         let w = initial_state.workspace.clone();
         let _ = initial_state.storage.save_settings(&s, &w);
@@ -180,6 +180,8 @@ pub fn run() {
             commands::set_plugin_enabled,
             commands::import_plugin_dialog,
             commands::uninstall_plugin,
+            commands::list_missing_builtin_plugins,
+            commands::restore_builtin_plugins,
             commands::open_plugins_dir,
             commands::plugin_storage_get,
             commands::plugin_storage_set,
@@ -187,6 +189,13 @@ pub fn run() {
             commands::plugin_vault_write_base64,
             commands::plugin_vault_read_base64,
             commands::plugin_vault_delete,
+            commands::plugin_vault_import_file,
+            commands::plugin_vault_fetch_image_url,
+            commands::plugin_vault_resolve_path,
+            commands::copy_text_to_clipboard,
+            commands::copy_files_to_clipboard,
+            commands::copy_image_to_clipboard,
+            commands::read_clipboard_payload,
             commands::set_update_channel,
             commands::set_update_cdn_url,
             commands::check_for_updates,
@@ -197,6 +206,7 @@ pub fn run() {
             commands::finish_uninstall_and_exit,
             commands::open_path_in_explorer,
             commands::start_external_file_drag,
+            commands::start_external_text_drag,
         ])
         .run(tauri::generate_context!())
         .expect("error while running SidePocket");

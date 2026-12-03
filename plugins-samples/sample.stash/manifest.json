@@ -1,0 +1,11 @@
+{
+  "id": "sample.stash",
+  "name": "随手暂存篮",
+  "version": "1.0.0",
+  "author": "SidePocket",
+  "description": "从浏览器或桌面拖入图片、文本与文件暂存；点击即复制，支持跨分组、跨空间与拖出外部，带容量与高度设置及撤回保护",
+  "icon": "inbox",
+  "entry": "index.js",
+  "style": "style.css",
+  "permissions": ["storage", "vault", "toast", "clipboard", "drag"]
+}

@@ -106,6 +106,8 @@ pub struct SettingsData {
     pub disabled_plugins: Vec<String>,
     #[serde(default)]
     pub sample_plugins_seeded: bool,
+    #[serde(default)]
+    pub seeded_builtin_plugins: Vec<String>,
 }
 
 impl Default for SettingsData {
@@ -136,6 +138,7 @@ impl Default for SettingsData {
             update_cdn_url: String::new(),
             disabled_plugins: Vec::new(),
             sample_plugins_seeded: false,
+            seeded_builtin_plugins: Vec::new(),
         }
     }
 }

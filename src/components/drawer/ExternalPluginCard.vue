@@ -5,12 +5,25 @@ import SpButton from '@/components/ui/SpButton.vue'
 import { useToast } from '@/composables/useToast'
 import { createCardSdk, importPluginModule, type PluginModule } from '@/plugins/sdk'
 import { ipc } from '@/services/ipc'
-import type { CardInstance, EffectiveTheme } from '@/types/app'
+import type {
+  CardInstance,
+  EffectiveTheme,
+  PluginDragStartPayload,
+  RichDropPayload,
+} from '@/types/app'
 
 const props = defineProps<{
   card: CardInstance
   theme: EffectiveTheme
   disabled?: boolean
+  registerDropHandler?: (
+    cardId: string,
+    handler: ((payload: RichDropPayload) => void | Promise<void>) | null,
+  ) => void
+}>()
+
+const emit = defineEmits<{
+  'plugin-drag-start': [cardId: string, payload: PluginDragStartPayload]
 }>()
 
 const toast = useToast()
@@ -24,6 +37,7 @@ let themeListeners = new Set<(t: EffectiveTheme) => void>()
 
 async function cleanupActiveModule() {
   themeListeners.clear()
+  props.registerDropHandler?.(props.card.id, null)
   if (activeMod?.unmount) {
     try {
       await activeMod.unmount()
@@ -79,7 +93,15 @@ async function mountPlugin() {
         themeListeners.add(cb)
         return () => themeListeners.delete(cb)
       },
-      showToast: (msg, tone) => toast.show(msg, tone),
+      showToast: (msg, tone, durationMs, action) =>
+        toast.show(msg, tone, durationMs, action),
+      startDrag: (payload) => emit('plugin-drag-start', props.card.id, payload),
+      registerExternalDrop: (handler) => {
+        props.registerDropHandler?.(props.card.id, handler)
+        return () => {
+          props.registerDropHandler?.(props.card.id, null)
+        }
+      },
     })
 
     activeMod = mod

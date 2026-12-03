@@ -3,9 +3,16 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::storage::engine::StorageEngine;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const SAMPLE_COUNTDOWN_MANIFEST: &str =
     include_str!("../../../plugins-samples/sample.countdown/manifest.json");
@@ -21,7 +28,56 @@ const SAMPLE_VOICE_JS: &str =
 const SAMPLE_VOICE_CSS: &str =
     include_str!("../../../plugins-samples/sample.voice-memo/style.css");
 
-const SAMPLE_IDS: [&str; 2] = ["sample.countdown", "sample.voice-memo"];
+const SAMPLE_STASH_MANIFEST: &str =
+    include_str!("../../../plugins-samples/sample.stash/manifest.json");
+const SAMPLE_STASH_JS: &str =
+    include_str!("../../../plugins-samples/sample.stash/index.js");
+const SAMPLE_STASH_CSS: &str =
+    include_str!("../../../plugins-samples/sample.stash/style.css");
+
+const LEGACY_SAMPLE_IDS: [&str; 2] = ["sample.countdown", "sample.voice-memo"];
+const SAMPLE_IDS: [&str; 3] = ["sample.countdown", "sample.voice-memo", "sample.stash"];
+
+const BUILTIN_PLUGINS: [(&str, &str, &str, &str, &str); 3] = [
+    (
+        "sample.countdown",
+        "倒计时",
+        SAMPLE_COUNTDOWN_MANIFEST,
+        SAMPLE_COUNTDOWN_JS,
+        SAMPLE_COUNTDOWN_CSS,
+    ),
+    (
+        "sample.voice-memo",
+        "语音备忘",
+        SAMPLE_VOICE_MANIFEST,
+        SAMPLE_VOICE_JS,
+        SAMPLE_VOICE_CSS,
+    ),
+    (
+        "sample.stash",
+        "随手暂存篮",
+        SAMPLE_STASH_MANIFEST,
+        SAMPLE_STASH_JS,
+        SAMPLE_STASH_CSS,
+    ),
+];
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuiltinPluginBrief {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginVaultFileInfo {
+    pub file_name: String,
+    pub path: String,
+    pub size_bytes: u64,
+    pub is_image: bool,
+    pub mime: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -108,41 +164,92 @@ pub fn validate_safe_filename(name: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-fn write_sample_plugin(plugins_dir: &Path, id: &str, manifest: &str, js: &str, css: &str) {
+fn write_sample_plugin(
+    plugins_dir: &Path,
+    id: &str,
+    manifest: &str,
+    js: &str,
+    css: &str,
+    overwrite: bool,
+) -> Result<(), String> {
     let dir = plugins_dir.join(id);
-    if fs::create_dir_all(&dir).is_err() {
-        return;
-    }
+    fs::create_dir_all(&dir).map_err(|e| format!("创建内置插件目录失败: {e}"))?;
     let files = [("manifest.json", manifest), ("index.js", js), ("style.css", css)];
     for (file_name, content) in files {
         let dest = dir.join(file_name);
-        if !dest.exists() {
-            let _ = fs::write(dest, content.as_bytes());
+        if overwrite || !dest.exists() {
+            fs::write(dest, content.as_bytes()).map_err(|e| format!("写入内置插件文件失败: {e}"))?;
         }
     }
+    Ok(())
 }
 
-/// 首次启动时将两款样例外部插件写入插件目录（已初始化过则不覆盖，尊重用户卸载或修改）
-pub fn seed_sample_plugins_if_needed(plugins_dir: &Path, already_seeded: bool) -> bool {
-    if already_seeded {
-        return false;
+/// 按内置插件 ID 一次性初始化目录；升级引入新内置插件时会补齐未初始化过的新项，并尊重用户已卸载过的旧内置插件
+pub fn seed_sample_plugins_if_needed(
+    plugins_dir: &Path,
+    sample_plugins_seeded: &mut bool,
+    seeded_builtin_plugins: &mut Vec<String>,
+) -> bool {
+    let mut changed = false;
+    if *sample_plugins_seeded && seeded_builtin_plugins.is_empty() {
+        for legacy_id in LEGACY_SAMPLE_IDS {
+            seeded_builtin_plugins.push(legacy_id.to_string());
+        }
+        changed = true;
     }
+
     let _ = fs::create_dir_all(plugins_dir);
-    write_sample_plugin(
-        plugins_dir,
-        "sample.countdown",
-        SAMPLE_COUNTDOWN_MANIFEST,
-        SAMPLE_COUNTDOWN_JS,
-        SAMPLE_COUNTDOWN_CSS,
-    );
-    write_sample_plugin(
-        plugins_dir,
-        "sample.voice-memo",
-        SAMPLE_VOICE_MANIFEST,
-        SAMPLE_VOICE_JS,
-        SAMPLE_VOICE_CSS,
-    );
-    true
+    for (id, _, manifest, js, css) in BUILTIN_PLUGINS {
+        if !seeded_builtin_plugins.iter().any(|s| s == id) {
+            let _ = write_sample_plugin(plugins_dir, id, manifest, js, css, false);
+            seeded_builtin_plugins.push(id.to_string());
+            changed = true;
+        }
+    }
+
+    if !*sample_plugins_seeded {
+        *sample_plugins_seeded = true;
+        changed = true;
+    }
+    changed
+}
+
+pub fn list_missing_builtin_plugins(plugins_dir: &Path) -> Vec<BuiltinPluginBrief> {
+    BUILTIN_PLUGINS
+        .iter()
+        .filter(|(id, ..)| !plugins_dir.join(id).join("manifest.json").exists())
+        .map(|(id, name, ..)| BuiltinPluginBrief {
+            id: (*id).to_string(),
+            name: (*name).to_string(),
+        })
+        .collect()
+}
+
+pub fn restore_builtin_plugins(
+    plugins_dir: &Path,
+    only_id: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let _ = fs::create_dir_all(plugins_dir);
+    let mut restored = Vec::new();
+
+    if let Some(target_id) = only_id {
+        let Some((id, _, manifest, js, css)) =
+            BUILTIN_PLUGINS.iter().find(|(id, ..)| *id == target_id)
+        else {
+            return Err(format!("「{target_id}」不是内置插件，无法直接恢复"));
+        };
+        write_sample_plugin(plugins_dir, id, manifest, js, css, true)?;
+        restored.push((*id).to_string());
+        return Ok(restored);
+    }
+
+    for (id, _, manifest, js, css) in BUILTIN_PLUGINS {
+        if !plugins_dir.join(id).join("manifest.json").exists() {
+            write_sample_plugin(plugins_dir, id, manifest, js, css, true)?;
+            restored.push(id.to_string());
+        }
+    }
+    Ok(restored)
 }
 
 fn read_manifest(plugin_dir: &Path) -> Result<PluginManifest, String> {
@@ -464,6 +571,196 @@ pub fn plugin_vault_delete(
     Ok(())
 }
 
+fn now_millis() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+fn detect_image_mime_by_ext(ext: &str) -> Option<&'static str> {
+    match ext.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "bmp" => Some("image/bmp"),
+        "svg" => Some("image/svg+xml"),
+        "ico" => Some("image/x-icon"),
+        _ => None,
+    }
+}
+
+fn detect_image_by_magic(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some(("png", "image/png"))
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some(("jpg", "image/jpeg"))
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some(("webp", "image/webp"))
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some(("gif", "image/gif"))
+    } else if bytes.starts_with(b"BM") {
+        Some(("bmp", "image/bmp"))
+    } else {
+        let head = String::from_utf8_lossy(&bytes[..bytes.len().min(256)]).to_lowercase();
+        if head.contains("<svg") {
+            Some(("svg", "image/svg+xml"))
+        } else {
+            None
+        }
+    }
+}
+
+fn sanitize_imported_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('.').trim();
+    if trimmed.is_empty() {
+        "item.bin".to_string()
+    } else {
+        trimmed.chars().take(96).collect()
+    }
+}
+
+pub fn plugin_vault_resolve_path(
+    plugins_dir: &Path,
+    vault_path: &str,
+    plugin_id: &str,
+    file_name: &str,
+) -> Result<String, String> {
+    let dir = plugin_vault_dir(plugins_dir, vault_path, plugin_id)?;
+    let safe_name = validate_safe_filename(file_name)?;
+    let dest = dir.join(&safe_name);
+    if !dest.is_file() {
+        return Err(format!("文件不存在: {safe_name}"));
+    }
+    Ok(dest.to_string_lossy().into_owned())
+}
+
+pub fn plugin_vault_import_file(
+    plugins_dir: &Path,
+    vault_path: &str,
+    plugin_id: &str,
+    source_path: &str,
+) -> Result<PluginVaultFileInfo, String> {
+    let dir = plugin_vault_dir(plugins_dir, vault_path, plugin_id)?;
+    let src = Path::new(source_path.trim());
+    if !src.is_file() {
+        return Err(format!("源文件不存在或不可读取: {source_path}"));
+    }
+    let orig_name = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(sanitize_imported_name)
+        .unwrap_or_else(|| "file.bin".to_string());
+    let file_name = format!("{}-{}", now_millis(), orig_name);
+    let safe_name = validate_safe_filename(&file_name)?;
+    let dest = dir.join(&safe_name);
+    fs::copy(src, &dest).map_err(|e| format!("复制文件到暂存目录失败: {e}"))?;
+    let size_bytes = fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+    let ext = Path::new(&safe_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    let mime = detect_image_mime_by_ext(ext);
+    Ok(PluginVaultFileInfo {
+        file_name: safe_name,
+        path: dest.to_string_lossy().into_owned(),
+        size_bytes,
+        is_image: mime.is_some(),
+        mime: mime.unwrap_or("application/octet-stream").to_string(),
+    })
+}
+
+pub fn plugin_vault_fetch_image_url(
+    plugins_dir: &Path,
+    vault_path: &str,
+    plugin_id: &str,
+    url: &str,
+    referer: Option<&str>,
+) -> Result<PluginVaultFileInfo, String> {
+    let dir = plugin_vault_dir(plugins_dir, vault_path, plugin_id)?;
+    let trimmed = url.trim();
+
+    let (bytes, hint_ext_mime): (Vec<u8>, Option<(&str, &str)>) =
+        if let Some(rest) = trimmed.strip_prefix("data:image/") {
+            let (meta, payload) = rest
+                .split_once(',')
+                .ok_or_else(|| "无效的 data:image URL".to_string())?;
+            if !meta.to_ascii_lowercase().contains(";base64") {
+                return Err("暂仅支持 Base64 编码的 data:image 数据".to_string());
+            }
+            let raw_mime_sub = meta.split(';').next().unwrap_or("png").trim();
+            let decoded = BASE64
+                .decode(payload.trim())
+                .map_err(|e| format!("解析内嵌图片失败: {e}"))?;
+            let hint = match raw_mime_sub.to_ascii_lowercase().as_str() {
+                "png" => Some(("png", "image/png")),
+                "jpeg" | "jpg" => Some(("jpg", "image/jpeg")),
+                "webp" => Some(("webp", "image/webp")),
+                "gif" => Some(("gif", "image/gif")),
+                "svg+xml" => Some(("svg", "image/svg+xml")),
+                _ => None,
+            };
+            (decoded, hint)
+        } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            let mut cmd = Command::new("curl.exe");
+            #[cfg(target_os = "windows")]
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            cmd.args([
+                "-sSL",
+                "--fail",
+                "--max-time",
+                "12",
+                "--max-filesize",
+                "26214400",
+                "-A",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            ]);
+            if let Some(ref_url) = referer.map(str::trim).filter(|r| !r.is_empty()) {
+                cmd.args(["-e", ref_url]);
+            }
+            cmd.arg(trimmed)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+
+            let out = cmd
+                .output()
+                .map_err(|e| format!("调用下载器抓取图片失败: {e}"))?;
+            if !out.status.success() || out.stdout.is_empty() {
+                let err_msg = String::from_utf8_lossy(&out.stderr);
+                return Err(format!("下载网页图片失败: {}", err_msg.trim()));
+            }
+            (out.stdout, None)
+        } else {
+            return Err("不支持的图片地址协议".to_string());
+        };
+
+    let (ext, mime) = detect_image_by_magic(&bytes)
+        .or(hint_ext_mime)
+        .ok_or_else(|| "目标链接返回的内容不是受支持的图片格式".to_string())?;
+    let file_name = validate_safe_filename(&format!("img-{}.{ext}", now_millis()))?;
+    let dest = dir.join(&file_name);
+    fs::write(&dest, &bytes).map_err(|e| format!("保存图片文件失败: {e}"))?;
+    Ok(PluginVaultFileInfo {
+        file_name,
+        path: dest.to_string_lossy().into_owned(),
+        size_bytes: bytes.len() as u64,
+        is_image: true,
+        mime: mime.to_string(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -484,13 +781,33 @@ mod tests {
     fn test_seed_and_list_sample_plugins() {
         let root = temp_dir("seed");
         let plugins_dir = root.join("plugins");
-        assert!(seed_sample_plugins_if_needed(&plugins_dir, false));
-        assert!(!seed_sample_plugins_if_needed(&plugins_dir, true));
+        let mut seeded_flag = false;
+        let mut seeded_ids = Vec::new();
+        assert!(seed_sample_plugins_if_needed(
+            &plugins_dir,
+            &mut seeded_flag,
+            &mut seeded_ids
+        ));
+        assert!(!seed_sample_plugins_if_needed(
+            &plugins_dir,
+            &mut seeded_flag,
+            &mut seeded_ids
+        ));
 
         let listed = list_installed_plugins(&plugins_dir, &[]);
-        assert_eq!(listed.len(), 2);
+        assert_eq!(listed.len(), 3);
         assert!(listed.iter().any(|p| p.manifest.id == "sample.countdown" && p.enabled));
         assert!(listed.iter().any(|p| p.manifest.id == "sample.voice-memo" && p.enabled));
+        assert!(listed.iter().any(|p| p.manifest.id == "sample.stash" && p.enabled));
+
+        uninstall_plugin(&plugins_dir, "sample.stash").unwrap();
+        let missing = list_missing_builtin_plugins(&plugins_dir);
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].id, "sample.stash");
+
+        let restored = restore_builtin_plugins(&plugins_dir, Some("sample.stash")).unwrap();
+        assert_eq!(restored, vec!["sample.stash".to_string()]);
+        assert!(list_missing_builtin_plugins(&plugins_dir).is_empty());
 
         let bundle = load_plugin_bundle(&plugins_dir, &[], "sample.countdown").unwrap();
         assert!(!bundle.js_code.is_empty());
@@ -518,7 +835,9 @@ mod tests {
         let root = temp_dir("perm");
         let storage = StorageEngine::with_base_dir(root.clone());
         let plugins_dir = storage.plugins_dir();
-        seed_sample_plugins_if_needed(&plugins_dir, false);
+        let mut seeded_flag = false;
+        let mut seeded_ids = Vec::new();
+        seed_sample_plugins_if_needed(&plugins_dir, &mut seeded_flag, &mut seeded_ids);
 
         // sample.countdown only declares storage + toast, NOT vault
         let vault_attempt = plugin_vault_write_base64(
@@ -547,6 +866,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read_back, "SGVsbG8=");
+
+        // test plugin_vault_import_file
+        let sample_src = root.join("hello.png");
+        fs::write(&sample_src, b"\x89PNG\r\n\x1a\n").unwrap();
+        let imported = plugin_vault_import_file(
+            &plugins_dir,
+            root.to_str().unwrap(),
+            "sample.stash",
+            sample_src.to_str().unwrap(),
+        )
+        .unwrap();
+        assert!(imported.is_image);
+        assert_eq!(imported.mime, "image/png");
+        assert!(Path::new(&imported.path).is_file());
+
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -554,7 +888,9 @@ mod tests {
     fn test_plugin_storage_roundtrip() {
         let root = temp_dir("kv");
         let storage = StorageEngine::with_base_dir(root.clone());
-        seed_sample_plugins_if_needed(&storage.plugins_dir(), false);
+        let mut seeded_flag = false;
+        let mut seeded_ids = Vec::new();
+        seed_sample_plugins_if_needed(&storage.plugins_dir(), &mut seeded_flag, &mut seeded_ids);
 
         plugin_storage_set(
             &storage,

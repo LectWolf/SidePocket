@@ -193,6 +193,52 @@ export interface PluginBundle {
   cssCode: string
 }
 
+export interface BuiltinPluginBrief {
+  id: string
+  name: string
+}
+
+export interface PluginVaultFileInfo {
+  fileName: string
+  path: string
+  sizeBytes: number
+  isImage: boolean
+  mime: string
+}
+
+export interface ClipboardPayload {
+  kind: 'empty' | 'text' | 'files' | 'image'
+  text: string | null
+  paths: string[]
+  imageBase64: string | null
+}
+
+export interface RichDropPayload {
+  type: 'enter' | 'over' | 'leave' | 'drop'
+  position: { x: number; y: number }
+  kind: string
+  paths: string[]
+  text: string | null
+  url: string | null
+  imageSrc: string | null
+  imageBase64: string | null
+}
+
+export interface PluginDragStartPayload {
+  dragKind: 'file' | 'text'
+  title: string
+  filePath?: string
+  isDir?: boolean
+  textContent?: string
+  previewUrl?: string
+  clientX: number
+  clientY: number
+  offsetX: number
+  offsetY: number
+  width: number
+  height: number
+}
+
 export interface ContextMenuItem {
   id: string
   label: string

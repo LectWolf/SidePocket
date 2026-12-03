@@ -1,6 +1,37 @@
+use serde::Serialize;
 use tauri::WebviewWindow;
 
 use crate::storage::models::{MonitorDescriptor, RunningWindowInfo};
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipboardPayload {
+    pub kind: String,
+    pub text: Option<String>,
+    pub paths: Vec<String>,
+    pub image_base64: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RichDropPayload {
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub position: RichDropPosition,
+    pub kind: String,
+    pub paths: Vec<String>,
+    pub text: Option<String>,
+    pub url: Option<String>,
+    pub image_src: Option<String>,
+    pub image_base64: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RichDropPosition {
+    pub x: f64,
+    pub y: f64,
+}
 
 #[derive(Debug, Clone)]
 pub struct MonitorInfo {
@@ -53,18 +84,24 @@ impl MonitorInfo {
 
 #[cfg(target_os = "windows")]
 mod imp {
-    use super::{MonitorInfo, RunningWindowInfo};
+    use super::{ClipboardPayload, MonitorInfo, RichDropPayload, RichDropPosition, RunningWindowInfo};
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use base64::Engine as _;
+    use std::cell::{RefCell, UnsafeCell};
     use std::collections::{HashMap, HashSet};
-    use std::ffi::c_void;
+    use std::ffi::{c_void, OsString};
+    use std::os::windows::ffi::OsStringExt;
     use std::path::Path;
     use std::sync::{Mutex, OnceLock};
     use std::thread;
     use std::time::{Duration, Instant};
-    use tauri::WebviewWindow;
-    use windows::core::{implement, HRESULT, HSTRING, PCWSTR, PWSTR};
+    use tauri::{AppHandle, Emitter, WebviewWindow};
+    use windows::core::{implement, w, HRESULT, HSTRING, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
-        CloseHandle, BOOL, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS,
-        HWND, LPARAM, POINT, RECT, S_OK, WPARAM,
+        CloseHandle, GlobalFree, BOOL, DATA_S_SAMEFORMATETC, DRAGDROP_E_INVALIDHWND,
+        DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC,
+        E_NOTIMPL, HGLOBAL, HWND, LPARAM, OLE_E_ADVISENOTSUPPORTED, POINT, POINTL, RECT, S_OK,
+        WPARAM,
     };
     use windows::Win32::Graphics::Dwm::{
         DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED,
@@ -72,13 +109,26 @@ mod imp {
         DWMWCP_ROUND,
     };
     use windows::Win32::Graphics::Gdi::{
-        EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HDC, HMONITOR,
-        MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
+        EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow,
+        ScreenToClient, BITMAPINFOHEADER, BI_RGB, HDC, HMONITOR, MONITORINFOEXW,
+        MONITOR_DEFAULTTONEAREST,
     };
-    use windows::Win32::System::Com::{CoTaskMemFree, IDataObject};
+    use windows::Win32::System::Com::{
+        CoTaskMemFree, IAdviseSink, IDataObject, IDataObject_Impl, IEnumFORMATETC, IEnumSTATDATA,
+        DATADIR_GET, DVASPECT_CONTENT, FORMATETC, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
+    };
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable,
+        OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
+    };
     use windows::Win32::System::Ole::{
-        DoDragDrop, IDropSource, IDropSource_Impl, OleInitialize, OleUninitialize, DROPEFFECT,
-        DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE,
+        DoDragDrop, IDropSource, IDropSource_Impl, IDropTarget, IDropTarget_Impl, OleInitialize,
+        OleUninitialize, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop, CF_DIB, CF_HDROP,
+        CF_UNICODETEXT, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE,
+        DROPEFFECT_NONE,
     };
     use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
     use windows::Win32::System::Threading::{
@@ -92,16 +142,18 @@ mod imp {
     };
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows::Win32::UI::Shell::{
-        IShellFolder, SHBindToParent, SHParseDisplayName, SHQueryUserNotificationState, QUNS_BUSY,
-        QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+        DragQueryFileW, IShellFolder, IShellItemArray, SHBindToParent,
+        SHCreateShellItemArrayFromDataObject, SHCreateStdEnumFmtEtc, SHParseDisplayName,
+        SHQueryUserNotificationState, DROPFILES, HDROP, QUNS_BUSY, QUNS_PRESENTATION_MODE,
+        QUNS_RUNNING_D3D_FULL_SCREEN, SIGDN_FILESYSPATH,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, FindWindowW, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow,
-        GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-        GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
-        SetWindowLongPtrW, SetWindowPos, ShowWindow, WindowFromPoint, GA_ROOT, GWL_EXSTYLE,
-        MONITORINFOF_PRIMARY, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_RESTORE, WM_COMMAND, WS_EX_APPWINDOW,
+        EnumChildWindows, EnumWindows, FindWindowW, GetAncestor, GetClassNameW, GetCursorPos,
+        GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
+        GetWindowTextW, GetWindowThreadProcessId, IsChild, IsIconic, IsWindow, IsWindowVisible,
+        PostMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow, WindowFromPoint, GA_ROOT,
+        GWL_EXSTYLE, MONITORINFOF_PRIMARY, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_RESTORE, WM_COMMAND, WS_EX_APPWINDOW,
         WS_EX_TOOLWINDOW,
     };
 
@@ -828,12 +880,950 @@ mod imp {
             res
         }
     }
+
+    unsafe fn alloc_hglobal_bytes(bytes: &[u8]) -> Result<HGLOBAL, String> {
+        let len = bytes.len().max(1);
+        let hmem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, len)
+            .map_err(|e| format!("分配全局内存失败: {e}"))?;
+        let ptr = GlobalLock(hmem);
+        if ptr.is_null() {
+            let _ = GlobalFree(hmem);
+            return Err("锁定全局内存失败".to_string());
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
+        let _ = GlobalUnlock(hmem);
+        Ok(hmem)
+    }
+
+    unsafe fn read_hglobal_bytes(hmem: HGLOBAL) -> Option<Vec<u8>> {
+        if hmem.0.is_null() {
+            return None;
+        }
+        let size = GlobalSize(hmem);
+        if size == 0 {
+            return Some(Vec::new());
+        }
+        let ptr = GlobalLock(hmem);
+        if ptr.is_null() {
+            return None;
+        }
+        let slice = std::slice::from_raw_parts(ptr.cast::<u8>(), size);
+        let out = slice.to_vec();
+        let _ = GlobalUnlock(hmem);
+        Some(out)
+    }
+
+    fn utf16_z_bytes(text: &str) -> Vec<u8> {
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut bytes = Vec::with_capacity(wide.len() * 2);
+        for w in wide {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn decode_utf16_bytes(bytes: &[u8]) -> String {
+        let mut u16s = Vec::with_capacity(bytes.len() / 2);
+        for chunk in bytes.chunks_exact(2) {
+            let val = u16::from_le_bytes([chunk[0], chunk[1]]);
+            if val == 0 {
+                break;
+            }
+            u16s.push(val);
+        }
+        String::from_utf16_lossy(&u16s)
+    }
+
+    fn build_hdrop_bytes(paths: &[String]) -> Result<Vec<u8>, String> {
+        let valid: Vec<String> = paths
+            .iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty() && Path::new(p).exists())
+            .collect();
+        if valid.is_empty() {
+            return Err("没有有效的本地文件路径".to_string());
+        }
+        let header_size = std::mem::size_of::<DROPFILES>();
+        let mut out = vec![0u8; header_size];
+        let dropfiles = DROPFILES {
+            pFiles: header_size as u32,
+            pt: POINT { x: 0, y: 0 },
+            fNC: BOOL(0),
+            fWide: BOOL(1),
+        };
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (&dropfiles as *const DROPFILES).cast::<u8>(),
+                out.as_mut_ptr(),
+                header_size,
+            );
+        }
+        for p in &valid {
+            out.extend_from_slice(&utf16_z_bytes(p));
+        }
+        out.extend_from_slice(&[0u8, 0u8]);
+        Ok(out)
+    }
+
+    fn png_bytes_to_dib_bytes(png_bytes: &[u8]) -> Result<Vec<u8>, String> {
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+        let mut reader = decoder
+            .read_info()
+            .map_err(|e| format!("解析 PNG 图片失败: {e}"))?;
+        let mut buf = vec![0u8; reader.output_buffer_size()];
+        let info = reader
+            .next_frame(&mut buf)
+            .map_err(|e| format!("读取 PNG 像素失败: {e}"))?;
+        let pixels = &buf[..info.buffer_size()];
+        let w = info.width as usize;
+        let h = info.height as usize;
+        if w == 0 || h == 0 {
+            return Err("无效的空图片".to_string());
+        }
+
+        let header_size = std::mem::size_of::<BITMAPINFOHEADER>();
+        let mut out = vec![0u8; header_size + w * h * 4];
+        let bih = BITMAPINFOHEADER {
+            biSize: header_size as u32,
+            biWidth: w as i32,
+            biHeight: h as i32, // bottom-up DIB
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            biSizeImage: (w * h * 4) as u32,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        };
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (&bih as *const BITMAPINFOHEADER).cast::<u8>(),
+                out.as_mut_ptr(),
+                header_size,
+            );
+        }
+
+        let dst_pixels = &mut out[header_size..];
+        let ch = info.color_type.samples();
+        for row in 0..h {
+            let src_row = (h - 1) - row;
+            for col in 0..w {
+                let sidx = (src_row * w + col) * ch;
+                let didx = (row * w + col) * 4;
+                let (r, g, b, a) = match info.color_type {
+                    png::ColorType::Rgba => {
+                        (pixels[sidx], pixels[sidx + 1], pixels[sidx + 2], pixels[sidx + 3])
+                    }
+                    png::ColorType::Rgb => (pixels[sidx], pixels[sidx + 1], pixels[sidx + 2], 255),
+                    png::ColorType::GrayscaleAlpha => {
+                        let v = pixels[sidx];
+                        (v, v, v, pixels[sidx + 1])
+                    }
+                    png::ColorType::Grayscale => {
+                        let v = pixels[sidx];
+                        (v, v, v, 255)
+                    }
+                    _ => return Err("不支持的图片色彩格式".to_string()),
+                };
+                dst_pixels[didx] = b;
+                dst_pixels[didx + 1] = g;
+                dst_pixels[didx + 2] = r;
+                dst_pixels[didx + 3] = a;
+            }
+        }
+        Ok(out)
+    }
+
+    fn dib_bytes_to_png_bytes(dib: &[u8]) -> Option<Vec<u8>> {
+        if dib.len() < std::mem::size_of::<BITMAPINFOHEADER>() {
+            return None;
+        }
+        let bih: BITMAPINFOHEADER =
+            unsafe { std::ptr::read_unaligned(dib.as_ptr().cast::<BITMAPINFOHEADER>()) };
+        let w = bih.biWidth;
+        let h_raw = bih.biHeight;
+        if w <= 0 || h_raw == 0 || bih.biSize < 40 {
+            return None;
+        }
+        let top_down = h_raw < 0;
+        let h = h_raw.unsigned_abs() as usize;
+        let w = w as usize;
+        let bpp = bih.biBitCount;
+        if bpp != 24 && bpp != 32 {
+            return None;
+        }
+        // BI_RGB(0) or BI_BITFIELDS(3)
+        if bih.biCompression != 0 && bih.biCompression != 3 {
+            return None;
+        }
+        let extra_masks = if bih.biCompression == 3 && bih.biSize == 40 {
+            12usize
+        } else {
+            0usize
+        };
+        let pixel_offset = (bih.biSize as usize).saturating_add(extra_masks);
+        if pixel_offset >= dib.len() {
+            return None;
+        }
+        let stride = ((w * (bpp as usize) + 31) / 32) * 4;
+        if pixel_offset + stride * h > dib.len() {
+            return None;
+        }
+        let src = &dib[pixel_offset..];
+        let mut rgba = vec![0u8; w * h * 4];
+        for row in 0..h {
+            let src_row = if top_down { row } else { (h - 1) - row };
+            let row_base = src_row * stride;
+            for col in 0..w {
+                let s = row_base + col * ((bpp as usize) / 8);
+                let d = (row * w + col) * 4;
+                rgba[d] = src[s + 2];
+                rgba[d + 1] = src[s + 1];
+                rgba[d + 2] = src[s];
+                rgba[d + 3] = if bpp == 32 {
+                    let a = src[s + 3];
+                    if a == 0 {
+                        255
+                    } else {
+                        a
+                    }
+                } else {
+                    255
+                };
+            }
+        }
+        let mut png_out = Vec::new();
+        let mut encoder = png::Encoder::new(&mut png_out, w as u32, h as u32);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().ok()?;
+        writer.write_image_data(&rgba).ok()?;
+        drop(writer);
+        Some(png_out)
+    }
+
+    struct ClipboardGuard;
+    impl Drop for ClipboardGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseClipboard();
+            }
+        }
+    }
+
+    fn open_clipboard_with_retry() -> Result<ClipboardGuard, String> {
+        for _ in 0..6 {
+            if unsafe { OpenClipboard(None) }.is_ok() {
+                return Ok(ClipboardGuard);
+            }
+            thread::sleep(Duration::from_millis(12));
+        }
+        Err("剪贴板正被其他应用占用，请稍后重试".to_string())
+    }
+
+    unsafe fn set_clipboard_bytes(format: u32, bytes: &[u8]) -> Result<(), String> {
+        let hmem = alloc_hglobal_bytes(bytes)?;
+        if SetClipboardData(format, HANDLE_FROM_HGLOBAL(hmem)).is_err() {
+            let _ = GlobalFree(hmem);
+            return Err("写入系统剪贴板失败".to_string());
+        }
+        Ok(())
+    }
+
+    #[allow(non_snake_case)]
+    #[inline]
+    fn HANDLE_FROM_HGLOBAL(h: HGLOBAL) -> windows::Win32::Foundation::HANDLE {
+        windows::Win32::Foundation::HANDLE(h.0)
+    }
+
+    pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
+        let _guard = open_clipboard_with_retry()?;
+        unsafe {
+            EmptyClipboard().map_err(|e| format!("清空剪贴板失败: {e}"))?;
+            let bytes = utf16_z_bytes(text);
+            set_clipboard_bytes(CF_UNICODETEXT.0 as u32, &bytes)
+        }
+    }
+
+    pub fn copy_files_to_clipboard(paths: &[String]) -> Result<(), String> {
+        let hdrop_bytes = build_hdrop_bytes(paths)?;
+        let _guard = open_clipboard_with_retry()?;
+        unsafe {
+            EmptyClipboard().map_err(|e| format!("清空剪贴板失败: {e}"))?;
+            set_clipboard_bytes(CF_HDROP.0 as u32, &hdrop_bytes)
+        }
+    }
+
+    pub fn copy_image_to_clipboard(
+        png_bytes: &[u8],
+        file_path: Option<&str>,
+    ) -> Result<(), String> {
+        let dib_bytes = png_bytes_to_dib_bytes(png_bytes)?;
+        let hdrop_bytes = file_path
+            .map(str::trim)
+            .filter(|p| !p.is_empty() && Path::new(p).is_file())
+            .and_then(|p| build_hdrop_bytes(&[p.to_string()]).ok());
+
+        let _guard = open_clipboard_with_retry()?;
+        unsafe {
+            EmptyClipboard().map_err(|e| format!("清空剪贴板失败: {e}"))?;
+            set_clipboard_bytes(CF_DIB.0 as u32, &dib_bytes)?;
+            let png_fmt = RegisterClipboardFormatW(w!("PNG"));
+            if png_fmt != 0 {
+                let _ = set_clipboard_bytes(png_fmt, png_bytes);
+            }
+            if let Some(hdrop) = hdrop_bytes {
+                let _ = set_clipboard_bytes(CF_HDROP.0 as u32, &hdrop);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn read_clipboard_payload() -> Result<ClipboardPayload, String> {
+        let _guard = open_clipboard_with_retry()?;
+        unsafe {
+            if IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() {
+                if let Ok(handle) = GetClipboardData(CF_HDROP.0 as u32) {
+                    let hdrop = HDROP(handle.0);
+                    let count = DragQueryFileW(hdrop, 0xFFFFFFFF, None);
+                    let mut paths = Vec::new();
+                    for i in 0..count {
+                        let len = DragQueryFileW(hdrop, i, None) as usize;
+                        let mut buf = vec![0u16; len + 1];
+                        DragQueryFileW(hdrop, i, Some(&mut buf));
+                        let s = OsString::from_wide(&buf[..len])
+                            .to_string_lossy()
+                            .into_owned();
+                        if !s.is_empty() {
+                            paths.push(s);
+                        }
+                    }
+                    if !paths.is_empty() {
+                        return Ok(ClipboardPayload {
+                            kind: "files".to_string(),
+                            text: None,
+                            paths,
+                            image_base64: None,
+                        });
+                    }
+                }
+            }
+
+            let png_fmt = RegisterClipboardFormatW(w!("PNG"));
+            if png_fmt != 0 && IsClipboardFormatAvailable(png_fmt).is_ok() {
+                if let Ok(handle) = GetClipboardData(png_fmt) {
+                    if let Some(bytes) = read_hglobal_bytes(HGLOBAL(handle.0)) {
+                        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                            return Ok(ClipboardPayload {
+                                kind: "image".to_string(),
+                                text: None,
+                                paths: Vec::new(),
+                                image_base64: Some(BASE64.encode(&bytes)),
+                            });
+                        }
+                    }
+                }
+            }
+
+            if IsClipboardFormatAvailable(CF_DIB.0 as u32).is_ok() {
+                if let Ok(handle) = GetClipboardData(CF_DIB.0 as u32) {
+                    if let Some(dib_bytes) = read_hglobal_bytes(HGLOBAL(handle.0)) {
+                        if let Some(png_bytes) = dib_bytes_to_png_bytes(&dib_bytes) {
+                            return Ok(ClipboardPayload {
+                                kind: "image".to_string(),
+                                text: None,
+                                paths: Vec::new(),
+                                image_base64: Some(BASE64.encode(&png_bytes)),
+                            });
+                        }
+                    }
+                }
+            }
+
+            if IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_ok() {
+                if let Ok(handle) = GetClipboardData(CF_UNICODETEXT.0 as u32) {
+                    if let Some(bytes) = read_hglobal_bytes(HGLOBAL(handle.0)) {
+                        let text = decode_utf16_bytes(&bytes);
+                        if !text.trim().is_empty() {
+                            return Ok(ClipboardPayload {
+                                kind: "text".to_string(),
+                                text: Some(text),
+                                paths: Vec::new(),
+                                image_base64: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(ClipboardPayload {
+            kind: "empty".to_string(),
+            text: None,
+            paths: Vec::new(),
+            image_base64: None,
+        })
+    }
+
+    #[implement(IDataObject)]
+    struct TextDataObject {
+        utf16_bytes: Vec<u8>,
+    }
+
+    impl TextDataObject {
+        fn text_format() -> FORMATETC {
+            FORMATETC {
+                cfFormat: CF_UNICODETEXT.0,
+                ptd: std::ptr::null_mut(),
+                dwAspect: DVASPECT_CONTENT.0,
+                lindex: -1,
+                tymed: TYMED_HGLOBAL.0 as u32,
+            }
+        }
+    }
+
+    impl IDataObject_Impl for TextDataObject_Impl {
+        fn GetData(&self, pformatetcin: *const FORMATETC) -> windows::core::Result<STGMEDIUM> {
+            unsafe {
+                let fmt = &*pformatetcin;
+                if fmt.cfFormat == CF_UNICODETEXT.0 && (fmt.tymed & TYMED_HGLOBAL.0 as u32) != 0 {
+                    let hmem = alloc_hglobal_bytes(&self.utf16_bytes)
+                        .map_err(|_| windows::core::Error::from(DV_E_FORMATETC))?;
+                    Ok(STGMEDIUM {
+                        tymed: TYMED_HGLOBAL.0 as u32,
+                        u: STGMEDIUM_0 { hGlobal: hmem },
+                        pUnkForRelease: std::mem::ManuallyDrop::new(None),
+                    })
+                } else {
+                    Err(DV_E_FORMATETC.into())
+                }
+            }
+        }
+
+        fn GetDataHere(
+            &self,
+            _pformatetc: *const FORMATETC,
+            _pmedium: *mut STGMEDIUM,
+        ) -> windows::core::Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn QueryGetData(&self, pformatetc: *const FORMATETC) -> HRESULT {
+            unsafe {
+                if pformatetc.is_null() {
+                    return DV_E_FORMATETC;
+                }
+                let fmt = &*pformatetc;
+                if fmt.cfFormat == CF_UNICODETEXT.0 && (fmt.tymed & TYMED_HGLOBAL.0 as u32) != 0 {
+                    S_OK
+                } else {
+                    DV_E_FORMATETC
+                }
+            }
+        }
+
+        fn GetCanonicalFormatEtc(
+            &self,
+            _pformatectin: *const FORMATETC,
+            pformatetcout: *mut FORMATETC,
+        ) -> HRESULT {
+            unsafe {
+                if !pformatetcout.is_null() {
+                    (*pformatetcout).ptd = std::ptr::null_mut();
+                }
+            }
+            DATA_S_SAMEFORMATETC
+        }
+
+        fn SetData(
+            &self,
+            _pformatetc: *const FORMATETC,
+            _pmedium: *const STGMEDIUM,
+            _frelease: BOOL,
+        ) -> windows::core::Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn EnumFormatEtc(&self, dwdirection: u32) -> windows::core::Result<IEnumFORMATETC> {
+            if dwdirection == DATADIR_GET.0 as u32 {
+                let fmts = [TextDataObject::text_format()];
+                unsafe { SHCreateStdEnumFmtEtc(&fmts) }
+            } else {
+                Err(E_NOTIMPL.into())
+            }
+        }
+
+        fn DAdvise(
+            &self,
+            _pformatetc: *const FORMATETC,
+            _advf: u32,
+            _padvsink: Option<&IAdviseSink>,
+        ) -> windows::core::Result<u32> {
+            Err(OLE_E_ADVISENOTSUPPORTED.into())
+        }
+
+        fn DUnadvise(&self, _dwconnection: u32) -> windows::core::Result<()> {
+            Err(OLE_E_ADVISENOTSUPPORTED.into())
+        }
+
+        fn EnumDAdvise(&self) -> windows::core::Result<IEnumSTATDATA> {
+            Err(OLE_E_ADVISENOTSUPPORTED.into())
+        }
+    }
+
+    pub fn start_external_text_drag(_window: &WebviewWindow, text: &str) -> Result<String, String> {
+        if text.trim().is_empty() {
+            return Ok("cancel".to_string());
+        }
+        if !is_left_mouse_down() {
+            return Ok("cancel".to_string());
+        }
+        unsafe {
+            let ole_init = OleInitialize(None);
+            let _ = ReleaseCapture();
+            let data_obj: IDataObject = TextDataObject {
+                utf16_bytes: utf16_z_bytes(text),
+            }
+            .into();
+            let drop_source: IDropSource = NativeDropSource.into();
+            let mut effect = DROPEFFECT_NONE;
+            let hr = DoDragDrop(&data_obj, &drop_source, DROPEFFECT_COPY, &mut effect);
+            if ole_init.is_ok() {
+                OleUninitialize();
+            }
+            if hr == DRAGDROP_S_DROP {
+                Ok("copy".to_string())
+            } else {
+                Ok("cancel".to_string())
+            }
+        }
+    }
+
+    thread_local! {
+        static RICH_DROP_TARGETS: RefCell<HashMap<isize, Vec<(isize, IDropTarget)>>> =
+            RefCell::new(HashMap::new());
+    }
+
+    unsafe fn get_data_hglobal(data_obj: &IDataObject, cf_format: u16) -> Option<Vec<u8>> {
+        let fmt = FORMATETC {
+            cfFormat: cf_format,
+            ptd: std::ptr::null_mut(),
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL.0 as u32,
+        };
+        let mut medium = data_obj.GetData(&fmt).ok()?;
+        let out = read_hglobal_bytes(medium.u.hGlobal);
+        ReleaseStgMedium(&mut medium);
+        out
+    }
+
+    unsafe fn has_data_format(data_obj: &IDataObject, cf_format: u16) -> bool {
+        let fmt = FORMATETC {
+            cfFormat: cf_format,
+            ptd: std::ptr::null_mut(),
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL.0 as u32,
+        };
+        data_obj.QueryGetData(&fmt) == S_OK
+    }
+
+    fn extract_img_src_from_html(html: &str) -> Option<String> {
+        let slice = if let Some(start) = html.find("<!--StartFragment-->") {
+            let after = &html[start + "<!--StartFragment-->".len()..];
+            after.split("<!--EndFragment-->").next().unwrap_or(after)
+        } else {
+            html
+        };
+        let lower = slice.to_ascii_lowercase();
+        let mut search_from = 0usize;
+        while let Some(rel_idx) = lower[search_from..].find("<img") {
+            let tag_start = search_from + rel_idx;
+            let rest = &slice[tag_start..];
+            let lower_rest = &lower[tag_start..];
+            let Some(tag_end) = rest.find('>') else {
+                break;
+            };
+            let tag = &rest[..tag_end];
+            let lower_tag = &lower_rest[..tag_end];
+            if let Some(src_pos) = lower_tag.find("src=") {
+                let val_part = tag[src_pos + 4..].trim_start();
+                let raw_val = if let Some(q) = val_part.strip_prefix('"') {
+                    q.split('"').next()
+                } else if let Some(q) = val_part.strip_prefix('\'') {
+                    q.split('\'').next()
+                } else {
+                    val_part.split_whitespace().next()
+                };
+                if let Some(v) = raw_val {
+                    let unescaped = v.replace("&amp;", "&").trim().to_string();
+                    if unescaped.starts_with("http://")
+                        || unescaped.starts_with("https://")
+                        || unescaped.starts_with("data:image/")
+                    {
+                        return Some(unescaped);
+                    }
+                }
+            }
+            search_from = tag_start + tag_end + 1;
+        }
+        None
+    }
+
+    unsafe fn extract_paths_from_data_object(data_obj: &IDataObject) -> Vec<String> {
+        let fmt = FORMATETC {
+            cfFormat: CF_HDROP.0,
+            ptd: std::ptr::null_mut(),
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL.0 as u32,
+        };
+        if let Ok(mut medium) = data_obj.GetData(&fmt) {
+            let hdrop = HDROP(medium.u.hGlobal.0);
+            let count = DragQueryFileW(hdrop, 0xFFFFFFFF, None);
+            let mut paths = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                let len = DragQueryFileW(hdrop, i, None) as usize;
+                let mut buf = vec![0u16; len + 1];
+                DragQueryFileW(hdrop, i, Some(&mut buf));
+                let s = OsString::from_wide(&buf[..len])
+                    .to_string_lossy()
+                    .into_owned();
+                if !s.is_empty() {
+                    paths.push(s);
+                }
+            }
+            ReleaseStgMedium(&mut medium);
+            if !paths.is_empty() {
+                return paths;
+            }
+        }
+
+        if let Ok(items) = SHCreateShellItemArrayFromDataObject::<_, IShellItemArray>(data_obj) {
+            let count = items.GetCount().unwrap_or(0);
+            let mut paths = Vec::new();
+            for i in 0..count {
+                if let Ok(item) = items.GetItemAt(i) {
+                    if let Ok(name) = item.GetDisplayName(SIGDN_FILESYSPATH) {
+                        let s = OsString::from_wide(name.as_wide())
+                            .to_string_lossy()
+                            .into_owned();
+                        CoTaskMemFree(Some(name.0 as _));
+                        if !s.is_empty() {
+                            paths.push(s);
+                        }
+                    }
+                }
+            }
+            return paths;
+        }
+        Vec::new()
+    }
+
+    unsafe fn detect_kind_quick(data_obj: &IDataObject) -> String {
+        if has_data_format(data_obj, CF_HDROP.0) {
+            return "files".to_string();
+        }
+        let png_fmt = RegisterClipboardFormatW(w!("PNG")) as u16;
+        if (png_fmt != 0 && has_data_format(data_obj, png_fmt)) || has_data_format(data_obj, CF_DIB.0) {
+            return "image".to_string();
+        }
+        let html_fmt = RegisterClipboardFormatW(w!("HTML Format")) as u16;
+        if html_fmt != 0 {
+            if let Some(bytes) = get_data_hglobal(data_obj, html_fmt) {
+                let html = String::from_utf8_lossy(&bytes);
+                if extract_img_src_from_html(&html).is_some() {
+                    return "image".to_string();
+                }
+            }
+        }
+        let url_fmt = RegisterClipboardFormatW(w!("UniformResourceLocatorW")) as u16;
+        if has_data_format(data_obj, CF_UNICODETEXT.0)
+            || (url_fmt != 0 && has_data_format(data_obj, url_fmt))
+        {
+            return "text".to_string();
+        }
+        // 回退尝试 ShellItemArray
+        if !extract_paths_from_data_object(data_obj).is_empty() {
+            return "files".to_string();
+        }
+        String::new()
+    }
+
+    #[implement(IDropTarget)]
+    struct RichDropTarget {
+        root_hwnd: HWND,
+        app: AppHandle,
+        cached_kind: UnsafeCell<String>,
+        active: UnsafeCell<bool>,
+    }
+
+    impl RichDropTarget {
+        fn client_pos(&self, pt: &POINTL) -> RichDropPosition {
+            let mut p = POINT { x: pt.x, y: pt.y };
+            unsafe {
+                let _ = ScreenToClient(self.root_hwnd, &mut p);
+            }
+            RichDropPosition {
+                x: p.x as f64,
+                y: p.y as f64,
+            }
+        }
+    }
+
+    impl IDropTarget_Impl for RichDropTarget_Impl {
+        fn DragEnter(
+            &self,
+            pdataobj: Option<&IDataObject>,
+            _grfkeystate: MODIFIERKEYS_FLAGS,
+            pt: &POINTL,
+            pdweffect: *mut DROPEFFECT,
+        ) -> windows::core::Result<()> {
+            unsafe {
+                let kind = pdataobj
+                    .map(|d| detect_kind_quick(d))
+                    .unwrap_or_default();
+                let valid = !kind.is_empty();
+                *self.cached_kind.get() = kind.clone();
+                *self.active.get() = valid;
+                *pdweffect = if valid { DROPEFFECT_COPY } else { DROPEFFECT_NONE };
+                if valid {
+                    let _ = self.app.emit(
+                        "drawer:rich-drop",
+                        RichDropPayload {
+                            event_type: "enter".to_string(),
+                            position: self.client_pos(pt),
+                            kind,
+                            paths: Vec::new(),
+                            text: None,
+                            url: None,
+                            image_src: None,
+                            image_base64: None,
+                        },
+                    );
+                }
+                Ok(())
+            }
+        }
+
+        fn DragOver(
+            &self,
+            _grfkeystate: MODIFIERKEYS_FLAGS,
+            pt: &POINTL,
+            pdweffect: *mut DROPEFFECT,
+        ) -> windows::core::Result<()> {
+            unsafe {
+                let valid = *self.active.get();
+                *pdweffect = if valid { DROPEFFECT_COPY } else { DROPEFFECT_NONE };
+                if valid {
+                    let kind = (*self.cached_kind.get()).clone();
+                    let _ = self.app.emit(
+                        "drawer:rich-drop",
+                        RichDropPayload {
+                            event_type: "over".to_string(),
+                            position: self.client_pos(pt),
+                            kind,
+                            paths: Vec::new(),
+                            text: None,
+                            url: None,
+                            image_src: None,
+                            image_base64: None,
+                        },
+                    );
+                }
+                Ok(())
+            }
+        }
+
+        fn DragLeave(&self) -> windows::core::Result<()> {
+            unsafe {
+                if *self.active.get() {
+                    *self.active.get() = false;
+                    let kind = std::mem::take(&mut *self.cached_kind.get());
+                    let _ = self.app.emit(
+                        "drawer:rich-drop",
+                        RichDropPayload {
+                            event_type: "leave".to_string(),
+                            position: RichDropPosition { x: 0.0, y: 0.0 },
+                            kind,
+                            paths: Vec::new(),
+                            text: None,
+                            url: None,
+                            image_src: None,
+                            image_base64: None,
+                        },
+                    );
+                }
+                Ok(())
+            }
+        }
+
+        fn Drop(
+            &self,
+            pdataobj: Option<&IDataObject>,
+            _grfkeystate: MODIFIERKEYS_FLAGS,
+            pt: &POINTL,
+            pdweffect: *mut DROPEFFECT,
+        ) -> windows::core::Result<()> {
+            unsafe {
+                let was_active = *self.active.get();
+                *self.active.get() = false;
+                *self.cached_kind.get() = String::new();
+                if !was_active {
+                    *pdweffect = DROPEFFECT_NONE;
+                    return Ok(());
+                }
+                let Some(data_obj) = pdataobj else {
+                    *pdweffect = DROPEFFECT_NONE;
+                    return Ok(());
+                };
+
+                let paths = extract_paths_from_data_object(data_obj);
+                let mut image_base64: Option<String> = None;
+                let mut image_src: Option<String> = None;
+                let mut url: Option<String> = None;
+                let mut text: Option<String> = None;
+
+                let png_fmt = RegisterClipboardFormatW(w!("PNG")) as u16;
+                if png_fmt != 0 {
+                    if let Some(bytes) = get_data_hglobal(data_obj, png_fmt) {
+                        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                            image_base64 = Some(BASE64.encode(&bytes));
+                        }
+                    }
+                }
+                if image_base64.is_none() {
+                    if let Some(dib) = get_data_hglobal(data_obj, CF_DIB.0) {
+                        if let Some(png_bytes) = dib_bytes_to_png_bytes(&dib) {
+                            image_base64 = Some(BASE64.encode(&png_bytes));
+                        }
+                    }
+                }
+
+                let html_fmt = RegisterClipboardFormatW(w!("HTML Format")) as u16;
+                if html_fmt != 0 {
+                    if let Some(bytes) = get_data_hglobal(data_obj, html_fmt) {
+                        let html = String::from_utf8_lossy(&bytes);
+                        image_src = extract_img_src_from_html(&html);
+                    }
+                }
+
+                let url_fmt = RegisterClipboardFormatW(w!("UniformResourceLocatorW")) as u16;
+                if url_fmt != 0 {
+                    if let Some(bytes) = get_data_hglobal(data_obj, url_fmt) {
+                        let u = decode_utf16_bytes(&bytes).trim().to_string();
+                        if !u.is_empty() {
+                            url = Some(u);
+                        }
+                    }
+                }
+
+                if let Some(bytes) = get_data_hglobal(data_obj, CF_UNICODETEXT.0) {
+                    let t = decode_utf16_bytes(&bytes);
+                    if !t.trim().is_empty() {
+                        text = Some(t);
+                    }
+                }
+
+                let kind = if !paths.is_empty() {
+                    "files"
+                } else if image_base64.is_some() || image_src.is_some() {
+                    "image"
+                } else if text.is_some() || url.is_some() {
+                    "text"
+                } else {
+                    ""
+                }
+                .to_string();
+
+                if kind.is_empty() {
+                    *pdweffect = DROPEFFECT_NONE;
+                    return Ok(());
+                }
+
+                *pdweffect = DROPEFFECT_COPY;
+                let _ = self.app.emit(
+                    "drawer:rich-drop",
+                    RichDropPayload {
+                        event_type: "drop".to_string(),
+                        position: self.client_pos(pt),
+                        kind,
+                        paths,
+                        text,
+                        url,
+                        image_src,
+                        image_base64,
+                    },
+                );
+                Ok(())
+            }
+        }
+    }
+
+    pub fn install_rich_drop_target(window: &WebviewWindow, app: &AppHandle) {
+        let Ok(raw_hwnd) = window.hwnd() else {
+            return;
+        };
+        let root_hwnd = HWND(raw_hwnd.0);
+        let root_key = root_hwnd.0 as isize;
+
+        RICH_DROP_TARGETS.with(|cell| {
+            let mut map = cell.borrow_mut();
+            let existing = map.entry(root_key).or_default();
+            // 清理已失效子窗口句柄
+            existing.retain(|(child_raw, _)| unsafe {
+                IsChild(root_hwnd, HWND(*child_raw as *mut c_void)).as_bool()
+            });
+
+            let mut candidate_hwnds: Vec<HWND> = Vec::new();
+            unsafe extern "system" fn enum_child_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+                let list = &mut *(lparam.0 as *mut Vec<HWND>);
+                list.push(hwnd);
+                BOOL(1)
+            }
+            unsafe {
+                let _ = EnumChildWindows(
+                    root_hwnd,
+                    Some(enum_child_cb),
+                    LPARAM((&mut candidate_hwnds as *mut Vec<HWND>) as isize),
+                );
+            }
+
+            let mut installed_set: HashSet<isize> =
+                existing.iter().map(|(h, _)| *h).collect();
+
+            for child in candidate_hwnds {
+                let child_key = child.0 as isize;
+                if installed_set.contains(&child_key) {
+                    continue;
+                }
+                let target: IDropTarget = RichDropTarget {
+                    root_hwnd,
+                    app: app.clone(),
+                    cached_kind: UnsafeCell::new(String::new()),
+                    active: UnsafeCell::new(false),
+                }
+                .into();
+                unsafe {
+                    if RevokeDragDrop(child) != Err(DRAGDROP_E_INVALIDHWND.into())
+                        && RegisterDragDrop(child, &target).is_ok()
+                    {
+                        installed_set.insert(child_key);
+                        existing.push((child_key, target));
+                    }
+                }
+            }
+        });
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
 mod imp {
-    use super::{MonitorInfo, RunningWindowInfo};
-    use tauri::WebviewWindow;
+    use super::{ClipboardPayload, MonitorInfo, RunningWindowInfo};
+    use tauri::{AppHandle, WebviewWindow};
 
     pub fn list_monitors() -> Vec<MonitorInfo> {
         vec![MonitorInfo {
@@ -917,6 +1907,39 @@ mod imp {
     ) -> Result<String, String> {
         Ok("cancel".to_string())
     }
+
+    pub fn copy_text_to_clipboard(_text: &str) -> Result<(), String> {
+        Err("当前平台暂不支持剪贴板写入".to_string())
+    }
+
+    pub fn copy_files_to_clipboard(_paths: &[String]) -> Result<(), String> {
+        Err("当前平台暂不支持剪贴板写入".to_string())
+    }
+
+    pub fn copy_image_to_clipboard(
+        _png_bytes: &[u8],
+        _file_path: Option<&str>,
+    ) -> Result<(), String> {
+        Err("当前平台暂不支持图片剪贴板写入".to_string())
+    }
+
+    pub fn read_clipboard_payload() -> Result<ClipboardPayload, String> {
+        Ok(ClipboardPayload {
+            kind: "empty".to_string(),
+            text: None,
+            paths: Vec::new(),
+            image_base64: None,
+        })
+    }
+
+    pub fn start_external_text_drag(
+        _window: &WebviewWindow,
+        _text: &str,
+    ) -> Result<String, String> {
+        Ok("cancel".to_string())
+    }
+
+    pub fn install_rich_drop_target(_window: &WebviewWindow, _app: &AppHandle) {}
 }
 
 pub fn list_monitors() -> Vec<MonitorInfo> {
@@ -1003,4 +2026,28 @@ pub fn start_external_file_drag(
     paths: &[String],
 ) -> Result<String, String> {
     imp::start_external_file_drag(window, paths)
+}
+
+pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
+    imp::copy_text_to_clipboard(text)
+}
+
+pub fn copy_files_to_clipboard(paths: &[String]) -> Result<(), String> {
+    imp::copy_files_to_clipboard(paths)
+}
+
+pub fn copy_image_to_clipboard(png_bytes: &[u8], file_path: Option<&str>) -> Result<(), String> {
+    imp::copy_image_to_clipboard(png_bytes, file_path)
+}
+
+pub fn read_clipboard_payload() -> Result<ClipboardPayload, String> {
+    imp::read_clipboard_payload()
+}
+
+pub fn start_external_text_drag(window: &WebviewWindow, text: &str) -> Result<String, String> {
+    imp::start_external_text_drag(window, text)
+}
+
+pub fn install_rich_drop_target(window: &WebviewWindow, app: &tauri::AppHandle) {
+    imp::install_rich_drop_target(window, app)
 }

@@ -1,5 +1,16 @@
 import { ipc } from '@/services/ipc'
-import type { EffectiveTheme } from '@/types/app'
+import type {
+  ClipboardPayload,
+  EffectiveTheme,
+  PluginDragStartPayload,
+  PluginVaultFileInfo,
+  RichDropPayload,
+} from '@/types/app'
+
+export interface ToastAction {
+  label: string
+  onClick: () => void | Promise<void>
+}
 
 export interface CardSDK {
   cardId: string
@@ -13,9 +24,28 @@ export interface CardSDK {
     writeBase64: (fileName: string, base64Data: string) => Promise<string>
     readBase64: (fileName: string) => Promise<string>
     delete: (fileName: string) => Promise<void>
+    importFile: (sourcePath: string) => Promise<PluginVaultFileInfo>
+    fetchImageUrl: (url: string, referer?: string) => Promise<PluginVaultFileInfo>
+    resolvePath: (fileName: string) => Promise<string>
+    openFile: (fileName: string, revealInExplorer?: boolean) => Promise<void>
+  }
+  clipboard: {
+    copyText: (text: string) => Promise<void>
+    copyFiles: (paths: string[]) => Promise<void>
+    copyImage: (pngBase64: string, filePath?: string) => Promise<void>
+    read: () => Promise<ClipboardPayload>
+  }
+  drag: {
+    start: (payload: PluginDragStartPayload) => void
+    onExternalDrop: (handler: (payload: RichDropPayload) => void | Promise<void>) => () => void
   }
   toast: {
-    show: (message: string, tone?: 'info' | 'success' | 'warning' | 'danger') => void
+    show: (
+      message: string,
+      tone?: 'info' | 'success' | 'warning' | 'danger',
+      durationMs?: number,
+      action?: ToastAction,
+    ) => void
   }
   getTheme: () => EffectiveTheme
   onThemeChange: (cb: (theme: EffectiveTheme) => void) => () => void
@@ -32,7 +62,14 @@ export function createCardSdk(opts: {
   permissions: string[]
   getTheme: () => EffectiveTheme
   subscribeTheme: (cb: (theme: EffectiveTheme) => void) => () => void
-  showToast: (message: string, tone?: 'info' | 'success' | 'warning' | 'danger') => void
+  showToast: (
+    message: string,
+    tone?: 'info' | 'success' | 'warning' | 'danger',
+    durationMs?: number,
+    action?: ToastAction,
+  ) => void
+  startDrag: (payload: PluginDragStartPayload) => void
+  registerExternalDrop: (handler: (payload: RichDropPayload) => void | Promise<void>) => () => void
 }): CardSDK {
   const hasPerm = (perm: string) => opts.permissions.includes(perm)
   const scopedKey = (key: string) => `${opts.cardId}::${key}`
@@ -81,11 +118,88 @@ export function createCardSdk(opts: {
         }
         await ipc.pluginVaultDelete(opts.pluginId, scopedFileName(fileName))
       },
+      async importFile(sourcePath: string): Promise<PluginVaultFileInfo> {
+        if (!hasPerm('vault')) {
+          throw new Error(`插件 ${opts.pluginId} 未声明 vault 权限`)
+        }
+        const info = await ipc.pluginVaultImportFile(opts.pluginId, sourcePath)
+        // strip scoped prefix? vault commands already store flat files; store exact fileName returned
+        return info
+      },
+      async fetchImageUrl(url: string, referer?: string): Promise<PluginVaultFileInfo> {
+        if (!hasPerm('vault')) {
+          throw new Error(`插件 ${opts.pluginId} 未声明 vault 权限`)
+        }
+        return ipc.pluginVaultFetchImageUrl(opts.pluginId, url, referer)
+      },
+      async resolvePath(fileName: string): Promise<string> {
+        if (!hasPerm('vault')) {
+          throw new Error(`插件 ${opts.pluginId} 未声明 vault 权限`)
+        }
+        try {
+          return await ipc.pluginVaultResolvePath(opts.pluginId, fileName)
+        } catch {
+          return ipc.pluginVaultResolvePath(opts.pluginId, scopedFileName(fileName))
+        }
+      },
+      async openFile(fileName: string, revealInExplorer = false): Promise<void> {
+        const fullPath = await this.resolvePath(fileName)
+        if (revealInExplorer) {
+          await ipc.revealInExplorer(fullPath)
+        } else {
+          await ipc.openFileEntry(fullPath, false, false)
+        }
+      },
+    },
+    clipboard: {
+      async copyText(text: string): Promise<void> {
+        if (!hasPerm('clipboard')) {
+          throw new Error(`插件 ${opts.pluginId} 未声明 clipboard 权限`)
+        }
+        await ipc.copyTextToClipboard(text)
+      },
+      async copyFiles(paths: string[]): Promise<void> {
+        if (!hasPerm('clipboard')) {
+          throw new Error(`插件 ${opts.pluginId} 未声明 clipboard 权限`)
+        }
+        await ipc.copyFilesToClipboard(paths)
+      },
+      async copyImage(pngBase64: string, filePath?: string): Promise<void> {
+        if (!hasPerm('clipboard')) {
+          throw new Error(`插件 ${opts.pluginId} 未声明 clipboard 权限`)
+        }
+        await ipc.copyImageToClipboard(pngBase64, filePath)
+      },
+      async read(): Promise<ClipboardPayload> {
+        if (!hasPerm('clipboard')) {
+          throw new Error(`插件 ${opts.pluginId} 未声明 clipboard 权限`)
+        }
+        return ipc.readClipboardPayload()
+      },
+    },
+    drag: {
+      start(payload: PluginDragStartPayload) {
+        if (!hasPerm('drag')) {
+          throw new Error(`插件 ${opts.pluginId} 未声明 drag 权限`)
+        }
+        opts.startDrag(payload)
+      },
+      onExternalDrop(handler: (payload: RichDropPayload) => void | Promise<void>) {
+        if (!hasPerm('drag')) {
+          throw new Error(`插件 ${opts.pluginId} 未声明 drag 权限`)
+        }
+        return opts.registerExternalDrop(handler)
+      },
     },
     toast: {
-      show(message: string, tone: 'info' | 'success' | 'warning' | 'danger' = 'info') {
+      show(
+        message: string,
+        tone: 'info' | 'success' | 'warning' | 'danger' = 'info',
+        durationMs?: number,
+        action?: ToastAction,
+      ) {
         if (!hasPerm('toast')) return
-        opts.showToast(message, tone)
+        opts.showToast(message, tone, durationMs, action)
       },
     },
     getTheme: opts.getTheme,

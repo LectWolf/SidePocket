@@ -3,14 +3,18 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import type {
   AppStateSnapshot,
   BackupSummary,
+  BuiltinPluginBrief,
   CardInstance,
+  ClipboardPayload,
   DirectoryListing,
   DockSide,
   FileOpenMode,
   IngestSummary,
   InstalledPluginInfo,
   PluginBundle,
+  PluginVaultFileInfo,
   RecentEntry,
+  RichDropPayload,
   RunningWindowInfo,
   SearchableFile,
   SpaceTab,
@@ -162,6 +166,10 @@ export const ipc = {
   importPluginDialog: () => invoke<InstalledPluginInfo | null>('import_plugin_dialog'),
   uninstallPlugin: (pluginId: string) =>
     invoke<void>('uninstall_plugin', { pluginId }),
+  listMissingBuiltinPlugins: () =>
+    invoke<BuiltinPluginBrief[]>('list_missing_builtin_plugins'),
+  restoreBuiltinPlugins: (pluginId?: string) =>
+    invoke<string[]>('restore_builtin_plugins', { pluginId: pluginId ?? null }),
   openPluginsDir: () => invoke<void>('open_plugins_dir'),
   pluginStorageGet: (pluginId: string, key: string) =>
     invoke<unknown>('plugin_storage_get', { pluginId, key }),
@@ -175,6 +183,26 @@ export const ipc = {
     invoke<string>('plugin_vault_read_base64', { pluginId, fileName }),
   pluginVaultDelete: (pluginId: string, fileName: string) =>
     invoke<void>('plugin_vault_delete', { pluginId, fileName }),
+  pluginVaultImportFile: (pluginId: string, sourcePath: string) =>
+    invoke<PluginVaultFileInfo>('plugin_vault_import_file', { pluginId, sourcePath }),
+  pluginVaultFetchImageUrl: (pluginId: string, url: string, referer?: string) =>
+    invoke<PluginVaultFileInfo>('plugin_vault_fetch_image_url', {
+      pluginId,
+      url,
+      referer: referer ?? null,
+    }),
+  pluginVaultResolvePath: (pluginId: string, fileName: string) =>
+    invoke<string>('plugin_vault_resolve_path', { pluginId, fileName }),
+  copyTextToClipboard: (text: string) =>
+    invoke<void>('copy_text_to_clipboard', { text }),
+  copyFilesToClipboard: (paths: string[]) =>
+    invoke<void>('copy_files_to_clipboard', { paths }),
+  copyImageToClipboard: (pngBase64: string, filePath?: string) =>
+    invoke<void>('copy_image_to_clipboard', {
+      pngBase64,
+      filePath: filePath ?? null,
+    }),
+  readClipboardPayload: () => invoke<ClipboardPayload>('read_clipboard_payload'),
 
   onStateChanged: (handler: (snapshot: AppStateSnapshot) => void): Promise<UnlistenFn> =>
     listen<AppStateSnapshot>('app:state-changed', (event) => handler(event.payload)),
@@ -188,6 +216,8 @@ export const ipc = {
     listen<void>('plugins:changed', () => handler()),
   onHandleCloseMenu: (handler: () => void): Promise<UnlistenFn> =>
     listen<void>('handle:close-menu', () => handler()),
+  onDrawerRichDrop: (handler: (payload: RichDropPayload) => void): Promise<UnlistenFn> =>
+    listen<RichDropPayload>('drawer:rich-drop', (event) => handler(event.payload)),
 
   setUpdateChannel: (channel: UpdateChannel) =>
     invoke<void>('set_update_channel', { channel }),
@@ -212,6 +242,8 @@ export const ipc = {
   openPathInExplorer: (path: string) => invoke<void>('open_path_in_explorer', { path }),
   startExternalFileDrag: (paths: string[]) =>
     invoke<string>('start_external_file_drag', { paths }),
+  startExternalTextDrag: (text: string) =>
+    invoke<string>('start_external_text_drag', { text }),
   onUninstallProgress: (handler: (ev: UninstallProgressEvent) => void): Promise<UnlistenFn> =>
     listen<UninstallProgressEvent>('uninstall:progress', (event) => handler(event.payload)),
 }

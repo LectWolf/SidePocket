@@ -1,3 +1,5 @@
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -8,7 +10,9 @@ use tauri_plugin_dialog::DialogExt;
 use crate::autostart;
 use crate::hotkey;
 use crate::icons::IconCache;
-use crate::plugins::{self, InstalledPluginInfo, PluginBundle};
+use crate::plugins::{
+    self, BuiltinPluginBrief, InstalledPluginInfo, PluginBundle, PluginVaultFileInfo,
+};
 use crate::space::{ops, watcher::DirWatcherManager};
 use crate::state::{AppStateSnapshot, ManagedAppState};
 use crate::storage::engine::{
@@ -1457,4 +1461,149 @@ pub async fn start_external_file_drag(
     manager::set_drawer_interaction_locked(&app, false);
     let _ = app.emit("space:dir-changed", ());
     result
+}
+
+#[tauri::command]
+pub async fn start_external_text_drag(app: AppHandle, text: String) -> Result<String, String> {
+    let Some(drawer_win) = app.get_webview_window("drawer") else {
+        return Err("抽屉窗口未初始化".to_string());
+    };
+
+    manager::set_drawer_interaction_locked(&app, true);
+    let (tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
+    let win_for_ui = drawer_win.clone();
+    if let Err(err) = app.run_on_main_thread(move || {
+        let res = win32::start_external_text_drag(&win_for_ui, &text);
+        let _ = tx.send(res);
+    }) {
+        manager::set_drawer_interaction_locked(&app, false);
+        return Err(format!("调度原生文本拖放线程失败: {err}"));
+    }
+
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        rx.recv().map_err(|e| format!("等待原生文本拖放完成失败: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("原生文本拖放任务异常: {e}"))?;
+
+    manager::set_drawer_interaction_locked(&app, false);
+    result
+}
+
+#[tauri::command]
+pub fn list_missing_builtin_plugins(app: AppHandle) -> Vec<BuiltinPluginBrief> {
+    let state = app.state::<ManagedAppState>();
+    let guard = state.0.lock().expect("app state lock poisoned");
+    plugins::list_missing_builtin_plugins(&guard.storage.plugins_dir())
+}
+
+#[tauri::command]
+pub fn restore_builtin_plugins(
+    app: AppHandle,
+    plugin_id: Option<String>,
+) -> Result<Vec<String>, String> {
+    let restored = {
+        let state = app.state::<ManagedAppState>();
+        let mut guard = state.0.lock().expect("app state lock poisoned");
+        let plugins_dir = guard.storage.plugins_dir();
+        let list = plugins::restore_builtin_plugins(&plugins_dir, plugin_id.as_deref())?;
+        for id in &list {
+            guard.settings.disabled_plugins.retain(|d| d != id);
+            if !guard.settings.seeded_builtin_plugins.iter().any(|s| s == id) {
+                guard.settings.seeded_builtin_plugins.push(id.clone());
+            }
+        }
+        let s = guard.settings.clone();
+        let w = guard.workspace.clone();
+        guard.storage.save_settings(&s, &w)?;
+        list
+    };
+    manager::emit_state(&app);
+    let _ = app.emit("plugins:changed", ());
+    Ok(restored)
+}
+
+#[tauri::command]
+pub fn copy_text_to_clipboard(text: String) -> Result<(), String> {
+    win32::copy_text_to_clipboard(&text)
+}
+
+#[tauri::command]
+pub fn copy_files_to_clipboard(paths: Vec<String>) -> Result<(), String> {
+    win32::copy_files_to_clipboard(&paths)
+}
+
+#[tauri::command]
+pub fn copy_image_to_clipboard(png_base64: String, file_path: Option<String>) -> Result<(), String> {
+    let bytes = BASE64
+        .decode(png_base64.trim())
+        .map_err(|e| format!("解析 PNG Base64 失败: {e}"))?;
+    win32::copy_image_to_clipboard(&bytes, file_path.as_deref())
+}
+
+#[tauri::command]
+pub fn read_clipboard_payload() -> Result<win32::ClipboardPayload, String> {
+    win32::read_clipboard_payload()
+}
+
+#[tauri::command]
+pub fn plugin_vault_import_file(
+    app: AppHandle,
+    plugin_id: String,
+    source_path: String,
+) -> Result<PluginVaultFileInfo, String> {
+    let (plugins_dir, vault_path) = {
+        let state = app.state::<ManagedAppState>();
+        let guard = state.0.lock().expect("app state lock poisoned");
+        (
+            guard.storage.plugins_dir(),
+            guard.settings.vault_path.clone(),
+        )
+    };
+    plugins::plugin_vault_import_file(&plugins_dir, &vault_path, &plugin_id, &source_path)
+}
+
+#[tauri::command]
+pub async fn plugin_vault_fetch_image_url(
+    app: AppHandle,
+    plugin_id: String,
+    url: String,
+    referer: Option<String>,
+) -> Result<PluginVaultFileInfo, String> {
+    let (plugins_dir, vault_path) = {
+        let state = app.state::<ManagedAppState>();
+        let guard = state.0.lock().expect("app state lock poisoned");
+        (
+            guard.storage.plugins_dir(),
+            guard.settings.vault_path.clone(),
+        )
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        plugins::plugin_vault_fetch_image_url(
+            &plugins_dir,
+            &vault_path,
+            &plugin_id,
+            &url,
+            referer.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("后台抓取网页图片任务异常: {e}"))?
+}
+
+#[tauri::command]
+pub fn plugin_vault_resolve_path(
+    app: AppHandle,
+    plugin_id: String,
+    file_name: String,
+) -> Result<String, String> {
+    let (plugins_dir, vault_path) = {
+        let state = app.state::<ManagedAppState>();
+        let guard = state.0.lock().expect("app state lock poisoned");
+        (
+            guard.storage.plugins_dir(),
+            guard.settings.vault_path.clone(),
+        )
+    };
+    plugins::plugin_vault_resolve_path(&plugins_dir, &vault_path, &plugin_id, &file_name)
 }
