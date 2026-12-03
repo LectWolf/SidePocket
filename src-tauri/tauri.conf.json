@@ -24,7 +24,8 @@
         "resizable": false,
         "shadow": false,
         "visible": true,
-        "focus": false
+        "focus": false,
+        "dragDropEnabled": true
       },
       {
         "label": "drawer",
@@ -38,7 +39,8 @@
         "skipTaskbar": true,
         "resizable": false,
         "shadow": false,
-        "visible": false
+        "visible": false,
+        "dragDropEnabled": true
       },
       {
         "label": "settings",

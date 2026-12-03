@@ -87,6 +87,11 @@ const dockOptions: { value: DockSide; label: string }[] = [
   { value: 'right', label: '屏幕右侧' },
 ]
 
+const dropModeOptions = [
+  { value: 'move', label: '移入空间（按 Ctrl 复制）' },
+  { value: 'copy', label: '复制进空间' },
+]
+
 const monitorOptions = computed<SelectOption[]>(() => {
   const list: SelectOption[] = [
     {
@@ -310,6 +315,26 @@ async function handleImportBackup() {
     }
   } catch (err) {
     toast.show(String(err), 'danger')
+  }
+}
+
+async function handleChangeVaultPath() {
+  try {
+    const path = await ipc.setVaultPathDialog()
+    if (path) {
+      toast.show('Vault 托管空间根目录已更新', 'success')
+    }
+  } catch (err) {
+    toast.show(String(err), 'danger')
+  }
+}
+
+async function handleOpenVaultDir() {
+  if (!store.state.vaultPath) return
+  try {
+    await ipc.openFileEntry(store.state.vaultPath, false, false)
+  } catch {
+    toast.show('目录尚未创建，拖入任意文件后将自动生成')
   }
 }
 
@@ -679,15 +704,39 @@ onBeforeUnmount(() => {
 
             <div class="sp-glass-card divide-y divide-[var(--sp-card-border)] rounded-[var(--sp-radius-card)]">
               <div class="flex items-center justify-between gap-4 p-4">
-                <div class="min-w-0">
+                <div class="min-w-0 flex-1">
                   <div class="flex items-center gap-2 text-[13px] font-medium text-[var(--sp-text-primary)]">
                     <FolderCog class="h-4 w-4 text-[var(--sp-accent)]" />
                     <span>本地托管空间路径（Vault）</span>
                   </div>
                   <div class="mt-1 truncate text-xs text-[var(--sp-text-muted)]">
-                    {{ store.state.vaultPath }}（Phase 3 启用真实文件拖入归档）
+                    {{ store.state.vaultPath }}
                   </div>
                 </div>
+                <div class="flex shrink-0 items-center gap-2">
+                  <SpButton size="sm" variant="secondary" @click="handleOpenVaultDir">
+                    <span>打开</span>
+                  </SpButton>
+                  <SpButton size="sm" variant="secondary" @click="handleChangeVaultPath">
+                    <span>更改</span>
+                  </SpButton>
+                </div>
+              </div>
+
+              <div class="flex items-center justify-between gap-4 p-4">
+                <div>
+                  <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
+                    拖入文件默认行为
+                  </div>
+                  <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
+                    从程序安装目录拖入 .exe 时将始终自动创建 .lnk 快捷方式以防损坏原软件
+                  </div>
+                </div>
+                <SpSegmented
+                  :model-value="store.state.defaultCopyOnDrop ? 'copy' : 'move'"
+                  :options="dropModeOptions"
+                  @update:model-value="store.setDefaultCopyOnDrop($event === 'copy')"
+                />
               </div>
 
               <div class="flex items-center justify-between gap-4 p-4">

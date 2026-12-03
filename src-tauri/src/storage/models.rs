@@ -65,7 +65,10 @@ pub struct SettingsData {
     pub visibility_policy: VisibilityPolicy,
     pub excluded_processes: Vec<String>,
     pub global_shortcut: String,
+    #[serde(default)]
     pub launch_on_startup: bool,
+    #[serde(default)]
+    pub default_copy_on_drop: bool,
     pub vault_path: String,
 }
 
@@ -90,6 +93,7 @@ impl Default for SettingsData {
             excluded_processes: Vec::new(),
             global_shortcut: "Alt+Space".to_string(),
             launch_on_startup: false,
+            default_copy_on_drop: false,
             vault_path,
         }
     }
@@ -228,4 +232,77 @@ pub struct RecoveryReport {
     pub has_issues: bool,
     pub issues: Vec<RecoveryIssue>,
     pub available_backups: Vec<BackupSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecentEntry {
+    pub path: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub opened_at_ms: u64,
+    pub open_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecentData {
+    pub schema_version: u32,
+    pub items: Vec<RecentEntry>,
+}
+
+impl Default for RecentData {
+    fn default() -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            items: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileEntry {
+    pub name: String,
+    pub file_name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub extension: String,
+    pub size_bytes: u64,
+    pub modified_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectoryListing {
+    pub dir_path: String,
+    pub exists: bool,
+    pub entries: Vec<FileEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IngestItemResult {
+    pub source_path: String,
+    pub dest_path: Option<String>,
+    pub action: String,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IngestSummary {
+    pub results: Vec<IngestItemResult>,
+    pub conflicts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchableFile {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub card_id: String,
+    pub card_title: String,
+    pub space_id: String,
 }

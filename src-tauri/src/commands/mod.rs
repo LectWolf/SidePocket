@@ -1,13 +1,18 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_dialog::DialogExt;
 
 use crate::autostart;
 use crate::hotkey;
+use crate::icons::IconCache;
+use crate::space::{ops, watcher::DirWatcherManager};
 use crate::state::{AppStateSnapshot, ManagedAppState};
 use crate::storage::models::{
-    BackupSummary, CardInstance, DockSide, RecoveryReport, RunningWindowInfo, ThemeMode,
-    VisibilityPolicy,
+    BackupSummary, CardInstance, DirectoryListing, DockSide, IngestSummary, RecentEntry,
+    RecoveryReport, RunningWindowInfo, SearchableFile, ThemeMode, VisibilityPolicy,
 };
 use crate::windows::{manager, win32};
 
@@ -504,4 +509,256 @@ pub async fn import_backup_dialog(app: AppHandle) -> Result<Option<AppStateSnaps
     let _ = autostart::sync_autostart(&app, startup);
     manager::apply_restored_state(&app);
     Ok(Some(manager::get_snapshot(&app)))
+}
+
+// ---------- Phase 3: 真实空间、图标、目录监听、最近使用与搜索 ----------
+
+#[tauri::command]
+pub fn set_default_copy_on_drop(app: AppHandle, enabled: bool) {
+    {
+        let state = app.state::<ManagedAppState>();
+        let mut guard = state.0.lock().expect("app state lock poisoned");
+        guard.settings.default_copy_on_drop = enabled;
+        let s = guard.settings.clone();
+        let w = guard.workspace.clone();
+        let _ = guard.storage.save_settings(&s, &w);
+    }
+    manager::emit_state(&app);
+}
+
+#[tauri::command]
+pub async fn set_vault_path_dialog(app: AppHandle) -> Result<Option<String>, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.dialog().file().pick_folder(move |folder| {
+        let _ = tx.send(folder);
+    });
+    let picked = rx.recv().map_err(|e| e.to_string())?;
+    let Some(folder) = picked else {
+        return Ok(None);
+    };
+    let path = folder
+        .into_path()
+        .map_err(|e| format!("无效目录路径: {}", e))?;
+    let path_str = path.to_string_lossy().into_owned();
+    {
+        let state = app.state::<ManagedAppState>();
+        let mut guard = state.0.lock().expect("app state lock poisoned");
+        guard.settings.vault_path = path_str.clone();
+        let s = guard.settings.clone();
+        let w = guard.workspace.clone();
+        guard.storage.save_settings(&s, &w)?;
+    }
+    manager::emit_state(&app);
+    Ok(Some(path_str))
+}
+
+#[tauri::command]
+pub async fn pick_folder_dialog(app: AppHandle) -> Result<Option<String>, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.dialog().file().pick_folder(move |folder| {
+        let _ = tx.send(folder);
+    });
+    let picked = rx.recv().map_err(|e| e.to_string())?;
+    let Some(folder) = picked else {
+        return Ok(None);
+    };
+    let path = folder
+        .into_path()
+        .map_err(|e| format!("无效目录路径: {}", e))?;
+    Ok(Some(path.to_string_lossy().into_owned()))
+}
+
+#[tauri::command]
+pub fn list_card_entries(
+    app: AppHandle,
+    card_id: String,
+    sub_path: Option<String>,
+    sort_by: Option<String>,
+) -> Result<DirectoryListing, String> {
+    let (vault_path, card) = {
+        let state = app.state::<ManagedAppState>();
+        let guard = state.0.lock().expect("app state lock poisoned");
+        let card = guard
+            .workspace
+            .cards
+            .iter()
+            .find(|c| c.id == card_id)
+            .cloned()
+            .ok_or_else(|| "未找到指定卡片".to_string())?;
+        (guard.settings.vault_path.clone(), card)
+    };
+
+    let target_dir = ops::resolve_card_target_dir(&vault_path, &card, sub_path.as_deref())?;
+    let default_sort = if card.plugin_id == "core.folder-mirror" {
+        "modified"
+    } else {
+        "name"
+    };
+    Ok(ops::list_directory(
+        &target_dir,
+        sort_by.as_deref().unwrap_or(default_sort),
+    ))
+}
+
+#[tauri::command]
+pub fn sync_watched_dirs(app: AppHandle, dirs: Vec<String>) {
+    let watcher = app.state::<DirWatcherManager>();
+    let paths: Vec<PathBuf> = dirs.into_iter().map(|s| ops::expand_user_vars(&s)).collect();
+    watcher.sync_dirs(paths);
+}
+
+#[tauri::command]
+pub async fn get_file_icons(
+    app: AppHandle,
+    paths: Vec<String>,
+) -> Result<HashMap<String, String>, String> {
+    let cache = app.state::<Arc<IconCache>>().inner().clone();
+    tauri::async_runtime::spawn_blocking(move || cache.get_icons_batch(&paths))
+        .await
+        .map_err(|e| format!("图标提取任务失败: {}", e))
+}
+
+#[tauri::command]
+pub fn ingest_dropped_paths(
+    app: AppHandle,
+    card_id: String,
+    sub_path: Option<String>,
+    paths: Vec<String>,
+    copy_mode: Option<bool>,
+    conflict_policy: Option<String>,
+) -> Result<IngestSummary, String> {
+    let (vault_path, default_copy, card) = {
+        let state = app.state::<ManagedAppState>();
+        let guard = state.0.lock().expect("app state lock poisoned");
+        let card = guard
+            .workspace
+            .cards
+            .iter()
+            .find(|c| c.id == card_id)
+            .cloned()
+            .ok_or_else(|| "未找到目标卡片".to_string())?;
+        (
+            guard.settings.vault_path.clone(),
+            guard.settings.default_copy_on_drop,
+            card,
+        )
+    };
+
+    let target_dir = ops::resolve_card_target_dir(&vault_path, &card, sub_path.as_deref())?;
+    let use_copy = copy_mode.unwrap_or(default_copy);
+    let policy = conflict_policy.unwrap_or_else(|| "ask".to_string());
+    let summary = ops::ingest_dropped_paths(&target_dir, paths, use_copy, &policy);
+    let _ = app.emit("space:dir-changed", ());
+    Ok(summary)
+}
+
+#[tauri::command]
+pub fn open_file_entry(
+    app: AppHandle,
+    path: String,
+    as_admin: Option<bool>,
+    record_recent: Option<bool>,
+) -> Result<(), String> {
+    let p = Path::new(&path);
+    ops::open_path(p, as_admin.unwrap_or(false))?;
+
+    if record_recent.unwrap_or(true) {
+        let is_dir = p.is_dir();
+        let display = ops::display_name_for_path(p, is_dir);
+        let state = app.state::<ManagedAppState>();
+        let guard = state.0.lock().expect("app state lock poisoned");
+        let _ = guard.storage.record_recent(&path, &display, is_dir);
+        let _ = app.emit("app:recent-changed", ());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn reveal_in_explorer(path: String) -> Result<(), String> {
+    ops::reveal_in_explorer(Path::new(&path))
+}
+
+#[tauri::command]
+pub fn create_folder_in_card(
+    app: AppHandle,
+    card_id: String,
+    sub_path: Option<String>,
+    name: String,
+) -> Result<String, String> {
+    let (vault_path, card) = {
+        let state = app.state::<ManagedAppState>();
+        let guard = state.0.lock().expect("app state lock poisoned");
+        let card = guard
+            .workspace
+            .cards
+            .iter()
+            .find(|c| c.id == card_id)
+            .cloned()
+            .ok_or_else(|| "未找到卡片".to_string())?;
+        (guard.settings.vault_path.clone(), card)
+    };
+
+    let target_dir = ops::resolve_card_target_dir(&vault_path, &card, sub_path.as_deref())?;
+    let created = ops::create_subfolder(&target_dir, &name)?;
+    let _ = app.emit("space:dir-changed", ());
+    Ok(created)
+}
+
+#[tauri::command]
+pub fn rename_file_entry(app: AppHandle, path: String, new_name: String) -> Result<String, String> {
+    let renamed = ops::rename_entry(Path::new(&path), &new_name)?;
+    let _ = app.emit("space:dir-changed", ());
+    Ok(renamed)
+}
+
+#[tauri::command]
+pub fn trash_file_entry(app: AppHandle, path: String) -> Result<(), String> {
+    ops::trash_entry(Path::new(&path))?;
+    {
+        let state = app.state::<ManagedAppState>();
+        let guard = state.0.lock().expect("app state lock poisoned");
+        let _ = guard.storage.remove_recent(&path);
+    }
+    let _ = app.emit("space:dir-changed", ());
+    let _ = app.emit("app:recent-changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_recent_items(app: AppHandle) -> Vec<RecentEntry> {
+    let state = app.state::<ManagedAppState>();
+    let guard = state.0.lock().expect("app state lock poisoned");
+    guard.storage.load_recent().items
+}
+
+#[tauri::command]
+pub fn remove_recent_item(app: AppHandle, path: String) -> Result<(), String> {
+    {
+        let state = app.state::<ManagedAppState>();
+        let guard = state.0.lock().expect("app state lock poisoned");
+        guard.storage.remove_recent(&path)?;
+    }
+    let _ = app.emit("app:recent-changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub fn clear_recent_items(app: AppHandle) -> Result<(), String> {
+    {
+        let state = app.state::<ManagedAppState>();
+        let guard = state.0.lock().expect("app state lock poisoned");
+        guard.storage.clear_recent()?;
+    }
+    let _ = app.emit("app:recent-changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub fn list_searchable_files(app: AppHandle) -> Vec<SearchableFile> {
+    let (vault_path, workspace) = {
+        let state = app.state::<ManagedAppState>();
+        let guard = state.0.lock().expect("app state lock poisoned");
+        (guard.settings.vault_path.clone(), guard.workspace.clone())
+    };
+    ops::collect_searchable_files(&vault_path, &workspace)
 }

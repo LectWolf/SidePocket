@@ -7,12 +7,13 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::models::{
-    BackupBundle, BackupSummary, ManifestLock, RecoveryIssue, RecoveryReport, SettingsData,
-    WorkspaceData, SCHEMA_VERSION,
+    BackupBundle, BackupSummary, ManifestLock, RecentData, RecentEntry, RecoveryIssue,
+    RecoveryReport, SettingsData, WorkspaceData, SCHEMA_VERSION,
 };
 
 const MAX_ROLLING_BACKUPS: usize = 10;
 const AUTO_SNAPSHOT_THROTTLE_MS: u64 = 15_000;
+const MAX_RECENT_ITEMS: usize = 30;
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -87,6 +88,69 @@ impl StorageEngine {
 
     fn lock_path(&self) -> PathBuf {
         self.meta_dir().join("manifest.lock.json")
+    }
+
+    fn recent_path(&self) -> PathBuf {
+        self.meta_dir().join("recent.json")
+    }
+
+    pub fn load_recent(&self) -> RecentData {
+        let path = self.recent_path();
+        if !path.exists() {
+            return RecentData::default();
+        }
+        fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<RecentData>(&b).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn record_recent(
+        &self,
+        path_str: &str,
+        display_name: &str,
+        is_dir: bool,
+    ) -> Result<RecentData, String> {
+        let mut data = self.load_recent();
+        let now = now_ms();
+        let prev_count = data
+            .items
+            .iter()
+            .find(|item| item.path.eq_ignore_ascii_case(path_str))
+            .map(|item| item.open_count)
+            .unwrap_or(0);
+
+        data.items
+            .retain(|item| !item.path.eq_ignore_ascii_case(path_str));
+        data.items.insert(
+            0,
+            RecentEntry {
+                path: path_str.to_string(),
+                name: display_name.to_string(),
+                is_dir,
+                opened_at_ms: now,
+                open_count: prev_count + 1,
+            },
+        );
+        if data.items.len() > MAX_RECENT_ITEMS {
+            data.items.truncate(MAX_RECENT_ITEMS);
+        }
+        self.atomic_write_json(&self.recent_path(), &data)?;
+        Ok(data)
+    }
+
+    pub fn remove_recent(&self, path_str: &str) -> Result<RecentData, String> {
+        let mut data = self.load_recent();
+        data.items
+            .retain(|item| !item.path.eq_ignore_ascii_case(path_str));
+        self.atomic_write_json(&self.recent_path(), &data)?;
+        Ok(data)
+    }
+
+    pub fn clear_recent(&self) -> Result<RecentData, String> {
+        let data = RecentData::default();
+        self.atomic_write_json(&self.recent_path(), &data)?;
+        Ok(data)
     }
 
     fn ensure_dirs(&self) -> Result<(), String> {

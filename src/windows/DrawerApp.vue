@@ -1,9 +1,16 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { getCurrentWebview } from '@tauri-apps/api/webview'
 import {
+  AlertTriangle,
+  ArrowLeft,
   ChevronDown,
   Clock,
+  ExternalLink,
+  FileText,
   Folder,
+  FolderInput,
+  FolderOpen,
   FolderPlus,
   Mic,
   Pencil,
@@ -13,11 +20,14 @@ import {
   Puzzle,
   Search,
   Settings,
+  Shield,
   Sparkles,
   Timer,
   Trash2,
+  XCircle,
 } from 'lucide-vue-next'
 import SidePocketMark from '@/components/common/SidePocketMark.vue'
+import FileEntryList from '@/components/drawer/FileEntryList.vue'
 import SpButton from '@/components/ui/SpButton.vue'
 import SpContextMenu from '@/components/ui/SpContextMenu.vue'
 import SpIconButton from '@/components/ui/SpIconButton.vue'
@@ -26,9 +36,19 @@ import SpModal from '@/components/ui/SpModal.vue'
 import SpRecoveryModal from '@/components/ui/SpRecoveryModal.vue'
 import SpScrollArea from '@/components/ui/SpScrollArea.vue'
 import SpToastHost from '@/components/ui/SpToastHost.vue'
+import { useFileIcons } from '@/composables/useFileIcons'
 import { useToast } from '@/composables/useToast'
+import { ipc } from '@/services/ipc'
 import { useAppStore } from '@/stores/app'
-import type { CardInstance, ContextMenuItem } from '@/types/app'
+import type {
+  CardInstance,
+  ContextMenuItem,
+  DirectoryListing,
+  FileEntry,
+  IngestSummary,
+  RecentEntry,
+} from '@/types/app'
+import { matchPinyin } from '@/utils/search'
 
 interface AddablePlugin {
   pluginId: string
@@ -41,6 +61,7 @@ interface AddablePlugin {
 
 const store = useAppStore()
 const toast = useToast()
+const { ensureIcons, getIcon } = useFileIcons()
 
 const searchQuery = ref('')
 const searchInputRef = ref<InstanceType<typeof SpInput> | null>(null)
@@ -48,34 +69,51 @@ const pickerOpen = ref(false)
 const pickerEl = ref<HTMLElement | null>(null)
 const recoveryBusy = ref(false)
 
-// 在显示器边界内部播放 GPU 滑入/滑出动画，绝不溢出到相邻显示器
-const panelVisible = ref(false)
+// 真实目录缓存 & 子目录面包屑
+const listings = ref<Record<string, DirectoryListing>>({})
+const cardSubPaths = ref<Record<string, string>>({})
+const recentItems = ref<RecentEntry[]>([])
 
-watch(
-  () => store.state.drawerOpen,
-  (isOpen) => {
-    if (isOpen) {
-      panelVisible.value = false
-      window.requestAnimationFrame(() => {
-        window.requestAnimationFrame(() => {
-          panelVisible.value = true
-        })
-      })
-    } else {
-      panelVisible.value = false
-    }
-  },
-  { immediate: true },
-)
-
-const renameDialog = ref<{
+// 拖放状态
+const dragActive = ref(false)
+const dragTargetCardId = ref<string | null>(null)
+const ctrlHeld = ref(false)
+const conflictDialog = ref<{
   visible: boolean
   cardId: string
-  title: string
+  subPath?: string
+  paths: string[]
+  copyMode: boolean
+  conflicts: string[]
 }>({
   visible: false,
   cardId: '',
+  paths: [],
+  copyMode: false,
+  conflicts: [],
+})
+
+// 弹窗状态
+const renameDialog = ref<{
+  visible: boolean
+  mode: 'card' | 'file'
+  targetIdOrPath: string
+  title: string
+}>({
+  visible: false,
+  mode: 'card',
+  targetIdOrPath: '',
   title: '',
+})
+
+const newFolderDialog = ref<{
+  visible: boolean
+  cardId: string
+  name: string
+}>({
+  visible: false,
+  cardId: '',
+  name: '',
 })
 
 const deleteTarget = ref<CardInstance | null>(null)
@@ -91,6 +129,52 @@ const cardMenu = ref<{
   y: 0,
   cardId: null,
 })
+
+const fileMenu = ref<{
+  visible: boolean
+  x: number
+  y: number
+  entry: FileEntry | null
+  cardId: string | null
+}>({
+  visible: false,
+  x: 0,
+  y: 0,
+  entry: null,
+  cardId: null,
+})
+
+const recentMenu = ref<{
+  visible: boolean
+  x: number
+  y: number
+  item: RecentEntry | null
+}>({
+  visible: false,
+  x: 0,
+  y: 0,
+  item: null,
+})
+
+// 在显示器边界内做 GPU 滑入/滑出
+const panelVisible = ref(false)
+watch(
+  () => store.state.drawerOpen,
+  (isOpen) => {
+    if (isOpen) {
+      panelVisible.value = false
+      window.requestAnimationFrame(() => {
+        window.requestAnimationFrame(() => {
+          panelVisible.value = true
+        })
+      })
+      void refreshAllVisibleCards()
+    } else {
+      panelVisible.value = false
+    }
+  },
+  { immediate: true },
+)
 
 // 长按拖动排序状态
 const draggingCardId = ref<string | null>(null)
@@ -113,15 +197,19 @@ function setCardRef(cardId: string, el: unknown) {
 watch(
   [
     pickerOpen,
+    dragActive,
     () => cardMenu.value.visible,
+    () => fileMenu.value.visible,
+    () => recentMenu.value.visible,
     () => renameDialog.value.visible,
+    () => newFolderDialog.value.visible,
+    () => conflictDialog.value.visible,
     () => deleteTarget.value !== null,
     () => store.state.recovery.hasIssues,
     () => draggingCardId.value !== null,
   ],
   (flags) => {
-    const locked = flags.some(Boolean)
-    void store.setDrawerInteractionLocked(locked)
+    void store.setDrawerInteractionLocked(flags.some(Boolean))
   },
 )
 
@@ -137,7 +225,7 @@ const addablePlugins: AddablePlugin[] = [
   {
     pluginId: 'core.folder-mirror',
     name: '外部文件夹映射',
-    desc: '映射本机下载、桌面或项目目录，实时同步更新',
+    desc: '选择本机下载、桌面或项目目录，实时同步更新',
     defaultTitle: '目录映射',
     icon: Folder,
     available: true,
@@ -189,47 +277,306 @@ const activeSpaceCards = computed(() => {
   return ordered
 })
 
+function cardVisibleEntries(card: CardInstance): FileEntry[] {
+  const listing = listings.value[card.id]
+  if (!listing) return []
+  const q = searchQuery.value.trim()
+  if (!q) return listing.entries
+  if (matchPinyin(card.title, q)) return listing.entries
+  return listing.entries.filter((e) => matchPinyin(e.name, q))
+}
+
+const filteredRecentItems = computed(() => {
+  const q = searchQuery.value.trim()
+  const top = recentItems.value.slice(0, 8)
+  if (!q) return top
+  return recentItems.value.filter((item) => matchPinyin(item.name, q)).slice(0, 8)
+})
+
 const filteredCards = computed(() => {
-  const q = searchQuery.value.trim().toLowerCase()
+  const q = searchQuery.value.trim()
+  if (!q) return activeSpaceCards.value
   return activeSpaceCards.value.filter((c) => {
-    if (!q) return true
-    const badge = pluginBadgeMap[c.pluginId] ?? c.pluginId
-    return c.title.toLowerCase().includes(q) || badge.toLowerCase().includes(q)
+    if (matchPinyin(c.title, q)) return true
+    if (c.pluginId === 'core.recent') return filteredRecentItems.value.length > 0
+    return cardVisibleEntries(c).length > 0
   })
 })
 
-const cardMenuItems = computed<ContextMenuItem[]>(() => {
-  const card = activeSpaceCards.value.find((c) => c.id === cardMenu.value.cardId)
-  if (!card) return []
-  return [
-    { id: 'rename', label: '重命名卡片', icon: Pencil },
-    { id: 'div-1', label: '', divider: true },
-    {
-      id: 'delete',
-      label: '移除卡片',
-      icon: Trash2,
-      danger: true,
-    },
-  ]
-})
-
-function openCardContextMenu(e: MouseEvent, cardId: string) {
-  e.preventDefault()
-  cardMenu.value = {
-    visible: true,
-    x: e.clientX,
-    y: e.clientY,
-    cardId,
+async function refreshCardListing(card: CardInstance) {
+  if (card.pluginId !== 'core.pocket-group' && card.pluginId !== 'core.folder-mirror') {
+    return
+  }
+  try {
+    const subPath = cardSubPaths.value[card.id]
+    const listing = await ipc.listCardEntries(card.id, subPath)
+    listings.value = { ...listings.value, [card.id]: listing }
+    const paths = listing.entries.slice(0, 60).map((e) => e.path)
+    void ensureIcons(paths)
+  } catch {
+    // ignore missing folder errors
   }
 }
 
-function onCardMenuSelect(actionId: string) {
+async function refreshRecent() {
+  recentItems.value = await ipc.getRecentItems()
+  void ensureIcons(recentItems.value.slice(0, 12).map((i) => i.path))
+}
+
+async function refreshAllVisibleCards() {
+  const cards = activeSpaceCards.value
+  await Promise.all([
+    ...cards.map((c) => refreshCardListing(c)),
+    refreshRecent(),
+  ])
+  const watchDirs: string[] = []
+  for (const c of cards) {
+    const listing = listings.value[c.id]
+    if (listing?.exists && listing.dirPath) {
+      watchDirs.push(listing.dirPath)
+    }
+  }
+  void ipc.syncWatchedDirs(watchDirs)
+}
+
+watch(
+  () => [activeSpaceId.value, store.state.workspace.cards.length, store.state.vaultPath],
+  () => {
+    void refreshAllVisibleCards()
+  },
+)
+
+// 卡片右键菜单
+const cardMenuItems = computed<ContextMenuItem[]>(() => {
+  const card = activeSpaceCards.value.find((c) => c.id === cardMenu.value.cardId)
+  if (!card) return []
+  const items: ContextMenuItem[] = [
+    { id: 'rename', label: '重命名卡片', icon: Pencil },
+  ]
+  if (card.pluginId === 'core.pocket-group' || card.pluginId === 'core.folder-mirror') {
+    items.push({ id: 'new-folder', label: '新建子文件夹', icon: FolderPlus })
+    items.push({ id: 'open-dir', label: '在资源管理器中打开', icon: ExternalLink })
+  }
+  if (card.pluginId === 'core.folder-mirror') {
+    items.push({ id: 'change-dir', label: '更改映射目录', icon: FolderInput })
+  }
+  if (card.pluginId === 'core.recent') {
+    items.push({ id: 'clear-recent', label: '清空最近使用记录', icon: XCircle })
+  }
+  items.push({ id: 'div-1', label: '', divider: true })
+  items.push({ id: 'delete', label: '移除卡片', icon: Trash2, danger: true })
+  return items
+})
+
+// 文件右键菜单
+const fileMenuItems = computed<ContextMenuItem[]>(() => {
+  const entry = fileMenu.value.entry
+  if (!entry) return []
+  const isRunnable = ['exe', 'lnk', 'bat', 'cmd', 'ps1'].includes(entry.extension)
+  const items: ContextMenuItem[] = [
+    { id: 'open', label: entry.isDir ? '进入文件夹' : '打开', icon: FolderOpen },
+  ]
+  if (isRunnable) {
+    items.push({ id: 'open-admin', label: '以管理员身份运行', icon: Shield })
+  }
+  items.push(
+    { id: 'reveal', label: '打开所在位置', icon: ExternalLink },
+    { id: 'rename', label: '重命名', icon: Pencil },
+    { id: 'div-1', label: '', divider: true },
+    { id: 'trash', label: '移入回收站', icon: Trash2, danger: true },
+  )
+  return items
+})
+
+// 最近使用右键菜单
+const recentMenuItems: ContextMenuItem[] = [
+  { id: 'open', label: '打开', icon: FolderOpen },
+  { id: 'reveal', label: '打开所在位置', icon: ExternalLink },
+  { id: 'div-1', label: '', divider: true },
+  { id: 'remove', label: '从最近列表中移除', icon: Trash2, danger: true },
+]
+
+function openCardContextMenu(e: MouseEvent, cardId: string) {
+  e.preventDefault()
+  cardMenu.value = { visible: true, x: e.clientX, y: e.clientY, cardId }
+}
+
+function openFileContextMenu(entry: FileEntry, e: MouseEvent, cardId: string) {
+  e.preventDefault()
+  fileMenu.value = { visible: true, x: e.clientX, y: e.clientY, entry, cardId }
+}
+
+function openRecentContextMenu(item: RecentEntry, e: MouseEvent) {
+  e.preventDefault()
+  recentMenu.value = { visible: true, x: e.clientX, y: e.clientY, item }
+}
+
+async function onCardMenuSelect(actionId: string) {
   const card = activeSpaceCards.value.find((c) => c.id === cardMenu.value.cardId)
   if (!card) return
   if (actionId === 'rename') {
-    renameDialog.value = { visible: true, cardId: card.id, title: card.title }
+    renameDialog.value = {
+      visible: true,
+      mode: 'card',
+      targetIdOrPath: card.id,
+      title: card.title,
+    }
+  } else if (actionId === 'new-folder') {
+    newFolderDialog.value = { visible: true, cardId: card.id, name: '新建文件夹' }
+  } else if (actionId === 'open-dir') {
+    const dir = listings.value[card.id]?.dirPath
+    if (dir) await ipc.openFileEntry(dir, false, false)
+  } else if (actionId === 'change-dir') {
+    await changeMirrorDirectory(card)
+  } else if (actionId === 'clear-recent') {
+    await ipc.clearRecentItems()
+    toast.show('已清空最近使用记录')
   } else if (actionId === 'delete') {
     deleteTarget.value = card
+  }
+}
+
+async function onFileMenuSelect(actionId: string) {
+  const entry = fileMenu.value.entry
+  const cardId = fileMenu.value.cardId
+  if (!entry || !cardId) return
+
+  if (actionId === 'open') {
+    await handleOpenEntry(cardId, entry)
+  } else if (actionId === 'open-admin') {
+    try {
+      await ipc.openFileEntry(entry.path, true, true)
+    } catch (err) {
+      toast.show(String(err), 'danger')
+    }
+  } else if (actionId === 'reveal') {
+    await ipc.revealInExplorer(entry.path)
+  } else if (actionId === 'rename') {
+    renameDialog.value = {
+      visible: true,
+      mode: 'file',
+      targetIdOrPath: entry.path,
+      title: entry.fileName,
+    }
+  } else if (actionId === 'trash') {
+    try {
+      await ipc.trashFileEntry(entry.path)
+      toast.show(`已移入回收站：${entry.name}`)
+    } catch (err) {
+      toast.show(String(err), 'danger')
+    }
+  }
+}
+
+async function onRecentMenuSelect(actionId: string) {
+  const item = recentMenu.value.item
+  if (!item) return
+  if (actionId === 'open') {
+    await handleOpenRecent(item)
+  } else if (actionId === 'reveal') {
+    await ipc.revealInExplorer(item.path)
+  } else if (actionId === 'remove') {
+    await ipc.removeRecentItem(item.path)
+  }
+}
+
+async function handleOpenEntry(cardId: string, entry: FileEntry, event?: MouseEvent) {
+  if (entry.isDir) {
+    cardSubPaths.value = { ...cardSubPaths.value, [cardId]: entry.path }
+    const card = activeSpaceCards.value.find((c) => c.id === cardId)
+    if (card) await refreshCardListing(card)
+    return
+  }
+
+  try {
+    await ipc.openFileEntry(entry.path, false, true)
+    if (!event?.ctrlKey && !store.state.drawerPinned) {
+      void store.closeDrawer()
+    }
+  } catch (err) {
+    toast.show(String(err), 'danger')
+  }
+}
+
+async function handleOpenRecent(item: RecentEntry, event?: MouseEvent) {
+  try {
+    await ipc.openFileEntry(item.path, false, true)
+    if (!event?.ctrlKey && !store.state.drawerPinned) {
+      void store.closeDrawer()
+    }
+  } catch (err) {
+    toast.show(String(err), 'danger')
+  }
+}
+
+async function navigateUp(card: CardInstance) {
+  const cur = cardSubPaths.value[card.id]
+  const base = await ipc.listCardEntries(card.id)
+  if (!cur) return
+  const normCur = cur.replace(/[/\\]+$/, '')
+  const normBase = base.dirPath.replace(/[/\\]+$/, '')
+  if (normCur.toLowerCase() === normBase.toLowerCase()) {
+    const next = { ...cardSubPaths.value }
+    delete next[card.id]
+    cardSubPaths.value = next
+  } else {
+    const idx = Math.max(normCur.lastIndexOf('\\'), normCur.lastIndexOf('/'))
+    const parent = idx > 0 ? normCur.slice(0, idx) : ''
+    if (!parent || parent.toLowerCase() === normBase.toLowerCase()) {
+      const next = { ...cardSubPaths.value }
+      delete next[card.id]
+      cardSubPaths.value = next
+    } else {
+      cardSubPaths.value = { ...cardSubPaths.value, [card.id]: parent }
+    }
+  }
+  await refreshCardListing(card)
+}
+
+async function changeMirrorDirectory(card: CardInstance) {
+  const picked = await ipc.pickFolderDialog()
+  if (!picked) return
+  await store.updateCard(card.id, { config: { ...card.config, targetPath: picked } })
+  const next = { ...cardSubPaths.value }
+  delete next[card.id]
+  cardSubPaths.value = next
+  await refreshCardListing({ ...card, config: { ...card.config, targetPath: picked } })
+  toast.show('映射目录已更新', 'success')
+}
+
+async function submitNewFolder() {
+  const name = newFolderDialog.value.name.trim()
+  if (!name) {
+    toast.show('文件夹名称不能为空', 'warning')
+    return
+  }
+  try {
+    const cardId = newFolderDialog.value.cardId
+    await ipc.createFolderInCard(cardId, cardSubPaths.value[cardId], name)
+    newFolderDialog.value.visible = false
+    toast.show(`已创建文件夹「${name}」`, 'success')
+  } catch (err) {
+    toast.show(String(err), 'danger')
+  }
+}
+
+async function submitRename() {
+  const trimmed = renameDialog.value.title.trim()
+  if (!trimmed) {
+    toast.show('名称不能为空', 'warning')
+    return
+  }
+  try {
+    if (renameDialog.value.mode === 'card') {
+      await store.updateCard(renameDialog.value.targetIdOrPath, { title: trimmed })
+      toast.show('卡片已重命名')
+    } else {
+      await ipc.renameFileEntry(renameDialog.value.targetIdOrPath, trimmed)
+      toast.show('文件已重命名')
+    }
+    renameDialog.value.visible = false
+  } catch (err) {
+    toast.show(String(err), 'danger')
   }
 }
 
@@ -250,34 +597,77 @@ async function confirmDeleteCard() {
   }
 }
 
-async function submitRename() {
-  const trimmed = renameDialog.value.title.trim()
-  if (!trimmed) {
-    toast.show('卡片名称不能为空', 'warning')
-    return
-  }
-  await store.updateCard(renameDialog.value.cardId, { title: trimmed })
-  renameDialog.value.visible = false
-  toast.show('卡片已重命名')
-}
-
 async function handlePickPlugin(plugin: AddablePlugin) {
   if (!plugin.available) {
     toast.show(`${plugin.name}将在 Phase 4 插件引擎上线后开放`)
     return
   }
+  pickerOpen.value = false
+
+  if (plugin.pluginId === 'core.folder-mirror') {
+    const picked = await ipc.pickFolderDialog()
+    if (!picked) return
+    const folderName = picked.split(/[/\\]/).filter(Boolean).pop() || plugin.defaultTitle
+    await store.addCard(activeSpaceId.value, plugin.pluginId, folderName, { targetPath: picked })
+    toast.show(`已映射目录「${folderName}」`, 'success')
+    return
+  }
+
   const sameCount = activeSpaceCards.value.filter(
     (c) => c.pluginId === plugin.pluginId,
   ).length
   const title = sameCount > 0 ? `${plugin.defaultTitle} ${sameCount + 1}` : plugin.defaultTitle
   await store.addCard(activeSpaceId.value, plugin.pluginId, title, {})
-  pickerOpen.value = false
   toast.show(`已添加卡片「${title}」`, 'success')
 }
 
 async function toggleCardViewMode(card: CardInstance) {
   const next = card.viewMode === 'grid' ? 'list' : 'grid'
   await store.updateCard(card.id, { viewMode: next })
+}
+
+// 拖入文件归档与智能护栏反馈
+function reportIngestFeedback(summary: IngestSummary) {
+  const shortcuts = summary.results.filter((r) => r.action === 'shortcut').length
+  const moved = summary.results.filter((r) => r.action === 'moved').length
+  const copied = summary.results.filter((r) => r.action === 'copied').length
+  const errors = summary.results.filter((r) => r.action === 'error')
+
+  if (errors.length > 0 && shortcuts + moved + copied === 0) {
+    toast.show(errors[0].message || '部分文件归档失败', 'danger')
+    return
+  }
+  if (shortcuts > 0 && moved + copied === 0) {
+    toast.show(`已为 ${shortcuts} 个程序自动创建 .lnk 快捷方式以保护原安装目录`, 'success', 3200)
+    return
+  }
+  const parts: string[] = []
+  if (moved > 0) parts.push(`移入 ${moved} 项`)
+  if (copied > 0) parts.push(`复制 ${copied} 项`)
+  if (shortcuts > 0) parts.push(`创建快捷方式 ${shortcuts} 项`)
+  if (parts.length > 0) {
+    toast.show(parts.join(' · '), 'success')
+  }
+}
+
+async function resolveConflict(policy: 'rename' | 'overwrite' | 'skip') {
+  const { cardId, subPath, paths, copyMode } = conflictDialog.value
+  conflictDialog.value.visible = false
+  const summary = await ipc.ingestDroppedPaths(cardId, subPath, paths, copyMode, policy)
+  reportIngestFeedback(summary)
+}
+
+function hitTestDropCard(physX: number, physY: number): string | null {
+  const dpr = window.devicePixelRatio || 1
+  const el = document.elementFromPoint(physX / dpr, physY / dpr)
+  const cardEl = el?.closest('[data-card-drop-id]') as HTMLElement | null
+  if (cardEl?.dataset.cardDropId) {
+    return cardEl.dataset.cardDropId
+  }
+  const fallback = activeSpaceCards.value.find(
+    (c) => c.pluginId === 'core.pocket-group' || c.pluginId === 'core.folder-mirror',
+  )
+  return fallback?.id ?? null
 }
 
 // 长按或拖动卡片标题排序
@@ -373,6 +763,7 @@ function handleOutsidePicker(e: PointerEvent) {
 }
 
 function handleKeydown(e: KeyboardEvent) {
+  ctrlHeld.value = e.ctrlKey
   if (
     (e.ctrlKey && e.key.toLowerCase() === 'k') ||
     (e.key === '/' && document.activeElement?.tagName !== 'INPUT')
@@ -386,6 +777,14 @@ function handleKeydown(e: KeyboardEvent) {
       pickerOpen.value = false
       return
     }
+    if (conflictDialog.value.visible) {
+      conflictDialog.value.visible = false
+      return
+    }
+    if (newFolderDialog.value.visible) {
+      newFolderDialog.value.visible = false
+      return
+    }
     if (deleteTarget.value) {
       deleteTarget.value = null
       return
@@ -394,10 +793,14 @@ function handleKeydown(e: KeyboardEvent) {
       renameDialog.value.visible = false
       return
     }
-    if (!store.state.drawerPinned && !cardMenu.value.visible) {
+    if (!store.state.drawerPinned && !cardMenu.value.visible && !fileMenu.value.visible) {
       void store.closeDrawer()
     }
   }
+}
+
+function handleKeyup(e: KeyboardEvent) {
+  ctrlHeld.value = e.ctrlKey
 }
 
 async function handleRestoreBackup(backupId: string) {
@@ -422,21 +825,60 @@ async function handleDismissRecovery() {
   }
 }
 
-const samplePocketSlots = [
-  { name: '拖入软件/文档', hint: '自动提取高清图标' },
-  { name: '新建文件夹', hint: '本地 Vault 真实目录' },
-  { name: '.exe 智能护栏', hint: '自动创建 .lnk 快捷方式' },
-  { name: '支持右键管理', hint: '回收站安全删除' },
-]
+let unlistenDir: (() => void) | null = null
+let unlistenRecent: (() => void) | null = null
+let unlistenDrop: (() => void) | null = null
 
-const sampleMirrorItems = [
-  { name: '映射本机真实目录（如下载、桌面）', time: '实时监听 · Phase 3 接入' },
-  { name: '支持卡片内直接浏览子文件夹与打开', time: '双模式网格 / 列表' },
-]
+onMounted(async () => {
+  await store.init()
+  await refreshAllVisibleCards()
 
-onMounted(() => {
-  void store.init()
+  unlistenDir = await ipc.onDirChanged(() => {
+    void refreshAllVisibleCards()
+  })
+  unlistenRecent = await ipc.onRecentChanged(() => {
+    void refreshRecent()
+  })
+  unlistenDrop = await getCurrentWebview().onDragDropEvent(async (event) => {
+    const payload = event.payload
+    if (payload.type === 'enter' || payload.type === 'over') {
+      dragActive.value = true
+      dragTargetCardId.value = hitTestDropCard(payload.position.x, payload.position.y)
+    } else if (payload.type === 'leave') {
+      dragActive.value = false
+      dragTargetCardId.value = null
+    } else if (payload.type === 'drop') {
+      const targetId =
+        hitTestDropCard(payload.position.x, payload.position.y) ?? dragTargetCardId.value
+      dragActive.value = false
+      dragTargetCardId.value = null
+      if (!targetId || payload.paths.length === 0) return
+
+      const subPath = cardSubPaths.value[targetId]
+      const copyMode = store.state.defaultCopyOnDrop || ctrlHeld.value
+      const summary = await ipc.ingestDroppedPaths(
+        targetId,
+        subPath,
+        payload.paths,
+        copyMode,
+        'ask',
+      )
+      if (summary.conflicts.length > 0) {
+        conflictDialog.value = {
+          visible: true,
+          cardId: targetId,
+          subPath,
+          paths: payload.paths,
+          copyMode,
+          conflicts: summary.conflicts,
+        }
+      }
+      reportIngestFeedback(summary)
+    }
+  })
+
   window.addEventListener('keydown', handleKeydown)
+  window.addEventListener('keyup', handleKeyup)
   window.addEventListener('pointerdown', handleOutsidePicker)
   window.addEventListener('pointermove', onGlobalPointerMove)
   window.addEventListener('pointerup', onGlobalPointerUp)
@@ -445,7 +887,11 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   window.clearTimeout(dragArmTimer)
+  unlistenDir?.()
+  unlistenRecent?.()
+  unlistenDrop?.()
   window.removeEventListener('keydown', handleKeydown)
+  window.removeEventListener('keyup', handleKeyup)
   window.removeEventListener('pointerdown', handleOutsidePicker)
   window.removeEventListener('pointermove', onGlobalPointerMove)
   window.removeEventListener('pointerup', onGlobalPointerUp)
@@ -455,7 +901,6 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <!-- 严格在当前显示器工作区内裁剪的 GPU 滑出容器，绝不跨屏溢出 -->
   <div class="h-full w-full overflow-hidden">
     <aside
       class="flex h-full w-full flex-col overflow-hidden rounded-none border-y-0 transition-transform duration-140 ease-[cubic-bezier(0.16,1,0.3,1)]"
@@ -540,7 +985,7 @@ onBeforeUnmount(() => {
             >
               <div
                 v-if="pickerOpen"
-                class="sp-popover-surface absolute right-0 top-full z-40 mt-1.5 w-[264px] rounded-[var(--sp-radius-card)] p-1.5"
+                class="sp-popover-surface absolute right-0 top-full z-40 mt-1.5 w-[264px] space-y-1 rounded-[var(--sp-radius-card)] p-1.5"
               >
                 <div class="px-2 py-1 text-[10.5px] font-semibold text-[var(--sp-text-muted)]">
                   选择卡片插件
@@ -592,7 +1037,7 @@ onBeforeUnmount(() => {
         <SpInput
           ref="searchInputRef"
           v-model="searchQuery"
-          placeholder="搜索文件、应用或卡片..."
+          placeholder="搜索文件、拼音首字母或卡片..."
           shortcut-hint="Ctrl K"
         >
           <template #prefix>
@@ -601,22 +1046,42 @@ onBeforeUnmount(() => {
         </SpInput>
       </div>
 
-      <!-- 卡片列表区域（内卡片均为 12px 圆角，支持长按标题栏拖动排序） -->
+      <!-- 卡片列表区域 -->
       <SpScrollArea>
         <div class="space-y-2.5 px-3.5 pb-3.5">
           <section
             v-for="card in filteredCards"
             :key="card.id"
             :ref="(el) => setCardRef(card.id, el)"
-            class="sp-glass-card rounded-[var(--sp-radius-card)] p-3 transition-all duration-150"
-            :class="
+            :data-card-drop-id="
+              card.pluginId === 'core.pocket-group' || card.pluginId === 'core.folder-mirror'
+                ? card.id
+                : undefined
+            "
+            class="sp-glass-card relative rounded-[var(--sp-radius-card)] p-3 transition-all duration-150"
+            :class="[
               draggingCardId === card.id
                 ? 'scale-[1.015] border-[var(--sp-accent)] shadow-lg opacity-95'
-                : ''
-            "
+                : '',
+              dragActive && dragTargetCardId === card.id
+                ? 'border-[var(--sp-accent)] bg-[var(--sp-accent-soft)] ring-1 ring-[var(--sp-accent)]'
+                : '',
+            ]"
             @contextmenu="openCardContextMenu($event, card.id)"
           >
-            <!-- 卡片头部：短按折叠，长按拖动调整顺序 -->
+            <!-- 拖放悬浮指示徽标 -->
+            <div
+              v-if="dragActive && dragTargetCardId === card.id"
+              class="pointer-events-none mb-2 flex items-center justify-center rounded-md bg-[var(--sp-accent)] px-2 py-1 text-[11px] font-medium text-white"
+            >
+              {{
+                store.state.defaultCopyOnDrop || ctrlHeld
+                  ? '松手复制到此卡片目录'
+                  : '松手移入此卡片（.exe 自动建快捷方式）'
+              }}
+            </div>
+
+            <!-- 卡片头部 -->
             <div
               class="flex items-center justify-between gap-2 touch-none"
               :class="draggingCardId === card.id ? 'cursor-grabbing' : 'cursor-grab'"
@@ -637,9 +1102,9 @@ onBeforeUnmount(() => {
                 </span>
               </div>
 
-              <!-- 还原单按钮点击切换网格/列表视图 -->
               <div @pointerdown.stop>
                 <SpIconButton
+                  v-if="card.pluginId !== 'core.recent'"
                   size="sm"
                   :label="card.viewMode === 'grid' ? '切换为列表视图' : '切换为网格视图'"
                   @click="toggleCardViewMode(card)"
@@ -676,81 +1141,117 @@ onBeforeUnmount(() => {
 
             <!-- 卡片内容 -->
             <div v-if="!card.collapsed" class="mt-2.5">
-              <template v-if="card.pluginId === 'core.pocket-group'">
+              <!-- 托管空间 & 文件夹映射真实视图 -->
+              <template
+                v-if="
+                  card.pluginId === 'core.pocket-group' ||
+                  card.pluginId === 'core.folder-mirror'
+                "
+              >
+                <!-- 子目录面包屑导航 -->
                 <div
-                  v-if="card.viewMode === 'grid'"
-                  class="grid grid-cols-2 gap-1.5"
+                  v-if="cardSubPaths[card.id]"
+                  class="mb-2 flex items-center justify-between gap-2 rounded-[var(--sp-radius-control)] bg-[var(--sp-surface-subtle)] px-2 py-1"
                 >
-                  <div
-                    v-for="slot in samplePocketSlots"
-                    :key="slot.name"
-                    class="flex items-center gap-2 rounded-[var(--sp-radius-control)] border border-dashed border-[var(--sp-card-border)] bg-[var(--sp-surface-subtle)] px-2.5 py-2"
+                  <button
+                    type="button"
+                    class="flex items-center gap-1 text-[11px] font-medium text-[var(--sp-accent-text)] hover:underline cursor-pointer"
+                    @click="navigateUp(card)"
                   >
-                    <FolderPlus class="h-4 w-4 shrink-0 text-[var(--sp-accent-text)]" />
-                    <div class="min-w-0">
-                      <div class="truncate text-[11.5px] font-medium text-[var(--sp-text-primary)]">
-                        {{ slot.name }}
-                      </div>
-                      <div class="truncate text-[10px] text-[var(--sp-text-muted)]">
-                        {{ slot.hint }}
-                      </div>
-                    </div>
-                  </div>
+                    <ArrowLeft class="h-3 w-3" />
+                    <span>返回上级</span>
+                  </button>
+                  <span class="truncate text-[11px] text-[var(--sp-text-muted)]">
+                    {{ cardSubPaths[card.id]?.split(/[/\\]/).pop() }}
+                  </span>
                 </div>
-                <div v-else class="space-y-1">
-                  <div
-                    v-for="slot in samplePocketSlots"
-                    :key="slot.name"
-                    class="flex items-center justify-between rounded-[var(--sp-radius-control)] bg-[var(--sp-surface-subtle)] px-2.5 py-1.5"
-                  >
-                    <span class="truncate text-xs text-[var(--sp-text-primary)]">{{ slot.name }}</span>
-                    <span class="text-[10.5px] text-[var(--sp-text-muted)]">{{ slot.hint }}</span>
-                  </div>
+
+                <!-- 映射目录失效提示 -->
+                <div
+                  v-if="
+                    card.pluginId === 'core.folder-mirror' &&
+                    listings[card.id] &&
+                    !listings[card.id].exists
+                  "
+                  class="flex items-center justify-between gap-2 rounded-[var(--sp-radius-control)] bg-[var(--sp-danger-soft)] p-2.5 text-xs"
+                >
+                  <span class="flex items-center gap-1.5 text-[var(--sp-danger)]">
+                    <AlertTriangle class="h-3.5 w-3.5 shrink-0" />
+                    <span>映射目录不存在或已移动</span>
+                  </span>
+                  <SpButton size="sm" variant="secondary" @click="changeMirrorDirectory(card)">
+                    重新选择
+                  </SpButton>
+                </div>
+
+                <!-- 真实文件网格 / 列表 -->
+                <FileEntryList
+                  v-else-if="cardVisibleEntries(card).length > 0"
+                  :entries="cardVisibleEntries(card)"
+                  :view-mode="card.viewMode"
+                  :get-icon="getIcon"
+                  @open="(entry, ev) => handleOpenEntry(card.id, entry, ev)"
+                  @contextmenu="(entry, ev) => openFileContextMenu(entry, ev, card.id)"
+                />
+
+                <!-- 空状态引导拖入 -->
+                <div
+                  v-else
+                  class="flex flex-col items-center justify-center rounded-[var(--sp-radius-control)] border border-dashed border-[var(--sp-card-border)] bg-[var(--sp-surface-subtle)] py-4 text-center"
+                >
+                  <FolderPlus class="h-4 w-4 text-[var(--sp-text-muted)]" />
+                  <p class="mt-1 text-[11px] text-[var(--sp-text-muted)]">
+                    {{
+                      searchQuery
+                        ? '该卡片下无匹配文件'
+                        : '将桌面文件、快捷方式或文件夹拖入此处'
+                    }}
+                  </p>
                 </div>
               </template>
 
-              <template v-else-if="card.pluginId === 'core.folder-mirror'">
-                <div
-                  v-if="card.viewMode === 'grid'"
-                  class="grid grid-cols-2 gap-1.5"
-                >
-                  <div
-                    v-for="item in sampleMirrorItems"
-                    :key="item.name"
-                    class="flex flex-col gap-1 rounded-[var(--sp-radius-control)] bg-[var(--sp-surface-subtle)] p-2.5"
-                  >
-                    <Folder class="h-4 w-4 text-[var(--sp-accent)]" />
-                    <div class="truncate text-[11.5px] font-medium text-[var(--sp-text-primary)]">
-                      {{ item.name }}
-                    </div>
-                    <div class="truncate text-[10px] text-[var(--sp-text-muted)]">
-                      {{ item.time }}
-                    </div>
-                  </div>
-                </div>
-                <div v-else class="space-y-1.5">
-                  <div
-                    v-for="item in sampleMirrorItems"
-                    :key="item.name"
-                    class="flex items-center gap-2.5 rounded-[var(--sp-radius-control)] bg-[var(--sp-surface-subtle)] px-2.5 py-2"
-                  >
-                    <Folder class="h-4 w-4 shrink-0 text-[var(--sp-accent)]" />
-                    <div class="min-w-0 flex-1">
-                      <div class="truncate text-xs font-medium text-[var(--sp-text-primary)]">
-                        {{ item.name }}
-                      </div>
-                      <div class="truncate text-[10px] text-[var(--sp-text-muted)]">
-                        {{ item.time }}
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              </template>
-
+              <!-- 真实最近使用卡片 -->
               <template v-else-if="card.pluginId === 'core.recent'">
-                <div class="flex items-center gap-2.5 rounded-[var(--sp-radius-control)] bg-[var(--sp-surface-subtle)] px-2.5 py-2.5 text-xs text-[var(--sp-text-secondary)]">
+                <div v-if="filteredRecentItems.length > 0" class="space-y-1">
+                  <button
+                    v-for="item in filteredRecentItems"
+                    :key="item.path"
+                    type="button"
+                    class="flex w-full items-center justify-between gap-2.5 rounded-[var(--sp-radius-control)] px-2 py-1.5 text-left transition-colors hover:bg-[var(--sp-surface-subtle-hover)] cursor-pointer"
+                    @click="handleOpenRecent(item, $event)"
+                    @contextmenu.stop.prevent="openRecentContextMenu(item, $event)"
+                  >
+                    <div class="flex min-w-0 items-center gap-2">
+                      <img
+                        v-if="getIcon(item.path)"
+                        :src="getIcon(item.path)"
+                        alt=""
+                        class="h-4 w-4 shrink-0 object-contain"
+                        draggable="false"
+                      />
+                      <Folder
+                        v-else-if="item.isDir"
+                        class="h-4 w-4 shrink-0 text-[var(--sp-accent)]"
+                      />
+                      <FileText
+                        v-else
+                        class="h-4 w-4 shrink-0 text-[var(--sp-text-secondary)]"
+                      />
+                      <span class="truncate text-xs font-medium text-[var(--sp-text-primary)]">
+                        {{ item.name }}
+                      </span>
+                    </div>
+                    <span class="shrink-0 text-[10px] text-[var(--sp-text-muted)]">
+                      {{ item.openCount }} 次
+                    </span>
+                  </button>
+                </div>
+                <div
+                  v-else
+                  class="flex items-center gap-2.5 rounded-[var(--sp-radius-control)] bg-[var(--sp-surface-subtle)] px-2.5 py-2.5 text-xs text-[var(--sp-text-secondary)]"
+                >
                   <Clock class="h-4 w-4 shrink-0 text-[var(--sp-text-muted)]" />
-                  <span>暂无最近打开记录，启用文件托管后将自动记录</span>
+                  <span>打开过的应用和文档会自动出现在这里</span>
                 </div>
               </template>
             </div>
@@ -762,7 +1263,7 @@ onBeforeUnmount(() => {
           >
             <Sparkles class="h-5 w-5 text-[var(--sp-text-muted)]" />
             <p class="mt-2 text-xs text-[var(--sp-text-secondary)]">
-              {{ searchQuery ? '没有匹配的卡片' : '当前空间还没有卡片，点击上方「添加卡片」创建' }}
+              {{ searchQuery ? '没有匹配的卡片或文件' : '当前空间还没有卡片，点击上方「添加卡片」创建' }}
             </p>
           </div>
         </div>
@@ -772,12 +1273,13 @@ onBeforeUnmount(() => {
       <footer class="flex h-8 shrink-0 items-center justify-between border-t border-[var(--sp-card-border)] px-3.5 text-[11px] text-[var(--sp-text-muted)]">
         <span class="flex items-center gap-1.5">
           <Puzzle class="h-3 w-3" />
-          <span>长按标题拖动排序 · {{ store.state.globalShortcut }} 搜索</span>
+          <span>支持拖入归档 · {{ store.state.globalShortcut }} 搜文件</span>
         </span>
         <span>{{ store.state.dockSide === 'right' ? '右侧停靠' : '左侧停靠' }}</span>
       </footer>
     </aside>
 
+    <!-- 卡片右键菜单 -->
     <SpContextMenu
       :visible="cardMenu.visible"
       :x="cardMenu.x"
@@ -787,26 +1289,91 @@ onBeforeUnmount(() => {
       @select="onCardMenuSelect"
     />
 
+    <!-- 文件右键菜单 -->
+    <SpContextMenu
+      :visible="fileMenu.visible"
+      :x="fileMenu.x"
+      :y="fileMenu.y"
+      :items="fileMenuItems"
+      @close="fileMenu.visible = false"
+      @select="onFileMenuSelect"
+    />
+
+    <!-- 最近使用右键菜单 -->
+    <SpContextMenu
+      :visible="recentMenu.visible"
+      :x="recentMenu.x"
+      :y="recentMenu.y"
+      :items="recentMenuItems"
+      @close="recentMenu.visible = false"
+      @select="onRecentMenuSelect"
+    />
+
     <!-- 重命名弹窗 -->
     <SpModal
       :visible="renameDialog.visible"
-      title="重命名卡片"
+      :title="renameDialog.mode === 'card' ? '重命名卡片' : '重命名文件'"
       @close="renameDialog.visible = false"
     >
-      <SpInput v-model="renameDialog.title" placeholder="输入新的卡片标题..." />
+      <SpInput
+        v-model="renameDialog.title"
+        placeholder="输入新的名称..."
+        @keydown.enter="submitRename"
+      />
       <template #footer>
         <SpButton variant="ghost" @click="renameDialog.visible = false">取消</SpButton>
         <SpButton variant="primary" @click="submitRename">保存</SpButton>
       </template>
     </SpModal>
 
-    <!-- 红色移除二次确认弹窗（确认后附带 5 秒撤回 Toast） -->
+    <!-- 新建子文件夹弹窗 -->
+    <SpModal
+      :visible="newFolderDialog.visible"
+      title="新建子文件夹"
+      @close="newFolderDialog.visible = false"
+    >
+      <SpInput
+        v-model="newFolderDialog.name"
+        placeholder="输入文件夹名称..."
+        @keydown.enter="submitNewFolder"
+      />
+      <template #footer>
+        <SpButton variant="ghost" @click="newFolderDialog.visible = false">取消</SpButton>
+        <SpButton variant="primary" @click="submitNewFolder">创建</SpButton>
+      </template>
+    </SpModal>
+
+    <!-- 同名文件冲突处理弹窗 -->
+    <SpModal
+      :visible="conflictDialog.visible"
+      title="目标目录已存在同名文件"
+      :description="`发现 ${conflictDialog.conflicts.length} 个同名文件或快捷方式，请选择处理方式：`"
+      width-class="max-w-[420px]"
+      @close="conflictDialog.visible = false"
+    >
+      <div class="max-h-28 space-y-1 overflow-y-auto rounded-[var(--sp-radius-control)] bg-[var(--sp-surface-subtle)] p-2.5 text-xs text-[var(--sp-text-secondary)]">
+        <div v-for="c in conflictDialog.conflicts" :key="c" class="truncate">
+          {{ c.split(/[/\\]/).pop() }}
+        </div>
+      </div>
+      <template #footer>
+        <SpButton variant="ghost" @click="resolveConflict('skip')">跳过冲突</SpButton>
+        <SpButton variant="secondary" @click="resolveConflict('overwrite')">
+          覆盖（旧项进回收站）
+        </SpButton>
+        <SpButton variant="primary" @click="resolveConflict('rename')">
+          保留两者（自动编号）
+        </SpButton>
+      </template>
+    </SpModal>
+
+    <!-- 红色移除二次确认弹窗 -->
     <SpModal
       :visible="deleteTarget !== null"
       title="移除卡片？"
       :description="
         deleteTarget
-          ? `确定要移除「${deleteTarget.title}」吗？移除后可在 5 秒内通过底部提示撤回。`
+          ? `确定要移除「${deleteTarget.title}」吗？磁盘中的真实文件不会被删除，且可在 5 秒内撤回。`
           : ''
       "
       @close="deleteTarget = null"

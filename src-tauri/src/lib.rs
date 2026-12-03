@@ -1,11 +1,15 @@
 mod autostart;
 mod commands;
 mod hotkey;
+mod icons;
+mod space;
 mod state;
 mod storage;
 mod windows;
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use icons::IconCache;
+use space::watcher::DirWatcherManager;
 use state::{AppRuntimeState, ManagedAppState};
 use tauri::Manager;
 use tauri_plugin_autostart::MacosLauncher;
@@ -47,6 +51,9 @@ pub fn run() {
             }
 
             app.manage(ManagedAppState(Mutex::new(initial_state)));
+            app.manage(Arc::new(IconCache::default_root()));
+            app.manage(DirWatcherManager::start(app.handle().clone()));
+
             windows::manager::init_windows(app.handle());
             windows::visibility::start_visibility_watcher(app.handle().clone());
             Ok(())
@@ -88,6 +95,22 @@ pub fn run() {
             commands::dismiss_recovery,
             commands::export_backup_dialog,
             commands::import_backup_dialog,
+            commands::set_default_copy_on_drop,
+            commands::set_vault_path_dialog,
+            commands::pick_folder_dialog,
+            commands::list_card_entries,
+            commands::sync_watched_dirs,
+            commands::get_file_icons,
+            commands::ingest_dropped_paths,
+            commands::open_file_entry,
+            commands::reveal_in_explorer,
+            commands::create_folder_in_card,
+            commands::rename_file_entry,
+            commands::trash_file_entry,
+            commands::get_recent_items,
+            commands::remove_recent_item,
+            commands::clear_recent_items,
+            commands::list_searchable_files,
         ])
         .run(tauri::generate_context!())
         .expect("error while running SidePocket");

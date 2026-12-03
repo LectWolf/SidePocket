@@ -4,8 +4,12 @@ import type {
   AppStateSnapshot,
   BackupSummary,
   CardInstance,
+  DirectoryListing,
   DockSide,
+  IngestSummary,
+  RecentEntry,
   RunningWindowInfo,
+  SearchableFile,
   ThemeMode,
   VisibilityPolicy,
 } from '@/types/app'
@@ -77,8 +81,49 @@ export const ipc = {
   exportBackupDialog: () => invoke<string | null>('export_backup_dialog'),
   importBackupDialog: () => invoke<AppStateSnapshot | null>('import_backup_dialog'),
 
+  // Phase 3: 真实空间、图标、目录监听、最近使用与搜索
+  setDefaultCopyOnDrop: (enabled: boolean) =>
+    invoke<void>('set_default_copy_on_drop', { enabled }),
+  setVaultPathDialog: () => invoke<string | null>('set_vault_path_dialog'),
+  pickFolderDialog: () => invoke<string | null>('pick_folder_dialog'),
+  listCardEntries: (cardId: string, subPath?: string, sortBy?: string) =>
+    invoke<DirectoryListing>('list_card_entries', { cardId, subPath, sortBy }),
+  syncWatchedDirs: (dirs: string[]) => invoke<void>('sync_watched_dirs', { dirs }),
+  getFileIcons: (paths: string[]) =>
+    invoke<Record<string, string>>('get_file_icons', { paths }),
+  ingestDroppedPaths: (
+    cardId: string,
+    subPath: string | undefined,
+    paths: string[],
+    copyMode?: boolean,
+    conflictPolicy?: 'ask' | 'rename' | 'overwrite' | 'skip',
+  ) =>
+    invoke<IngestSummary>('ingest_dropped_paths', {
+      cardId,
+      subPath,
+      paths,
+      copyMode,
+      conflictPolicy,
+    }),
+  openFileEntry: (path: string, asAdmin = false, recordRecent = true) =>
+    invoke<void>('open_file_entry', { path, asAdmin, recordRecent }),
+  revealInExplorer: (path: string) => invoke<void>('reveal_in_explorer', { path }),
+  createFolderInCard: (cardId: string, subPath: string | undefined, name: string) =>
+    invoke<string>('create_folder_in_card', { cardId, subPath, name }),
+  renameFileEntry: (path: string, newName: string) =>
+    invoke<string>('rename_file_entry', { path, newName }),
+  trashFileEntry: (path: string) => invoke<void>('trash_file_entry', { path }),
+  getRecentItems: () => invoke<RecentEntry[]>('get_recent_items'),
+  removeRecentItem: (path: string) => invoke<void>('remove_recent_item', { path }),
+  clearRecentItems: () => invoke<void>('clear_recent_items'),
+  listSearchableFiles: () => invoke<SearchableFile[]>('list_searchable_files'),
+
   onStateChanged: (handler: (snapshot: AppStateSnapshot) => void): Promise<UnlistenFn> =>
     listen<AppStateSnapshot>('app:state-changed', (event) => handler(event.payload)),
   onLauncherOpened: (handler: () => void): Promise<UnlistenFn> =>
     listen<void>('launcher:opened', () => handler()),
+  onDirChanged: (handler: () => void): Promise<UnlistenFn> =>
+    listen<void>('space:dir-changed', () => handler()),
+  onRecentChanged: (handler: () => void): Promise<UnlistenFn> =>
+    listen<void>('app:recent-changed', () => handler()),
 }

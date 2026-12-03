@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { ArrowLeftRight, FolderOpen, Power, Search, Settings } from 'lucide-vue-next'
 import SidePocketMark from '@/components/common/SidePocketMark.vue'
 import SpContextMenu from '@/components/ui/SpContextMenu.vue'
@@ -107,12 +108,20 @@ function onMenuSelect(id: string) {
   else if (id === 'exit') void store.exitApp()
 }
 
-onMounted(() => {
+let unlistenDrop: (() => void) | null = null
+
+onMounted(async () => {
   void store.init()
+  unlistenDrop = await getCurrentWebview().onDragDropEvent((event) => {
+    if (event.payload.type === 'enter' || event.payload.type === 'over') {
+      void store.openDrawer(true)
+    }
+  })
 })
 
 onBeforeUnmount(() => {
   window.clearTimeout(hoverOpenTimer)
+  unlistenDrop?.()
   store.dispose()
 })
 </script>

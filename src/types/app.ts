@@ -59,6 +59,51 @@ export interface RecoveryReport {
   availableBackups: BackupSummary[]
 }
 
+export interface FileEntry {
+  name: string
+  fileName: string
+  path: string
+  isDir: boolean
+  extension: string
+  sizeBytes: number
+  modifiedMs: number
+}
+
+export interface DirectoryListing {
+  dirPath: string
+  exists: boolean
+  entries: FileEntry[]
+}
+
+export interface IngestItemResult {
+  sourcePath: string
+  destPath: string | null
+  action: 'moved' | 'copied' | 'shortcut' | 'conflict' | 'skipped' | 'error'
+  message: string | null
+}
+
+export interface IngestSummary {
+  results: IngestItemResult[]
+  conflicts: string[]
+}
+
+export interface RecentEntry {
+  path: string
+  name: string
+  isDir: boolean
+  openedAtMs: number
+  openCount: number
+}
+
+export interface SearchableFile {
+  name: string
+  path: string
+  isDir: boolean
+  cardId: string
+  cardTitle: string
+  spaceId: string
+}
+
 export interface AppStateSnapshot {
   dockSide: DockSide
   dockMonitor: string | null
@@ -76,6 +121,7 @@ export interface AppStateSnapshot {
   globalShortcut: string
   shortcutError: string | null
   launchOnStartup: boolean
+  defaultCopyOnDrop: boolean
   vaultPath: string
   handleSuppressed: boolean
   workspace: WorkspaceData

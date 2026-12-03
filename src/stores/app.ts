@@ -26,6 +26,7 @@ const DEFAULT_SNAPSHOT: AppStateSnapshot = {
   globalShortcut: 'Alt+Space',
   shortcutError: null,
   launchOnStartup: false,
+  defaultCopyOnDrop: false,
   vaultPath: '',
   handleSuppressed: false,
   workspace: {
@@ -90,6 +91,7 @@ export const useAppStore = defineStore('app', () => {
   const setExcludedProcesses = (processes: string[]) => ipc.setExcludedProcesses(processes)
   const setGlobalShortcut = (shortcut: string) => ipc.setGlobalShortcut(shortcut)
   const setLaunchOnStartup = (enabled: boolean) => ipc.setLaunchOnStartup(enabled)
+  const setDefaultCopyOnDrop = (enabled: boolean) => ipc.setDefaultCopyOnDrop(enabled)
   const setThemeMode = (mode: ThemeMode) => ipc.setThemeMode(mode)
   const openSettings = () => ipc.openSettings()
   const exitApp = () => ipc.exitApp()
@@ -143,6 +145,7 @@ export const useAppStore = defineStore('app', () => {
     setExcludedProcesses,
     setGlobalShortcut,
     setLaunchOnStartup,
+    setDefaultCopyOnDrop,
     setThemeMode,
     openSettings,
     exitApp,

@@ -4,8 +4,8 @@ import {
   Archive,
   Clock,
   CornerDownLeft,
+  FileText,
   Folder,
-  FolderOpen,
   LayoutGrid,
   Moon,
   PanelRightOpen,
@@ -16,24 +16,34 @@ import {
 import SidePocketMark from '@/components/common/SidePocketMark.vue'
 import SpIconButton from '@/components/ui/SpIconButton.vue'
 import SpScrollArea from '@/components/ui/SpScrollArea.vue'
+import { useFileIcons } from '@/composables/useFileIcons'
 import { ipc } from '@/services/ipc'
 import { useAppStore } from '@/stores/app'
+import type { RecentEntry, SearchableFile } from '@/types/app'
+import { matchPinyin } from '@/utils/search'
 
 interface LauncherEntry {
   id: string
-  group: 'recent' | 'card' | 'action'
+  group: 'recent' | 'file' | 'card' | 'action'
   title: string
   subtitle: string
   badge: string
+  filePath?: string
+  isDir?: boolean
   icon: unknown
   run: () => Promise<void> | void
 }
 
 const store = useAppStore()
+const { ensureIcons, getIcon } = useFileIcons()
+
 const query = ref('')
 const activeIndex = ref(0)
 const inputEl = ref<HTMLInputElement | null>(null)
+const recentItems = ref<RecentEntry[]>([])
+const searchableFiles = ref<SearchableFile[]>([])
 let unlistenOpened: (() => void) | null = null
+let unlistenRecent: (() => void) | null = null
 
 const spaceNameMap = computed(() => {
   const m = new Map<string, string>()
@@ -49,34 +59,56 @@ const cardPluginLabel: Record<string, string> = {
   'core.recent': '最近使用',
 }
 
-const recentEntries = computed<LauncherEntry[]>(() => [
-  {
-    id: 'recent-downloads',
+async function refreshData() {
+  const [recents, files] = await Promise.all([
+    ipc.getRecentItems(),
+    ipc.listSearchableFiles(),
+  ])
+  recentItems.value = recents
+  searchableFiles.value = files
+  const iconPaths = [
+    ...recents.slice(0, 12).map((r) => r.path),
+    ...files.slice(0, 40).map((f) => f.path),
+  ]
+  void ensureIcons(iconPaths)
+}
+
+const recentEntries = computed<LauncherEntry[]>(() =>
+  recentItems.value.slice(0, 8).map((item) => ({
+    id: `recent-${item.path}`,
     group: 'recent',
-    title: '下载文件夹',
-    subtitle: '前往侧栏「常用空间」浏览下载内容（Phase 3 接入最近打开记录）',
-    badge: '最近',
-    icon: FolderOpen,
+    title: item.name,
+    subtitle: item.path,
+    badge: `${item.openCount}次`,
+    filePath: item.path,
+    isDir: item.isDir,
+    icon: item.isDir ? Folder : Clock,
     run: async () => {
-      await store.setActiveSpace('common')
       await store.closeLauncher()
-      await store.openDrawer(false)
+      await ipc.openFileEntry(item.path, false, true)
     },
-  },
-  {
-    id: 'recent-quick-apps',
-    group: 'recent',
-    title: '常用软件与工具',
-    subtitle: '打开托管收纳分组',
-    badge: '最近',
-    icon: Clock,
-    run: async () => {
-      await store.setActiveSpace('common')
-      await store.closeLauncher()
-      await store.openDrawer(false)
-    },
-  },
-])
+  })),
+)
+
+const fileEntries = computed<LauncherEntry[]>(() => {
+  const recentPathSet = new Set(recentItems.value.map((r) => r.path.toLowerCase()))
+  return searchableFiles.value
+    .filter((f) => !recentPathSet.has(f.path.toLowerCase()))
+    .map((f) => ({
+      id: `file-${f.path}`,
+      group: 'file',
+      title: f.name,
+      subtitle: `${f.cardTitle} · ${f.path}`,
+      badge: f.isDir ? '目录' : '文件',
+      filePath: f.path,
+      isDir: f.isDir,
+      icon: f.isDir ? Folder : FileText,
+      run: async () => {
+        await store.closeLauncher()
+        await ipc.openFileEntry(f.path, false, true)
+      },
+    }))
+})
 
 const cardEntries = computed<LauncherEntry[]>(() =>
   store.state.workspace.cards.map((card) => ({
@@ -145,27 +177,41 @@ const quickActionEntries = computed<LauncherEntry[]>(() => [
 ])
 
 const visibleEntries = computed(() => {
-  const q = query.value.trim().toLowerCase()
+  const q = query.value.trim()
+  if (!q) {
+    // 空输入优先展示：最近使用 + 空间卡片直达 + 快捷指令
+    return [
+      ...recentEntries.value,
+      ...cardEntries.value,
+      ...quickActionEntries.value,
+    ]
+  }
+
   const all = [
     ...recentEntries.value,
+    ...fileEntries.value,
     ...cardEntries.value,
     ...quickActionEntries.value,
   ]
-  if (!q) {
-    return all
-  }
-  return all.filter(
-    (item) =>
-      item.title.toLowerCase().includes(q) ||
-      item.subtitle.toLowerCase().includes(q) ||
-      item.badge.toLowerCase().includes(q),
-  )
+  return all
+    .filter(
+      (item) =>
+        matchPinyin(item.title, q) ||
+        matchPinyin(item.subtitle, q) ||
+        matchPinyin(item.badge, q),
+    )
+    .slice(0, 24)
 })
 
 const groupedSections = computed(() => {
-  const sections: { key: string; title: string; items: { entry: LauncherEntry; flatIndex: number }[] }[] = []
+  const sections: {
+    key: string
+    title: string
+    items: { entry: LauncherEntry; flatIndex: number }[]
+  }[] = []
   const defs: { key: LauncherEntry['group']; title: string }[] = [
     { key: 'recent', title: '最近使用' },
+    { key: 'file', title: '空间文件与目录' },
     { key: 'card', title: '空间卡片直达' },
     { key: 'action', title: '快捷指令' },
   ]
@@ -187,11 +233,19 @@ watch(visibleEntries, (list) => {
   if (activeIndex.value >= list.length) {
     activeIndex.value = Math.max(0, list.length - 1)
   }
+  const pathsToLoad = list
+    .map((e) => e.filePath)
+    .filter((p): p is string => Boolean(p))
+    .slice(0, 20)
+  if (pathsToLoad.length > 0) {
+    void ensureIcons(pathsToLoad)
+  }
 })
 
 function focusSearch() {
   query.value = ''
   activeIndex.value = 0
+  void refreshData()
   void nextTick(() => {
     inputEl.value?.focus()
   })
@@ -231,12 +285,16 @@ onMounted(async () => {
   unlistenOpened = await ipc.onLauncherOpened(() => {
     focusSearch()
   })
+  unlistenRecent = await ipc.onRecentChanged(() => {
+    void refreshData()
+  })
   window.addEventListener('keydown', handleKeydown)
   focusSearch()
 })
 
 onBeforeUnmount(() => {
   unlistenOpened?.()
+  unlistenRecent?.()
   window.removeEventListener('keydown', handleKeydown)
   store.dispose()
 })
@@ -251,7 +309,7 @@ onBeforeUnmount(() => {
         ref="inputEl"
         v-model="query"
         type="text"
-        placeholder="搜索最近使用、空间卡片或输入指令..."
+        placeholder="搜索文件、拼音首字母、最近使用或指令..."
         class="w-full min-w-0 bg-transparent text-[15px] font-normal text-[var(--sp-text-primary)] outline-none select-text"
       />
       <div class="flex shrink-0 items-center gap-1">
@@ -264,7 +322,7 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
-    <!-- 下方最近使用 + 空间直达 + 快捷指令列表 -->
+    <!-- 下方最近使用 + 空间文件 + 空间卡片 + 快捷指令列表 -->
     <SpScrollArea>
       <div class="space-y-3 p-3">
         <div v-for="sec in groupedSections" :key="sec.key" class="space-y-1">
@@ -288,12 +346,21 @@ onBeforeUnmount(() => {
               <span
                 class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg"
                 :class="
-                  flatIndex === activeIndex
-                    ? 'bg-[var(--sp-accent)] text-white'
-                    : 'bg-[var(--sp-surface-subtle)] text-[var(--sp-accent-text)]'
+                  entry.filePath && getIcon(entry.filePath)
+                    ? 'bg-transparent'
+                    : flatIndex === activeIndex
+                      ? 'bg-[var(--sp-accent)] text-white'
+                      : 'bg-[var(--sp-surface-subtle)] text-[var(--sp-accent-text)]'
                 "
               >
-                <component :is="entry.icon" class="h-3.5 w-3.5" />
+                <img
+                  v-if="entry.filePath && getIcon(entry.filePath)"
+                  :src="getIcon(entry.filePath)"
+                  alt=""
+                  class="h-6 w-6 object-contain"
+                  draggable="false"
+                />
+                <component :is="entry.icon" v-else class="h-3.5 w-3.5" />
               </span>
               <div class="min-w-0">
                 <div class="truncate text-[13px] font-medium text-[var(--sp-text-primary)]">
@@ -333,7 +400,7 @@ onBeforeUnmount(() => {
     <footer class="flex h-8 shrink-0 items-center justify-between border-t border-[var(--sp-card-border)] px-4 text-[11px] text-[var(--sp-text-muted)]">
       <div class="flex items-center gap-2">
         <SidePocketMark :size="14" />
-        <span>SidePocket 快捷搜索</span>
+        <span>SidePocket 快捷搜索 · 支持拼音首字母</span>
       </div>
       <span>↑↓ 选择 · ↵ 打开 · Esc 关闭</span>
     </footer>

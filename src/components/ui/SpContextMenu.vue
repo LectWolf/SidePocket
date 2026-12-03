@@ -72,7 +72,7 @@ onBeforeUnmount(() => {
         ref="menuEl"
         role="menu"
         :style="positionStyle"
-        class="sp-popover-surface fixed z-[100] min-w-[168px] rounded-[10px] p-1"
+        class="sp-popover-surface fixed z-[100] min-w-[168px] space-y-0.5 rounded-[10px] p-1.5"
       >
         <template v-for="item in items" :key="item.id">
           <div

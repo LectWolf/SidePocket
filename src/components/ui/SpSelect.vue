@@ -81,7 +81,7 @@ onBeforeUnmount(() => {
       <div
         v-if="open"
         role="listbox"
-        class="sp-popover-surface absolute right-0 top-full z-50 mt-1.5 w-64 rounded-[10px] p-1"
+        class="sp-popover-surface absolute right-0 top-full z-50 mt-1.5 w-64 space-y-1 rounded-[10px] p-1.5"
       >
         <button
           v-for="opt in props.options"
