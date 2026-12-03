@@ -1,14 +1,26 @@
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager};
 
 use crate::state::ManagedAppState;
 use crate::storage::models::VisibilityPolicy;
 use crate::windows::{manager, win32};
+use crate::windows::win32::MonitorInfo;
+
+const MOUSE_LEAVE_GRACE_MS: u128 = 380;
+const MOUSE_LEAVE_CLOSE_DELAY_MS: u64 = 260;
+
+fn now_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
 
 pub fn compute_should_suppress(
     policy: VisibilityPolicy,
     excluded_processes: &[String],
+    target_monitor: &MonitorInfo,
 ) -> bool {
     if policy == VisibilityPolicy::Hidden {
         return true;
@@ -28,49 +40,100 @@ pub fn compute_should_suppress(
     }
 
     match policy {
-        VisibilityPolicy::NonFullscreen => win32::is_fullscreen_active(),
+        VisibilityPolicy::NonFullscreen => win32::is_fullscreen_active(target_monitor),
         VisibilityPolicy::DesktopOnly => !win32::is_desktop_foreground(),
         VisibilityPolicy::Hidden => true,
     }
 }
 
 pub fn start_visibility_watcher(app: AppHandle) {
-    thread::spawn(move || loop {
-        thread::sleep(Duration::from_millis(250));
+    thread::spawn(move || {
+        let mut outside_since: Option<Instant> = None;
 
-        let (policy, excluded, prev_suppressed, drawer_open) = {
-            let state = app.state::<ManagedAppState>();
-            let guard = state.0.lock().expect("app state lock poisoned");
-            (
-                guard.settings.visibility_policy,
-                guard.settings.excluded_processes.clone(),
-                guard.handle_suppressed,
-                guard.drawer_open,
-            )
-        };
+        loop {
+            let (
+                policy,
+                dock_monitor,
+                excluded,
+                prev_suppressed,
+                drawer_open,
+                drawer_pinned,
+                interaction_locked,
+                pointer_entered,
+                last_open_ms,
+            ) = {
+                let state = app.state::<ManagedAppState>();
+                let guard = state.0.lock().expect("app state lock poisoned");
+                (
+                    guard.settings.visibility_policy,
+                    guard.settings.dock_monitor.clone(),
+                    guard.settings.excluded_processes.clone(),
+                    guard.handle_suppressed,
+                    guard.drawer_open,
+                    guard.drawer_pinned,
+                    guard.drawer_interaction_locked,
+                    guard.drawer_pointer_entered,
+                    guard.last_drawer_open_ms,
+                )
+            };
 
-        let next_suppressed = compute_should_suppress(policy, &excluded);
-        if next_suppressed == prev_suppressed {
-            continue;
-        }
-
-        {
-            let state = app.state::<ManagedAppState>();
-            let mut guard = state.0.lock().expect("app state lock poisoned");
-            guard.handle_suppressed = next_suppressed;
-        }
-
-        if !drawer_open {
-            if let Some(handle_win) = app.get_webview_window("handle") {
-                if next_suppressed {
-                    let _ = handle_win.hide();
+            if drawer_open {
+                if !drawer_pinned
+                    && !interaction_locked
+                    && now_ms().saturating_sub(last_open_ms) > MOUSE_LEAVE_GRACE_MS
+                {
+                    if let Some(drawer_win) = app.get_webview_window("drawer") {
+                        let inside = win32::is_cursor_inside_window(&drawer_win, 14);
+                        if inside {
+                            outside_since = None;
+                            if !pointer_entered {
+                                let state = app.state::<ManagedAppState>();
+                                let mut guard = state.0.lock().expect("app state lock poisoned");
+                                guard.drawer_pointer_entered = true;
+                            }
+                        } else if pointer_entered {
+                            let started = outside_since.get_or_insert_with(Instant::now);
+                            if started.elapsed() >= Duration::from_millis(MOUSE_LEAVE_CLOSE_DELAY_MS)
+                            {
+                                outside_since = None;
+                                manager::close_drawer(&app);
+                            }
+                        }
+                    }
                 } else {
-                    manager::position_handle_window(&app, &handle_win);
-                    let _ = handle_win.show();
+                    outside_since = None;
+                }
+
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+
+            outside_since = None;
+            let mon = win32::resolve_monitor(dock_monitor.as_deref());
+            let next_suppressed = compute_should_suppress(policy, &excluded, &mon);
+            if next_suppressed != prev_suppressed {
+                let still_closed = {
+                    let state = app.state::<ManagedAppState>();
+                    let mut guard = state.0.lock().expect("app state lock poisoned");
+                    guard.handle_suppressed = next_suppressed;
+                    !guard.drawer_open
+                };
+
+                if still_closed {
+                    if let Some(handle_win) = app.get_webview_window("handle") {
+                        if next_suppressed {
+                            win32::hide_window_immediate(&handle_win);
+                            let _ = handle_win.hide();
+                        } else {
+                            manager::position_handle_window(&app, &handle_win);
+                            let _ = handle_win.show();
+                        }
+                    }
+                    manager::emit_state(&app);
                 }
             }
-        }
 
-        manager::emit_state(&app);
+            thread::sleep(Duration::from_millis(240));
+        }
     });
 }

@@ -35,9 +35,22 @@ pub enum VisibilityPolicy {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct MonitorDescriptor {
+    pub name: String,
+    pub label: String,
+    pub width: i32,
+    pub height: i32,
+    pub scale: f64,
+    pub is_primary: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SettingsData {
     pub schema_version: u32,
     pub dock_side: DockSide,
+    #[serde(default)]
+    pub dock_monitor: Option<String>,
     pub handle_y_ratio: f64,
     pub drawer_width: u32,
     pub hover_to_open: bool,
@@ -61,6 +74,7 @@ impl Default for SettingsData {
         Self {
             schema_version: SCHEMA_VERSION,
             dock_side: DockSide::Right,
+            dock_monitor: None,
             handle_y_ratio: 0.48,
             drawer_width: 352,
             hover_to_open: true,

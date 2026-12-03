@@ -55,6 +55,20 @@
         "resizable": true,
         "shadow": false,
         "visible": false
+      },
+      {
+        "label": "launcher",
+        "url": "launcher.html",
+        "title": "SidePocket 搜索",
+        "width": 600,
+        "height": 430,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "resizable": false,
+        "shadow": false,
+        "visible": false
       }
     ],
     "security": {

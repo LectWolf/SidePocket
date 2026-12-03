@@ -25,6 +25,7 @@ export default defineConfig({
         handle: resolve(__dirname, 'handle.html'),
         drawer: resolve(__dirname, 'drawer.html'),
         settings: resolve(__dirname, 'settings.html'),
+        launcher: resolve(__dirname, 'launcher.html'),
       },
     },
   },

@@ -1,8 +1,6 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
-  ArrowDown,
-  ArrowUp,
   ChevronDown,
   Clock,
   Folder,
@@ -50,6 +48,26 @@ const pickerOpen = ref(false)
 const pickerEl = ref<HTMLElement | null>(null)
 const recoveryBusy = ref(false)
 
+// 在显示器边界内部播放 GPU 滑入/滑出动画，绝不溢出到相邻显示器
+const panelVisible = ref(false)
+
+watch(
+  () => store.state.drawerOpen,
+  (isOpen) => {
+    if (isOpen) {
+      panelVisible.value = false
+      window.requestAnimationFrame(() => {
+        window.requestAnimationFrame(() => {
+          panelVisible.value = true
+        })
+      })
+    } else {
+      panelVisible.value = false
+    }
+  },
+  { immediate: true },
+)
+
 const renameDialog = ref<{
   visible: boolean
   cardId: string
@@ -59,6 +77,8 @@ const renameDialog = ref<{
   cardId: '',
   title: '',
 })
+
+const deleteTarget = ref<CardInstance | null>(null)
 
 const cardMenu = ref<{
   visible: boolean
@@ -71,6 +91,39 @@ const cardMenu = ref<{
   y: 0,
   cardId: null,
 })
+
+// 长按拖动排序状态
+const draggingCardId = ref<string | null>(null)
+const previewOrderIds = ref<string[] | null>(null)
+const cardElMap = new Map<string, HTMLElement>()
+let dragArmTimer: number | undefined
+let pendingCard: CardInstance | null = null
+let dragStartX = 0
+let dragStartY = 0
+let didDragMove = false
+
+function setCardRef(cardId: string, el: unknown) {
+  if (el instanceof HTMLElement) {
+    cardElMap.set(cardId, el)
+  } else {
+    cardElMap.delete(cardId)
+  }
+}
+
+watch(
+  [
+    pickerOpen,
+    () => cardMenu.value.visible,
+    () => renameDialog.value.visible,
+    () => deleteTarget.value !== null,
+    () => store.state.recovery.hasIssues,
+    () => draggingCardId.value !== null,
+  ],
+  (flags) => {
+    const locked = flags.some(Boolean)
+    void store.setDrawerInteractionLocked(locked)
+  },
+)
 
 const addablePlugins: AddablePlugin[] = [
   {
@@ -123,9 +176,18 @@ const pluginBadgeMap: Record<string, string> = {
 
 const activeSpaceId = computed(() => store.state.workspace.activeSpaceId || 'common')
 
-const activeSpaceCards = computed(() =>
-  store.state.workspace.cards.filter((c) => c.spaceId === activeSpaceId.value),
-)
+const activeSpaceCards = computed(() => {
+  const base = store.state.workspace.cards.filter((c) => c.spaceId === activeSpaceId.value)
+  if (!previewOrderIds.value) return base
+  const map = new Map(base.map((c) => [c.id, c]))
+  const ordered = previewOrderIds.value
+    .map((id) => map.get(id))
+    .filter((c): c is CardInstance => Boolean(c))
+  for (const c of base) {
+    if (!ordered.some((o) => o.id === c.id)) ordered.push(c)
+  }
+  return ordered
+})
 
 const filteredCards = computed(() => {
   const q = searchQuery.value.trim().toLowerCase()
@@ -139,26 +201,8 @@ const filteredCards = computed(() => {
 const cardMenuItems = computed<ContextMenuItem[]>(() => {
   const card = activeSpaceCards.value.find((c) => c.id === cardMenu.value.cardId)
   if (!card) return []
-  const idx = activeSpaceCards.value.findIndex((c) => c.id === card.id)
   return [
     { id: 'rename', label: '重命名卡片', icon: Pencil },
-    {
-      id: 'collapse',
-      label: card.collapsed ? '展开卡片' : '折叠卡片',
-      icon: ChevronDown,
-    },
-    {
-      id: 'move-up',
-      label: '上移卡片',
-      icon: ArrowUp,
-      disabled: idx <= 0,
-    },
-    {
-      id: 'move-down',
-      label: '下移卡片',
-      icon: ArrowDown,
-      disabled: idx >= activeSpaceCards.value.length - 1,
-    },
     { id: 'div-1', label: '', divider: true },
     {
       id: 'delete',
@@ -179,20 +223,30 @@ function openCardContextMenu(e: MouseEvent, cardId: string) {
   }
 }
 
-async function onCardMenuSelect(actionId: string) {
+function onCardMenuSelect(actionId: string) {
   const card = activeSpaceCards.value.find((c) => c.id === cardMenu.value.cardId)
   if (!card) return
   if (actionId === 'rename') {
     renameDialog.value = { visible: true, cardId: card.id, title: card.title }
-  } else if (actionId === 'collapse') {
-    await store.updateCard(card.id, { collapsed: !card.collapsed })
-  } else if (actionId === 'move-up') {
-    await store.moveCard(card.id, 'up')
-  } else if (actionId === 'move-down') {
-    await store.moveCard(card.id, 'down')
   } else if (actionId === 'delete') {
-    await store.deleteCard(card.id)
-    toast.show(`已移除「${card.title}」`)
+    deleteTarget.value = card
+  }
+}
+
+async function confirmDeleteCard() {
+  const target = deleteTarget.value
+  if (!target) return
+  deleteTarget.value = null
+  const result = await store.deleteCard(target.id)
+  if (result) {
+    const [removedCard, originalIdx] = result
+    toast.show(`已移除「${removedCard.title}」`, 'danger', 5000, {
+      label: '撤回',
+      onClick: async () => {
+        await store.restoreCard(removedCard, originalIdx)
+        toast.show(`已撤回移除「${removedCard.title}」`, 'success')
+      },
+    })
   }
 }
 
@@ -221,19 +275,94 @@ async function handlePickPlugin(plugin: AddablePlugin) {
   toast.show(`已添加卡片「${title}」`, 'success')
 }
 
-async function setCardViewMode(card: CardInstance, viewMode: 'grid' | 'list') {
-  if (card.viewMode === viewMode) return
-  await store.updateCard(card.id, { viewMode })
+async function toggleCardViewMode(card: CardInstance) {
+  const next = card.viewMode === 'grid' ? 'list' : 'grid'
+  await store.updateCard(card.id, { viewMode: next })
 }
 
-async function toggleCardCollapsed(card: CardInstance) {
-  await store.updateCard(card.id, { collapsed: !card.collapsed })
+// 长按或拖动卡片标题排序
+function onCardHeaderPointerDown(e: PointerEvent, card: CardInstance) {
+  if (e.button !== 0 || searchQuery.value.trim().length > 0) return
+  pendingCard = card
+  dragStartX = e.clientX
+  dragStartY = e.clientY
+  didDragMove = false
+  window.clearTimeout(dragArmTimer)
+  dragArmTimer = window.setTimeout(() => {
+    if (!pendingCard) return
+    activateCardDrag(pendingCard.id)
+  }, 190)
+}
+
+function activateCardDrag(cardId: string) {
+  draggingCardId.value = cardId
+  previewOrderIds.value = activeSpaceCards.value.map((c) => c.id)
+}
+
+function onGlobalPointerMove(e: PointerEvent) {
+  if (!pendingCard && !draggingCardId.value) return
+
+  if (!draggingCardId.value && pendingCard) {
+    const dist = Math.hypot(e.clientX - dragStartX, e.clientY - dragStartY)
+    if (dist > 6) {
+      window.clearTimeout(dragArmTimer)
+      activateCardDrag(pendingCard.id)
+    }
+    return
+  }
+
+  const activeId = draggingCardId.value
+  const currentIds = previewOrderIds.value
+  if (!activeId || !currentIds) return
+  didDragMove = true
+
+  const withoutActive = currentIds.filter((id) => id !== activeId)
+  let insertIdx = withoutActive.length
+  for (let i = 0; i < withoutActive.length; i++) {
+    const el = cardElMap.get(withoutActive[i])
+    if (!el) continue
+    const rect = el.getBoundingClientRect()
+    if (e.clientY < rect.top + rect.height / 2) {
+      insertIdx = i
+      break
+    }
+  }
+  withoutActive.splice(insertIdx, 0, activeId)
+  if (withoutActive.join(',') !== currentIds.join(',')) {
+    previewOrderIds.value = withoutActive
+  }
+}
+
+async function onGlobalPointerUp() {
+  window.clearTimeout(dragArmTimer)
+  const clickedCard = pendingCard
+  const draggedId = draggingCardId.value
+  const finalOrder = previewOrderIds.value
+
+  pendingCard = null
+  draggingCardId.value = null
+
+  if (draggedId && finalOrder) {
+    const originalOrder = store.state.workspace.cards
+      .filter((c) => c.spaceId === activeSpaceId.value)
+      .map((c) => c.id)
+    if (finalOrder.join(',') !== originalOrder.join(',')) {
+      await store.reorderCards(activeSpaceId.value, finalOrder)
+    }
+    previewOrderIds.value = null
+    return
+  }
+
+  previewOrderIds.value = null
+  if (clickedCard && !didDragMove) {
+    await store.updateCard(clickedCard.id, { collapsed: !clickedCard.collapsed })
+  }
 }
 
 function togglePin() {
   const next = !store.state.drawerPinned
   void store.setDrawerPinned(next)
-  toast.show(next ? '已钉住侧栏，失焦不会自动收起' : '已取消钉住')
+  toast.show(next ? '已钉住侧栏，移开鼠标不会自动收起' : '已取消钉住')
 }
 
 function handleOutsidePicker(e: PointerEvent) {
@@ -255,6 +384,10 @@ function handleKeydown(e: KeyboardEvent) {
   if (e.key === 'Escape') {
     if (pickerOpen.value) {
       pickerOpen.value = false
+      return
+    }
+    if (deleteTarget.value) {
+      deleteTarget.value = null
       return
     }
     if (renameDialog.value.visible) {
@@ -305,294 +438,289 @@ onMounted(() => {
   void store.init()
   window.addEventListener('keydown', handleKeydown)
   window.addEventListener('pointerdown', handleOutsidePicker)
+  window.addEventListener('pointermove', onGlobalPointerMove)
+  window.addEventListener('pointerup', onGlobalPointerUp)
+  window.addEventListener('pointercancel', onGlobalPointerUp)
 })
 
 onBeforeUnmount(() => {
+  window.clearTimeout(dragArmTimer)
   window.removeEventListener('keydown', handleKeydown)
   window.removeEventListener('pointerdown', handleOutsidePicker)
+  window.removeEventListener('pointermove', onGlobalPointerMove)
+  window.removeEventListener('pointerup', onGlobalPointerUp)
+  window.removeEventListener('pointercancel', onGlobalPointerUp)
   store.dispose()
 })
 </script>
 
 <template>
-  <!-- 全高贴边大侧栏：无圆角、无外边距、仅向内侧保留 1px 细边 -->
-  <aside
-    class="sp-glass-drawer flex h-full w-full flex-col overflow-hidden rounded-none border-y-0"
-    :class="
-      store.state.dockSide === 'right'
-        ? 'border-l border-r-0'
-        : 'border-r border-l-0'
-    "
-  >
-    <!-- 顶部栏：已移除关闭图标 -->
-    <header class="flex h-12 shrink-0 items-center justify-between px-3.5 pt-1">
-      <div class="flex items-center gap-2">
-        <SidePocketMark :size="20" />
-        <span class="text-[14px] font-semibold tracking-tight text-[var(--sp-text-primary)]">
-          SidePocket
-        </span>
-        <span
-          class="rounded-md bg-[var(--sp-surface-subtle)] px-1.5 py-[1px] text-[10px] font-semibold text-[var(--sp-text-muted)]"
-        >
-          Lite
-        </span>
-      </div>
-
-      <div class="flex items-center gap-1">
-        <SpIconButton
-          :label="store.state.drawerPinned ? '取消钉住' : '钉住侧栏'"
-          :active="store.state.drawerPinned"
-          @click="togglePin"
-        >
-          <PinOff v-if="store.state.drawerPinned" class="h-3.5 w-3.5" />
-          <Pin v-else class="h-3.5 w-3.5" />
-        </SpIconButton>
-        <SpIconButton label="打开设置" @click="store.openSettings()">
-          <Settings class="h-3.5 w-3.5" />
-        </SpIconButton>
-      </div>
-    </header>
-
-    <!-- 空间标签 + 添加卡片选择器 + 搜索 -->
-    <div class="shrink-0 space-y-2.5 px-3.5 pb-2.5">
-      <div class="flex items-center justify-between gap-2">
-        <div class="flex items-center gap-1 rounded-[var(--sp-radius-control)] bg-[var(--sp-surface-subtle)] p-[3px]">
-          <button
-            v-for="space in store.state.workspace.spaces"
-            :key="space.id"
-            type="button"
-            class="rounded-[6px] px-2.5 py-1 text-xs font-medium transition-all cursor-pointer"
-            :class="
-              activeSpaceId === space.id
-                ? 'bg-[var(--sp-surface-elevated)] text-[var(--sp-text-primary)] shadow-sm'
-                : 'text-[var(--sp-text-secondary)] hover:text-[var(--sp-text-primary)]'
-            "
-            @click="store.setActiveSpace(space.id)"
+  <!-- 严格在当前显示器工作区内裁剪的 GPU 滑出容器，绝不跨屏溢出 -->
+  <div class="h-full w-full overflow-hidden">
+    <aside
+      class="flex h-full w-full flex-col overflow-hidden rounded-none border-y-0 transition-transform duration-160 ease-[cubic-bezier(0.16,1,0.3,1)]"
+      :class="[
+        store.state.dockSide === 'right'
+          ? 'border-l border-r-0 border-[var(--sp-drawer-border)]'
+          : 'border-r border-l-0 border-[var(--sp-drawer-border)]',
+        panelVisible
+          ? 'translate-x-0'
+          : store.state.dockSide === 'right'
+            ? 'translate-x-full'
+            : '-translate-x-full',
+      ]"
+      :style="{ background: 'var(--sp-drawer-panel-bg)' }"
+    >
+      <!-- 顶部栏 -->
+      <header class="flex h-12 shrink-0 items-center justify-between px-3.5 pt-1">
+        <div class="flex items-center gap-2">
+          <SidePocketMark :size="20" />
+          <span class="text-[14px] font-semibold tracking-tight text-[var(--sp-text-primary)]">
+            SidePocket
+          </span>
+          <span
+            class="rounded-md bg-[var(--sp-surface-subtle)] px-1.5 py-[1px] text-[10px] font-semibold text-[var(--sp-text-muted)]"
           >
-            {{ space.name }}
-          </button>
+            Lite
+          </span>
         </div>
 
-        <div ref="pickerEl" class="relative">
-          <button
-            type="button"
-            class="inline-flex h-7 items-center gap-1 rounded-[var(--sp-radius-control)] border border-[var(--sp-card-border)] bg-[var(--sp-surface-subtle)] px-2.5 text-[11px] font-medium text-[var(--sp-text-secondary)] transition-colors hover:bg-[var(--sp-surface-subtle-hover)] hover:text-[var(--sp-text-primary)] cursor-pointer"
-            @click="pickerOpen = !pickerOpen"
+        <div class="flex items-center gap-1">
+          <SpIconButton
+            :label="store.state.drawerPinned ? '取消钉住' : '钉住侧栏'"
+            :active="store.state.drawerPinned"
+            @click="togglePin"
           >
-            <Plus class="h-3 w-3" />
-            <span>添加卡片</span>
-          </button>
-
-          <Transition
-            enter-active-class="transition duration-150 ease-out"
-            enter-from-class="opacity-0 -translate-y-1 scale-95"
-            enter-to-class="opacity-100 translate-y-0 scale-100"
-            leave-active-class="transition duration-100 ease-in"
-            leave-from-class="opacity-100 translate-y-0 scale-100"
-            leave-to-class="opacity-0 -translate-y-1 scale-95"
-          >
-            <div
-              v-if="pickerOpen"
-              class="sp-popover-surface absolute right-0 top-full z-40 mt-1.5 w-[264px] rounded-[var(--sp-radius-card)] p-1.5"
-            >
-              <div class="px-2 py-1 text-[10.5px] font-semibold text-[var(--sp-text-muted)]">
-                选择卡片插件
-              </div>
-              <button
-                v-for="plugin in addablePlugins"
-                :key="plugin.pluginId"
-                type="button"
-                class="flex w-full items-start gap-2.5 rounded-[var(--sp-radius-control)] px-2 py-2 text-left transition-colors cursor-pointer"
-                :class="
-                  plugin.available
-                    ? 'hover:bg-[var(--sp-surface-subtle-hover)]'
-                    : 'opacity-55 hover:bg-[var(--sp-surface-subtle)]'
-                "
-                @click="handlePickPlugin(plugin)"
-              >
-                <span
-                  class="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md"
-                  :class="
-                    plugin.available
-                      ? 'bg-[var(--sp-accent-soft)] text-[var(--sp-accent-text)]'
-                      : 'bg-[var(--sp-surface-subtle)] text-[var(--sp-text-muted)]'
-                  "
-                >
-                  <component :is="plugin.icon" class="h-3.5 w-3.5" />
-                </span>
-                <span class="min-w-0 flex-1">
-                  <span class="flex items-center justify-between gap-1">
-                    <span class="text-xs font-medium text-[var(--sp-text-primary)]">
-                      {{ plugin.name }}
-                    </span>
-                    <span
-                      v-if="!plugin.available"
-                      class="rounded px-1 py-[1px] text-[9.5px] bg-[var(--sp-surface-subtle)] text-[var(--sp-text-muted)]"
-                    >
-                      Phase 4
-                    </span>
-                  </span>
-                  <span class="mt-0.5 block text-[10.5px] leading-snug text-[var(--sp-text-muted)]">
-                    {{ plugin.desc }}
-                  </span>
-                </span>
-              </button>
-            </div>
-          </Transition>
+            <PinOff v-if="store.state.drawerPinned" class="h-3.5 w-3.5" />
+            <Pin v-else class="h-3.5 w-3.5" />
+          </SpIconButton>
+          <SpIconButton label="打开设置" @click="store.openSettings()">
+            <Settings class="h-3.5 w-3.5" />
+          </SpIconButton>
         </div>
-      </div>
+      </header>
 
-      <SpInput
-        ref="searchInputRef"
-        v-model="searchQuery"
-        placeholder="搜索文件、应用或卡片..."
-        shortcut-hint="Ctrl K"
-      >
-        <template #prefix>
-          <Search class="h-3.5 w-3.5" />
-        </template>
-      </SpInput>
-    </div>
-
-    <!-- 卡片列表区域（内卡片均为 12px 圆角） -->
-    <SpScrollArea>
-      <div class="space-y-2.5 px-3.5 pb-3.5">
-        <section
-          v-for="card in filteredCards"
-          :key="card.id"
-          class="sp-glass-card rounded-[var(--sp-radius-card)] p-3"
-          @contextmenu="openCardContextMenu($event, card.id)"
-        >
-          <!-- 卡片头部 -->
-          <div class="flex items-center justify-between gap-2">
+      <!-- 空间标签 + 添加卡片选择器 + 搜索 -->
+      <div class="shrink-0 space-y-2.5 px-3.5 pb-2.5">
+        <div class="flex items-center justify-between gap-2">
+          <div class="flex items-center gap-1 rounded-[var(--sp-radius-control)] bg-[var(--sp-surface-subtle)] p-[3px]">
             <button
+              v-for="space in store.state.workspace.spaces"
+              :key="space.id"
               type="button"
-              class="flex min-w-0 items-center gap-1.5 text-left cursor-pointer"
-              @click="toggleCardCollapsed(card)"
+              class="rounded-[6px] px-2.5 py-1 text-xs font-medium transition-all cursor-pointer"
+              :class="
+                activeSpaceId === space.id
+                  ? 'bg-[var(--sp-surface-elevated)] text-[var(--sp-text-primary)] shadow-sm'
+                  : 'text-[var(--sp-text-secondary)] hover:text-[var(--sp-text-primary)]'
+              "
+              @click="store.setActiveSpace(space.id)"
             >
-              <ChevronDown
-                class="h-3.5 w-3.5 shrink-0 text-[var(--sp-text-muted)] transition-transform duration-150"
-                :class="card.collapsed ? '-rotate-90' : ''"
-              />
-              <span class="truncate text-[12.5px] font-semibold text-[var(--sp-text-primary)]">
-                {{ card.title }}
-              </span>
-              <span
-                class="shrink-0 rounded-md bg-[var(--sp-surface-subtle)] px-1.5 py-[1px] text-[10px] font-medium text-[var(--sp-text-muted)]"
-              >
-                {{ pluginBadgeMap[card.pluginId] ?? card.pluginId }}
-              </span>
+              {{ space.name }}
             </button>
-
-            <!-- 精致双态视图切换胶囊 -->
-            <div
-              role="group"
-              aria-label="切换卡片视图"
-              class="flex shrink-0 items-center gap-0.5 rounded-[7px] border border-[var(--sp-card-border)] bg-[var(--sp-surface-subtle)] p-[2px]"
-            >
-              <button
-                type="button"
-                aria-label="网格视图"
-                class="flex h-5 w-5 items-center justify-center rounded-[5px] transition-all cursor-pointer"
-                :class="
-                  card.viewMode === 'grid'
-                    ? 'bg-[var(--sp-surface-elevated)] text-[var(--sp-text-primary)] shadow-sm'
-                    : 'text-[var(--sp-text-muted)] hover:text-[var(--sp-text-primary)]'
-                "
-                @click="setCardViewMode(card, 'grid')"
-              >
-                <svg width="11" height="11" viewBox="0 0 12 12" fill="none">
-                  <rect x="1.2" y="1.2" width="4" height="4" rx="1" fill="currentColor" />
-                  <rect x="6.8" y="1.2" width="4" height="4" rx="1" fill="currentColor" />
-                  <rect x="1.2" y="6.8" width="4" height="4" rx="1" fill="currentColor" />
-                  <rect x="6.8" y="6.8" width="4" height="4" rx="1" fill="currentColor" />
-                </svg>
-              </button>
-              <button
-                type="button"
-                aria-label="列表视图"
-                class="flex h-5 w-5 items-center justify-center rounded-[5px] transition-all cursor-pointer"
-                :class="
-                  card.viewMode === 'list'
-                    ? 'bg-[var(--sp-surface-elevated)] text-[var(--sp-text-primary)] shadow-sm'
-                    : 'text-[var(--sp-text-muted)] hover:text-[var(--sp-text-primary)]'
-                "
-                @click="setCardViewMode(card, 'list')"
-              >
-                <svg width="11" height="11" viewBox="0 0 12 12" fill="none">
-                  <rect x="1.2" y="2" width="9.6" height="1.5" rx="0.75" fill="currentColor" />
-                  <rect x="1.2" y="5.25" width="9.6" height="1.5" rx="0.75" fill="currentColor" />
-                  <rect x="1.2" y="8.5" width="9.6" height="1.5" rx="0.75" fill="currentColor" />
-                </svg>
-              </button>
-            </div>
           </div>
 
-          <!-- 卡片内容 -->
-          <div v-if="!card.collapsed" class="mt-2.5">
-            <!-- 托管空间卡 -->
-            <template v-if="card.pluginId === 'core.pocket-group'">
-              <div
-                v-if="card.viewMode === 'grid'"
-                class="grid grid-cols-2 gap-1.5"
-              >
-                <div
-                  v-for="slot in samplePocketSlots"
-                  :key="slot.name"
-                  class="flex items-center gap-2 rounded-[var(--sp-radius-control)] border border-dashed border-[var(--sp-card-border)] bg-[var(--sp-surface-subtle)] px-2.5 py-2"
-                >
-                  <FolderPlus class="h-4 w-4 shrink-0 text-[var(--sp-accent-text)]" />
-                  <div class="min-w-0">
-                    <div class="truncate text-[11.5px] font-medium text-[var(--sp-text-primary)]">
-                      {{ slot.name }}
-                    </div>
-                    <div class="truncate text-[10px] text-[var(--sp-text-muted)]">
-                      {{ slot.hint }}
-                    </div>
-                  </div>
-                </div>
-              </div>
-              <div v-else class="space-y-1">
-                <div
-                  v-for="slot in samplePocketSlots"
-                  :key="slot.name"
-                  class="flex items-center justify-between rounded-[var(--sp-radius-control)] bg-[var(--sp-surface-subtle)] px-2.5 py-1.5"
-                >
-                  <span class="truncate text-xs text-[var(--sp-text-primary)]">{{ slot.name }}</span>
-                  <span class="text-[10.5px] text-[var(--sp-text-muted)]">{{ slot.hint }}</span>
-                </div>
-              </div>
-            </template>
+          <div ref="pickerEl" class="relative">
+            <button
+              type="button"
+              class="inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-[var(--sp-radius-control)] border border-[var(--sp-card-border)] bg-[var(--sp-surface-subtle)] px-2.5 text-[11px] font-medium text-[var(--sp-text-secondary)] transition-colors hover:bg-[var(--sp-surface-subtle-hover)] hover:text-[var(--sp-text-primary)] cursor-pointer"
+              @click="pickerOpen = !pickerOpen"
+            >
+              <Plus class="h-3 w-3" />
+              <span>添加卡片</span>
+            </button>
 
-            <!-- 文件夹映射卡 -->
-            <template v-else-if="card.pluginId === 'core.folder-mirror'">
+            <Transition
+              enter-active-class="transition duration-150 ease-out"
+              enter-from-class="opacity-0 -translate-y-1 scale-95"
+              enter-to-class="opacity-100 translate-y-0 scale-100"
+              leave-active-class="transition duration-100 ease-in"
+              leave-from-class="opacity-100 translate-y-0 scale-100"
+              leave-to-class="opacity-0 -translate-y-1 scale-95"
+            >
               <div
-                v-if="card.viewMode === 'grid'"
-                class="grid grid-cols-2 gap-1.5"
+                v-if="pickerOpen"
+                class="sp-popover-surface absolute right-0 top-full z-40 mt-1.5 w-[264px] rounded-[var(--sp-radius-card)] p-1.5"
               >
-                <div
-                  v-for="item in sampleMirrorItems"
-                  :key="item.name"
-                  class="flex flex-col gap-1 rounded-[var(--sp-radius-control)] bg-[var(--sp-surface-subtle)] p-2.5"
+                <div class="px-2 py-1 text-[10.5px] font-semibold text-[var(--sp-text-muted)]">
+                  选择卡片插件
+                </div>
+                <button
+                  v-for="plugin in addablePlugins"
+                  :key="plugin.pluginId"
+                  type="button"
+                  class="flex w-full items-start gap-2.5 rounded-[var(--sp-radius-control)] px-2 py-2 text-left transition-colors cursor-pointer"
+                  :class="
+                    plugin.available
+                      ? 'hover:bg-[var(--sp-surface-subtle-hover)]'
+                      : 'opacity-55 hover:bg-[var(--sp-surface-subtle)]'
+                  "
+                  @click="handlePickPlugin(plugin)"
                 >
-                  <Folder class="h-4 w-4 text-[var(--sp-accent)]" />
-                  <div class="truncate text-[11.5px] font-medium text-[var(--sp-text-primary)]">
-                    {{ item.name }}
-                  </div>
-                  <div class="truncate text-[10px] text-[var(--sp-text-muted)]">
-                    {{ item.time }}
+                  <span
+                    class="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md"
+                    :class="
+                      plugin.available
+                        ? 'bg-[var(--sp-accent-soft)] text-[var(--sp-accent-text)]'
+                        : 'bg-[var(--sp-surface-subtle)] text-[var(--sp-text-muted)]'
+                    "
+                  >
+                    <component :is="plugin.icon" class="h-3.5 w-3.5" />
+                  </span>
+                  <span class="min-w-0 flex-1">
+                    <span class="flex items-center justify-between gap-1">
+                      <span class="text-xs font-medium text-[var(--sp-text-primary)]">
+                        {{ plugin.name }}
+                      </span>
+                      <span
+                        v-if="!plugin.available"
+                        class="rounded px-1 py-[1px] text-[9.5px] bg-[var(--sp-surface-subtle)] text-[var(--sp-text-muted)]"
+                      >
+                        Phase 4
+                      </span>
+                    </span>
+                    <span class="mt-0.5 block text-[10.5px] leading-snug text-[var(--sp-text-muted)]">
+                      {{ plugin.desc }}
+                    </span>
+                  </span>
+                </button>
+              </div>
+            </Transition>
+          </div>
+        </div>
+
+        <SpInput
+          ref="searchInputRef"
+          v-model="searchQuery"
+          placeholder="搜索文件、应用或卡片..."
+          shortcut-hint="Ctrl K"
+        >
+          <template #prefix>
+            <Search class="h-3.5 w-3.5" />
+          </template>
+        </SpInput>
+      </div>
+
+      <!-- 卡片列表区域（内卡片均为 12px 圆角，支持长按标题栏拖动排序） -->
+      <SpScrollArea>
+        <div class="space-y-2.5 px-3.5 pb-3.5">
+          <section
+            v-for="card in filteredCards"
+            :key="card.id"
+            :ref="(el) => setCardRef(card.id, el)"
+            class="sp-glass-card rounded-[var(--sp-radius-card)] p-3 transition-all duration-150"
+            :class="
+              draggingCardId === card.id
+                ? 'scale-[1.015] border-[var(--sp-accent)] shadow-lg opacity-95'
+                : ''
+            "
+            @contextmenu="openCardContextMenu($event, card.id)"
+          >
+            <!-- 卡片头部：短按折叠，长按拖动调整顺序 -->
+            <div
+              class="flex items-center justify-between gap-2 touch-none"
+              :class="draggingCardId === card.id ? 'cursor-grabbing' : 'cursor-grab'"
+              @pointerdown="onCardHeaderPointerDown($event, card)"
+            >
+              <div class="flex min-w-0 items-center gap-1.5">
+                <ChevronDown
+                  class="h-3.5 w-3.5 shrink-0 text-[var(--sp-text-muted)] transition-transform duration-150"
+                  :class="card.collapsed ? '-rotate-90' : ''"
+                />
+                <span class="truncate text-[12.5px] font-semibold text-[var(--sp-text-primary)]">
+                  {{ card.title }}
+                </span>
+                <span
+                  class="shrink-0 rounded-md bg-[var(--sp-surface-subtle)] px-1.5 py-[1px] text-[10px] font-medium text-[var(--sp-text-muted)]"
+                >
+                  {{ pluginBadgeMap[card.pluginId] ?? card.pluginId }}
+                </span>
+              </div>
+
+              <!-- 还原单按钮点击切换网格/列表视图 -->
+              <div @pointerdown.stop>
+                <SpIconButton
+                  size="sm"
+                  :label="card.viewMode === 'grid' ? '切换为列表视图' : '切换为网格视图'"
+                  @click="toggleCardViewMode(card)"
+                >
+                  <svg
+                    v-if="card.viewMode === 'grid'"
+                    width="13"
+                    height="13"
+                    viewBox="0 0 14 14"
+                    fill="none"
+                  >
+                    <circle cx="2.5" cy="3.5" r="1" fill="currentColor" />
+                    <rect x="4.8" y="2.8" width="7.2" height="1.4" rx="0.7" fill="currentColor" />
+                    <circle cx="2.5" cy="7" r="1" fill="currentColor" />
+                    <rect x="4.8" y="6.3" width="7.2" height="1.4" rx="0.7" fill="currentColor" />
+                    <circle cx="2.5" cy="10.5" r="1" fill="currentColor" />
+                    <rect x="4.8" y="9.8" width="7.2" height="1.4" rx="0.7" fill="currentColor" />
+                  </svg>
+                  <svg
+                    v-else
+                    width="13"
+                    height="13"
+                    viewBox="0 0 14 14"
+                    fill="none"
+                  >
+                    <rect x="1.8" y="1.8" width="4.4" height="4.4" rx="1.2" fill="currentColor" />
+                    <rect x="7.8" y="1.8" width="4.4" height="4.4" rx="1.2" fill="currentColor" />
+                    <rect x="1.8" y="7.8" width="4.4" height="4.4" rx="1.2" fill="currentColor" />
+                    <rect x="7.8" y="7.8" width="4.4" height="4.4" rx="1.2" fill="currentColor" />
+                  </svg>
+                </SpIconButton>
+              </div>
+            </div>
+
+            <!-- 卡片内容 -->
+            <div v-if="!card.collapsed" class="mt-2.5">
+              <template v-if="card.pluginId === 'core.pocket-group'">
+                <div
+                  v-if="card.viewMode === 'grid'"
+                  class="grid grid-cols-2 gap-1.5"
+                >
+                  <div
+                    v-for="slot in samplePocketSlots"
+                    :key="slot.name"
+                    class="flex items-center gap-2 rounded-[var(--sp-radius-control)] border border-dashed border-[var(--sp-card-border)] bg-[var(--sp-surface-subtle)] px-2.5 py-2"
+                  >
+                    <FolderPlus class="h-4 w-4 shrink-0 text-[var(--sp-accent-text)]" />
+                    <div class="min-w-0">
+                      <div class="truncate text-[11.5px] font-medium text-[var(--sp-text-primary)]">
+                        {{ slot.name }}
+                      </div>
+                      <div class="truncate text-[10px] text-[var(--sp-text-muted)]">
+                        {{ slot.hint }}
+                      </div>
+                    </div>
                   </div>
                 </div>
-              </div>
-              <div v-else class="space-y-1.5">
+                <div v-else class="space-y-1">
+                  <div
+                    v-for="slot in samplePocketSlots"
+                    :key="slot.name"
+                    class="flex items-center justify-between rounded-[var(--sp-radius-control)] bg-[var(--sp-surface-subtle)] px-2.5 py-1.5"
+                  >
+                    <span class="truncate text-xs text-[var(--sp-text-primary)]">{{ slot.name }}</span>
+                    <span class="text-[10.5px] text-[var(--sp-text-muted)]">{{ slot.hint }}</span>
+                  </div>
+                </div>
+              </template>
+
+              <template v-else-if="card.pluginId === 'core.folder-mirror'">
                 <div
-                  v-for="item in sampleMirrorItems"
-                  :key="item.name"
-                  class="flex items-center gap-2.5 rounded-[var(--sp-radius-control)] bg-[var(--sp-surface-subtle)] px-2.5 py-2"
+                  v-if="card.viewMode === 'grid'"
+                  class="grid grid-cols-2 gap-1.5"
                 >
-                  <Folder class="h-4 w-4 shrink-0 text-[var(--sp-accent)]" />
-                  <div class="min-w-0 flex-1">
-                    <div class="truncate text-xs font-medium text-[var(--sp-text-primary)]">
+                  <div
+                    v-for="item in sampleMirrorItems"
+                    :key="item.name"
+                    class="flex flex-col gap-1 rounded-[var(--sp-radius-control)] bg-[var(--sp-surface-subtle)] p-2.5"
+                  >
+                    <Folder class="h-4 w-4 text-[var(--sp-accent)]" />
+                    <div class="truncate text-[11.5px] font-medium text-[var(--sp-text-primary)]">
                       {{ item.name }}
                     </div>
                     <div class="truncate text-[10px] text-[var(--sp-text-muted)]">
@@ -600,39 +728,55 @@ onBeforeUnmount(() => {
                     </div>
                   </div>
                 </div>
-              </div>
-            </template>
+                <div v-else class="space-y-1.5">
+                  <div
+                    v-for="item in sampleMirrorItems"
+                    :key="item.name"
+                    class="flex items-center gap-2.5 rounded-[var(--sp-radius-control)] bg-[var(--sp-surface-subtle)] px-2.5 py-2"
+                  >
+                    <Folder class="h-4 w-4 shrink-0 text-[var(--sp-accent)]" />
+                    <div class="min-w-0 flex-1">
+                      <div class="truncate text-xs font-medium text-[var(--sp-text-primary)]">
+                        {{ item.name }}
+                      </div>
+                      <div class="truncate text-[10px] text-[var(--sp-text-muted)]">
+                        {{ item.time }}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </template>
 
-            <!-- 最近使用卡 -->
-            <template v-else-if="card.pluginId === 'core.recent'">
-              <div class="flex items-center gap-2.5 rounded-[var(--sp-radius-control)] bg-[var(--sp-surface-subtle)] px-2.5 py-2.5 text-xs text-[var(--sp-text-secondary)]">
-                <Clock class="h-4 w-4 shrink-0 text-[var(--sp-text-muted)]" />
-                <span>暂无最近打开记录，启用文件托管后将自动记录</span>
-              </div>
-            </template>
+              <template v-else-if="card.pluginId === 'core.recent'">
+                <div class="flex items-center gap-2.5 rounded-[var(--sp-radius-control)] bg-[var(--sp-surface-subtle)] px-2.5 py-2.5 text-xs text-[var(--sp-text-secondary)]">
+                  <Clock class="h-4 w-4 shrink-0 text-[var(--sp-text-muted)]" />
+                  <span>暂无最近打开记录，启用文件托管后将自动记录</span>
+                </div>
+              </template>
+            </div>
+          </section>
+
+          <div
+            v-if="filteredCards.length === 0"
+            class="flex flex-col items-center justify-center rounded-[var(--sp-radius-card)] border border-dashed border-[var(--sp-card-border)] py-10 text-center"
+          >
+            <Sparkles class="h-5 w-5 text-[var(--sp-text-muted)]" />
+            <p class="mt-2 text-xs text-[var(--sp-text-secondary)]">
+              {{ searchQuery ? '没有匹配的卡片' : '当前空间还没有卡片，点击上方「添加卡片」创建' }}
+            </p>
           </div>
-        </section>
-
-        <div
-          v-if="filteredCards.length === 0"
-          class="flex flex-col items-center justify-center rounded-[var(--sp-radius-card)] border border-dashed border-[var(--sp-card-border)] py-10 text-center"
-        >
-          <Sparkles class="h-5 w-5 text-[var(--sp-text-muted)]" />
-          <p class="mt-2 text-xs text-[var(--sp-text-secondary)]">
-            {{ searchQuery ? '没有匹配的卡片' : '当前空间还没有卡片，点击上方「添加卡片」创建' }}
-          </p>
         </div>
-      </div>
-    </SpScrollArea>
+      </SpScrollArea>
 
-    <!-- 底部极简状态条 -->
-    <footer class="flex h-8 shrink-0 items-center justify-between border-t border-[var(--sp-card-border)] px-3.5 text-[11px] text-[var(--sp-text-muted)]">
-      <span class="flex items-center gap-1.5">
-        <Puzzle class="h-3 w-3" />
-        <span>{{ store.state.globalShortcut }} 唤出 · 自动存档</span>
-      </span>
-      <span>{{ store.state.dockSide === 'right' ? '右侧停靠' : '左侧停靠' }}</span>
-    </footer>
+      <!-- 底部极简状态条 -->
+      <footer class="flex h-8 shrink-0 items-center justify-between border-t border-[var(--sp-card-border)] px-3.5 text-[11px] text-[var(--sp-text-muted)]">
+        <span class="flex items-center gap-1.5">
+          <Puzzle class="h-3 w-3" />
+          <span>长按标题拖动排序 · {{ store.state.globalShortcut }} 搜索</span>
+        </span>
+        <span>{{ store.state.dockSide === 'right' ? '右侧停靠' : '左侧停靠' }}</span>
+      </footer>
+    </aside>
 
     <SpContextMenu
       :visible="cardMenu.visible"
@@ -643,7 +787,7 @@ onBeforeUnmount(() => {
       @select="onCardMenuSelect"
     />
 
-    <!-- 自定义卡片重命名弹窗 -->
+    <!-- 重命名弹窗 -->
     <SpModal
       :visible="renameDialog.visible"
       title="重命名卡片"
@@ -656,6 +800,23 @@ onBeforeUnmount(() => {
       </template>
     </SpModal>
 
+    <!-- 红色移除二次确认弹窗（确认后附带 5 秒撤回 Toast） -->
+    <SpModal
+      :visible="deleteTarget !== null"
+      title="移除卡片？"
+      :description="
+        deleteTarget
+          ? `确定要移除「${deleteTarget.title}」吗？移除后可在 5 秒内通过底部提示撤回。`
+          : ''
+      "
+      @close="deleteTarget = null"
+    >
+      <template #footer>
+        <SpButton variant="ghost" @click="deleteTarget = null">取消</SpButton>
+        <SpButton variant="danger" @click="confirmDeleteCard">确认移除</SpButton>
+      </template>
+    </SpModal>
+
     <SpRecoveryModal
       :report="store.state.recovery"
       :busy="recoveryBusy"
@@ -664,5 +825,5 @@ onBeforeUnmount(() => {
     />
 
     <SpToastHost />
-  </aside>
+  </div>
 </template>

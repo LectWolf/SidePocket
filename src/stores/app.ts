@@ -1,20 +1,30 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { ipc } from '@/services/ipc'
-import type { AppStateSnapshot, DockSide, ThemeMode, VisibilityPolicy } from '@/types/app'
+import type {
+  AppStateSnapshot,
+  CardInstance,
+  DockSide,
+  ThemeMode,
+  VisibilityPolicy,
+} from '@/types/app'
 
 const DEFAULT_SNAPSHOT: AppStateSnapshot = {
   dockSide: 'right',
+  dockMonitor: null,
+  monitors: [],
   handleYRatio: 0.48,
   drawerWidth: 352,
   drawerOpen: false,
   drawerPinned: false,
+  launcherOpen: false,
   hoverToOpen: true,
   themeMode: 'system',
   effectiveTheme: 'dark',
   visibilityPolicy: 'non-fullscreen',
   excludedProcesses: [],
   globalShortcut: 'Alt+Space',
+  shortcutError: null,
   launchOnStartup: false,
   vaultPath: '',
   handleSuppressed: false,
@@ -63,11 +73,17 @@ export const useAppStore = defineStore('app', () => {
     }
   }
 
-  const openDrawer = () => ipc.openDrawer()
+  const openDrawer = (fromPointer = false) => ipc.openDrawer(fromPointer)
   const closeDrawer = () => ipc.closeDrawer()
   const toggleDrawer = () => ipc.toggleDrawer()
+  const openLauncher = () => ipc.openLauncher()
+  const closeLauncher = () => ipc.closeLauncher()
+  const toggleLauncher = () => ipc.toggleLauncher()
   const setDrawerPinned = (pinned: boolean) => ipc.setDrawerPinned(pinned)
+  const setDrawerInteractionLocked = (locked: boolean) =>
+    ipc.setDrawerInteractionLocked(locked)
   const setDockSide = (side: DockSide) => ipc.setDockSide(side)
+  const setDockMonitor = (monitorName: string | null) => ipc.setDockMonitor(monitorName)
   const setDrawerWidth = (width: number) => ipc.setDrawerWidth(width)
   const setHoverToOpen = (enabled: boolean) => ipc.setHoverToOpen(enabled)
   const setVisibilityPolicy = (policy: VisibilityPolicy) => ipc.setVisibilityPolicy(policy)
@@ -94,9 +110,11 @@ export const useAppStore = defineStore('app', () => {
       config?: Record<string, unknown>
     },
   ) => ipc.updateCard(cardId, patch)
-  const moveCard = (cardId: string, direction: 'up' | 'down') =>
-    ipc.moveCard(cardId, direction)
+  const reorderCards = (spaceId: string, orderedCardIds: string[]) =>
+    ipc.reorderCards(spaceId, orderedCardIds)
   const deleteCard = (cardId: string) => ipc.deleteCard(cardId)
+  const restoreCard = (card: CardInstance, index?: number) =>
+    ipc.restoreCard(card, index)
 
   const restoreBackup = async (backupId: string) => {
     const snap = await ipc.restoreBackup(backupId)
@@ -112,8 +130,13 @@ export const useAppStore = defineStore('app', () => {
     openDrawer,
     closeDrawer,
     toggleDrawer,
+    openLauncher,
+    closeLauncher,
+    toggleLauncher,
     setDrawerPinned,
+    setDrawerInteractionLocked,
     setDockSide,
+    setDockMonitor,
     setDrawerWidth,
     setHoverToOpen,
     setVisibilityPolicy,
@@ -126,8 +149,9 @@ export const useAppStore = defineStore('app', () => {
     setActiveSpace,
     addCard,
     updateCard,
-    moveCard,
+    reorderCards,
     deleteCard,
+    restoreCard,
     restoreBackup,
     dismissRecovery,
   }

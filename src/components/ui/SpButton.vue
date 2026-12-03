@@ -21,7 +21,7 @@ defineEmits<{
   <button
     type="button"
     :disabled="disabled"
-    class="inline-flex items-center justify-center gap-1.5 rounded-[var(--sp-radius-control)] font-medium transition-all duration-150 outline-none focus-visible:ring-2 focus-visible:ring-[var(--sp-accent)] disabled:pointer-events-none disabled:opacity-45 cursor-pointer active:scale-[0.98]"
+    class="inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-[var(--sp-radius-control)] font-medium transition-all duration-150 outline-none focus-visible:ring-2 focus-visible:ring-[var(--sp-accent)] disabled:pointer-events-none disabled:opacity-45 cursor-pointer active:scale-[0.98]"
     :class="[
       size === 'sm' ? 'h-7 px-2.5 text-xs' : 'h-8 px-3.5 text-[13px]',
       variant === 'primary' &&

@@ -23,8 +23,8 @@ pub fn get_app_state(app: AppHandle) -> AppStateSnapshot {
 }
 
 #[tauri::command]
-pub fn open_drawer(app: AppHandle) {
-    manager::open_drawer(&app);
+pub fn open_drawer(app: AppHandle, from_pointer: Option<bool>) {
+    manager::open_drawer(&app, from_pointer.unwrap_or(false));
 }
 
 #[tauri::command]
@@ -38,13 +38,38 @@ pub fn toggle_drawer(app: AppHandle) {
 }
 
 #[tauri::command]
+pub fn open_launcher(app: AppHandle) {
+    manager::open_launcher(&app);
+}
+
+#[tauri::command]
+pub fn close_launcher(app: AppHandle) {
+    manager::close_launcher(&app);
+}
+
+#[tauri::command]
+pub fn toggle_launcher(app: AppHandle) {
+    manager::toggle_launcher(&app);
+}
+
+#[tauri::command]
 pub fn set_drawer_pinned(app: AppHandle, pinned: bool) {
     manager::set_drawer_pinned(&app, pinned);
 }
 
 #[tauri::command]
+pub fn set_drawer_interaction_locked(app: AppHandle, locked: bool) {
+    manager::set_drawer_interaction_locked(&app, locked);
+}
+
+#[tauri::command]
 pub fn set_dock_side(app: AppHandle, side: DockSide) {
     manager::set_dock_side(&app, side);
+}
+
+#[tauri::command]
+pub fn set_dock_monitor(app: AppHandle, monitor_name: Option<String>) {
+    manager::set_dock_monitor(&app, monitor_name);
 }
 
 #[tauri::command]
@@ -69,11 +94,21 @@ pub fn set_excluded_processes(app: AppHandle, processes: Vec<String>) {
 
 #[tauri::command]
 pub fn set_global_shortcut(app: AppHandle, shortcut: String) -> Result<(), String> {
-    hotkey::register_global_shortcut(&app, &shortcut)?;
+    if let Err(err) = hotkey::register_global_shortcut(&app, &shortcut) {
+        {
+            let state = app.state::<ManagedAppState>();
+            let mut guard = state.0.lock().expect("app state lock poisoned");
+            guard.shortcut_error = Some(err.clone());
+        }
+        manager::emit_state(&app);
+        return Err(err);
+    }
+
     {
         let state = app.state::<ManagedAppState>();
         let mut guard = state.0.lock().expect("app state lock poisoned");
         guard.settings.global_shortcut = shortcut;
+        guard.shortcut_error = None;
         let s = guard.settings.clone();
         let w = guard.workspace.clone();
         guard.storage.save_settings(&s, &w)?;
@@ -108,8 +143,8 @@ pub fn report_system_theme(app: AppHandle, is_dark: bool) {
 }
 
 #[tauri::command]
-pub fn drag_handle_to(app: AppHandle, screen_x: f64, screen_y: f64) {
-    manager::drag_handle_to(&app, screen_x, screen_y);
+pub fn drag_handle_to(app: AppHandle) {
+    manager::drag_handle_to(&app);
 }
 
 #[tauri::command]
@@ -212,48 +247,104 @@ pub fn update_card(
 }
 
 #[tauri::command]
-pub fn move_card(app: AppHandle, card_id: String, direction: String) -> Result<(), String> {
+pub fn reorder_cards(
+    app: AppHandle,
+    space_id: String,
+    ordered_card_ids: Vec<String>,
+) -> Result<(), String> {
     {
         let state = app.state::<ManagedAppState>();
         let mut guard = state.0.lock().expect("app state lock poisoned");
-        if let Some(idx) = guard.workspace.cards.iter().position(|c| c.id == card_id) {
-            let space_id = guard.workspace.cards[idx].space_id.clone();
-            let sibling_indices: Vec<usize> = guard
-                .workspace
-                .cards
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| c.space_id == space_id)
-                .map(|(i, _)| i)
-                .collect();
-            if let Some(pos) = sibling_indices.iter().position(|&i| i == idx) {
-                if direction == "up" && pos > 0 {
-                    guard.workspace.cards.swap(idx, sibling_indices[pos - 1]);
-                } else if direction == "down" && pos + 1 < sibling_indices.len() {
-                    guard.workspace.cards.swap(idx, sibling_indices[pos + 1]);
-                }
-                let s = guard.settings.clone();
-                let w = guard.workspace.clone();
-                guard.storage.save_workspace(&s, &w)?;
+
+        let mut space_cards: Vec<CardInstance> = Vec::new();
+        let mut other_cards: Vec<CardInstance> = Vec::new();
+        for card in guard.workspace.cards.drain(..) {
+            if card.space_id == space_id {
+                space_cards.push(card);
+            } else {
+                other_cards.push(card);
             }
         }
+
+        let mut reordered: Vec<CardInstance> = Vec::with_capacity(space_cards.len());
+        for id in ordered_card_ids {
+            if let Some(pos) = space_cards.iter().position(|c| c.id == id) {
+                reordered.push(space_cards.remove(pos));
+            }
+        }
+        reordered.extend(space_cards);
+
+        other_cards.extend(reordered);
+        guard.workspace.cards = other_cards;
+
+        let s = guard.settings.clone();
+        let w = guard.workspace.clone();
+        guard.storage.save_workspace(&s, &w)?;
     }
     manager::emit_state(&app);
     Ok(())
 }
 
 #[tauri::command]
-pub fn delete_card(app: AppHandle, card_id: String) -> Result<(), String> {
-    {
+pub fn delete_card(
+    app: AppHandle,
+    card_id: String,
+) -> Result<Option<(CardInstance, usize)>, String> {
+    let removed = {
         let state = app.state::<ManagedAppState>();
         let mut guard = state.0.lock().expect("app state lock poisoned");
-        let prev_len = guard.workspace.cards.len();
-        guard.workspace.cards.retain(|c| c.id != card_id);
-        if guard.workspace.cards.len() != prev_len {
+        if let Some(global_idx) = guard.workspace.cards.iter().position(|c| c.id == card_id) {
+            let target_space = guard.workspace.cards[global_idx].space_id.clone();
+            let space_idx = guard
+                .workspace
+                .cards
+                .iter()
+                .filter(|c| c.space_id == target_space)
+                .position(|c| c.id == card_id)
+                .unwrap_or(0);
+            let card = guard.workspace.cards.remove(global_idx);
             let s = guard.settings.clone();
             let w = guard.workspace.clone();
             guard.storage.save_workspace(&s, &w)?;
+            Some((card, space_idx))
+        } else {
+            None
         }
+    };
+    manager::emit_state(&app);
+    Ok(removed)
+}
+
+#[tauri::command]
+pub fn restore_card(
+    app: AppHandle,
+    card: CardInstance,
+    index: Option<usize>,
+) -> Result<(), String> {
+    {
+        let state = app.state::<ManagedAppState>();
+        let mut guard = state.0.lock().expect("app state lock poisoned");
+        if guard.workspace.cards.iter().any(|c| c.id == card.id) {
+            return Ok(());
+        }
+        let target_space = card.space_id.clone();
+        let desired_space_idx = index.unwrap_or(usize::MAX);
+
+        let mut seen_in_space = 0usize;
+        let mut insert_at = guard.workspace.cards.len();
+        for (i, c) in guard.workspace.cards.iter().enumerate() {
+            if c.space_id == target_space {
+                if seen_in_space == desired_space_idx {
+                    insert_at = i;
+                    break;
+                }
+                seen_in_space += 1;
+            }
+        }
+        guard.workspace.cards.insert(insert_at, card);
+        let s = guard.settings.clone();
+        let w = guard.workspace.clone();
+        guard.storage.save_workspace(&s, &w)?;
     }
     manager::emit_state(&app);
     Ok(())
@@ -280,19 +371,27 @@ pub fn create_backup(app: AppHandle) -> Result<BackupSummary, String> {
 
 #[tauri::command]
 pub fn restore_backup(app: AppHandle, backup_id: String) -> Result<AppStateSnapshot, String> {
-    {
+    let shortcut = {
         let state = app.state::<ManagedAppState>();
         let mut guard = state.0.lock().expect("app state lock poisoned");
         let (settings, workspace) = guard.storage.restore_backup(&backup_id)?;
         guard.settings = settings;
         guard.workspace = workspace;
         guard.recovery = RecoveryReport::default();
-        let shortcut = guard.settings.global_shortcut.clone();
         let startup = guard.settings.launch_on_startup;
+        let shortcut = guard.settings.global_shortcut.clone();
         drop(guard);
-        let _ = hotkey::register_global_shortcut(&app, &shortcut);
         let _ = autostart::sync_autostart(&app, startup);
+        shortcut
+    };
+
+    let err = hotkey::register_global_shortcut(&app, &shortcut).err();
+    {
+        let state = app.state::<ManagedAppState>();
+        let mut guard = state.0.lock().expect("app state lock poisoned");
+        guard.shortcut_error = err;
     }
+
     manager::apply_restored_state(&app);
     Ok(manager::get_snapshot(&app))
 }
@@ -370,7 +469,13 @@ pub async fn import_backup_dialog(app: AppHandle) -> Result<Option<AppStateSnaps
         )
     };
 
-    let _ = hotkey::register_global_shortcut(&app, &shortcut);
+    let err = hotkey::register_global_shortcut(&app, &shortcut).err();
+    {
+        let state = app.state::<ManagedAppState>();
+        let mut guard = state.0.lock().expect("app state lock poisoned");
+        guard.shortcut_error = err;
+    }
+
     let _ = autostart::sync_autostart(&app, startup);
     manager::apply_restored_state(&app);
     Ok(Some(manager::get_snapshot(&app)))

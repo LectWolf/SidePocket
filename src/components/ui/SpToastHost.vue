@@ -1,7 +1,13 @@
 <script setup lang="ts">
-import { useToast } from '@/composables/useToast'
+import { useToast, type ToastItem } from '@/composables/useToast'
 
 const { toasts, dismiss } = useToast()
+
+async function runAction(item: ToastItem) {
+  if (!item.action) return
+  dismiss(item.id)
+  await item.action.onClick()
+}
 </script>
 
 <template>
@@ -15,15 +21,13 @@ const { toasts, dismiss } = useToast()
         leave-from-class="opacity-100 translate-y-0 scale-100"
         leave-to-class="opacity-0 translate-y-1 scale-95"
       >
-        <button
+        <div
           v-for="item in toasts"
           :key="item.id"
-          type="button"
-          class="sp-popover-surface pointer-events-auto flex items-center gap-2 rounded-full px-3.5 py-1.5 text-xs font-medium text-[var(--sp-text-primary)] cursor-pointer"
-          @click="dismiss(item.id)"
+          class="sp-popover-surface pointer-events-auto flex items-center gap-2 rounded-full py-1.5 pl-3.5 pr-2 text-xs font-medium text-[var(--sp-text-primary)]"
         >
           <span
-            class="h-1.5 w-1.5 rounded-full"
+            class="h-1.5 w-1.5 shrink-0 rounded-full"
             :class="{
               'bg-[var(--sp-accent)]': item.tone === 'info',
               'bg-[var(--sp-success)]': item.tone === 'success',
@@ -31,8 +35,22 @@ const { toasts, dismiss } = useToast()
               'bg-[var(--sp-danger)]': item.tone === 'danger',
             }"
           />
-          <span>{{ item.message }}</span>
-        </button>
+          <button
+            type="button"
+            class="cursor-pointer whitespace-nowrap"
+            @click="dismiss(item.id)"
+          >
+            {{ item.message }}
+          </button>
+          <button
+            v-if="item.action"
+            type="button"
+            class="ml-0.5 rounded-full bg-[var(--sp-accent-soft)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--sp-accent-text)] hover:brightness-110 cursor-pointer whitespace-nowrap"
+            @click="runAction(item)"
+          >
+            {{ item.action.label }}
+          </button>
+        </div>
       </TransitionGroup>
     </div>
   </Teleport>

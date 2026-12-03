@@ -11,11 +11,19 @@ import type {
 
 export const ipc = {
   getAppState: () => invoke<AppStateSnapshot>('get_app_state'),
-  openDrawer: () => invoke<void>('open_drawer'),
+  openDrawer: (fromPointer = false) =>
+    invoke<void>('open_drawer', { fromPointer }),
   closeDrawer: () => invoke<void>('close_drawer'),
   toggleDrawer: () => invoke<void>('toggle_drawer'),
+  openLauncher: () => invoke<void>('open_launcher'),
+  closeLauncher: () => invoke<void>('close_launcher'),
+  toggleLauncher: () => invoke<void>('toggle_launcher'),
   setDrawerPinned: (pinned: boolean) => invoke<void>('set_drawer_pinned', { pinned }),
+  setDrawerInteractionLocked: (locked: boolean) =>
+    invoke<void>('set_drawer_interaction_locked', { locked }),
   setDockSide: (side: DockSide) => invoke<void>('set_dock_side', { side }),
+  setDockMonitor: (monitorName: string | null) =>
+    invoke<void>('set_dock_monitor', { monitorName }),
   setDrawerWidth: (width: number) => invoke<void>('set_drawer_width', { width }),
   setHoverToOpen: (enabled: boolean) => invoke<void>('set_hover_to_open', { enabled }),
   setVisibilityPolicy: (policy: VisibilityPolicy) =>
@@ -28,8 +36,7 @@ export const ipc = {
     invoke<void>('set_launch_on_startup', { enabled }),
   setThemeMode: (mode: ThemeMode) => invoke<void>('set_theme_mode', { mode }),
   reportSystemTheme: (isDark: boolean) => invoke<void>('report_system_theme', { isDark }),
-  dragHandleTo: (screenX: number, screenY: number) =>
-    invoke<void>('drag_handle_to', { screenX, screenY }),
+  dragHandleTo: () => invoke<void>('drag_handle_to'),
   openSettings: () => invoke<void>('open_settings'),
   exitApp: () => invoke<void>('exit_app'),
 
@@ -50,9 +57,12 @@ export const ipc = {
       config?: Record<string, unknown>
     },
   ) => invoke<void>('update_card', { cardId, ...patch }),
-  moveCard: (cardId: string, direction: 'up' | 'down') =>
-    invoke<void>('move_card', { cardId, direction }),
-  deleteCard: (cardId: string) => invoke<void>('delete_card', { cardId }),
+  reorderCards: (spaceId: string, orderedCardIds: string[]) =>
+    invoke<void>('reorder_cards', { spaceId, orderedCardIds }),
+  deleteCard: (cardId: string) =>
+    invoke<[CardInstance, number] | null>('delete_card', { cardId }),
+  restoreCard: (card: CardInstance, index?: number) =>
+    invoke<void>('restore_card', { card, index }),
 
   // 备份与异常恢复
   listBackups: () => invoke<BackupSummary[]>('list_backups'),
@@ -65,4 +75,6 @@ export const ipc = {
 
   onStateChanged: (handler: (snapshot: AppStateSnapshot) => void): Promise<UnlistenFn> =>
     listen<AppStateSnapshot>('app:state-changed', (event) => handler(event.payload)),
+  onLauncherOpened: (handler: () => void): Promise<UnlistenFn> =>
+    listen<void>('launcher:opened', () => handler()),
 }

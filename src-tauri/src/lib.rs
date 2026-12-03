@@ -9,6 +9,7 @@ use std::sync::Mutex;
 use state::{AppRuntimeState, ManagedAppState};
 use tauri::Manager;
 use tauri_plugin_autostart::MacosLauncher;
+use tauri_plugin_global_shortcut::ShortcutState;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -17,16 +18,23 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            windows::manager::open_drawer(app);
+            windows::manager::open_drawer(app, false);
         }))
-        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, _shortcut, event| {
+                    if event.state() == ShortcutState::Pressed {
+                        windows::manager::toggle_launcher(app);
+                    }
+                })
+                .build(),
+        )
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
             None,
         ))
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
-            // 同步当前系统真实自启状态（如果与配置不一致则以系统为准或保持）
             if initial_state.settings.launch_on_startup {
                 let _ = autostart::sync_autostart(app.handle(), true);
             } else {
@@ -34,9 +42,12 @@ pub fn run() {
                     autostart::is_autostart_enabled(app.handle());
             }
 
+            if let Err(err) = hotkey::register_global_shortcut(app.handle(), &initial_shortcut) {
+                initial_state.shortcut_error = Some(err);
+            }
+
             app.manage(ManagedAppState(Mutex::new(initial_state)));
             windows::manager::init_windows(app.handle());
-            let _ = hotkey::register_global_shortcut(app.handle(), &initial_shortcut);
             windows::visibility::start_visibility_watcher(app.handle().clone());
             Ok(())
         })
@@ -45,8 +56,13 @@ pub fn run() {
             commands::open_drawer,
             commands::close_drawer,
             commands::toggle_drawer,
+            commands::open_launcher,
+            commands::close_launcher,
+            commands::toggle_launcher,
             commands::set_drawer_pinned,
+            commands::set_drawer_interaction_locked,
             commands::set_dock_side,
+            commands::set_dock_monitor,
             commands::set_drawer_width,
             commands::set_hover_to_open,
             commands::set_visibility_policy,
@@ -61,8 +77,9 @@ pub fn run() {
             commands::set_active_space,
             commands::add_card,
             commands::update_card,
-            commands::move_card,
+            commands::reorder_cards,
             commands::delete_card,
+            commands::restore_card,
             commands::list_backups,
             commands::create_backup,
             commands::restore_backup,

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { ArrowLeftRight, FolderOpen, Power, Settings } from 'lucide-vue-next'
+import { ArrowLeftRight, FolderOpen, Power, Search, Settings } from 'lucide-vue-next'
 import SidePocketMark from '@/components/common/SidePocketMark.vue'
 import SpContextMenu from '@/components/ui/SpContextMenu.vue'
 import { ipc } from '@/services/ipc'
@@ -14,8 +14,6 @@ const menuState = ref({ visible: false, x: 0, y: 0 })
 
 let hoverOpenTimer: number | undefined
 let rafPending = false
-let latestScreenX = 0
-let latestScreenY = 0
 let dragStartY = 0
 let dragStartX = 0
 let dragMoved = false
@@ -24,6 +22,7 @@ const isRight = computed(() => store.state.dockSide === 'right')
 
 const menuItems = computed<ContextMenuItem[]>(() => [
   { id: 'open', label: '打开侧栏', icon: FolderOpen },
+  { id: 'launcher', label: '打开快捷搜索', icon: Search },
   { id: 'settings', label: '打开设置', icon: Settings },
   {
     id: 'flip',
@@ -39,7 +38,7 @@ function onMouseEnter() {
   if (store.state.hoverToOpen && !dragging.value && !menuState.value.visible) {
     window.clearTimeout(hoverOpenTimer)
     hoverOpenTimer = window.setTimeout(() => {
-      void store.openDrawer()
+      void store.openDrawer(true)
     }, 120)
   }
 }
@@ -64,13 +63,11 @@ function onGripPointerMove(e: PointerEvent) {
   if (Math.abs(e.screenX - dragStartX) > 3 || Math.abs(e.screenY - dragStartY) > 3) {
     dragMoved = true
   }
-  latestScreenX = e.screenX
-  latestScreenY = e.screenY
   if (!rafPending) {
     rafPending = true
     window.requestAnimationFrame(() => {
       rafPending = false
-      void ipc.dragHandleTo(latestScreenX, latestScreenY)
+      void ipc.dragHandleTo()
     })
   }
 }
@@ -90,7 +87,7 @@ function onPillClick() {
     dragMoved = false
     return
   }
-  void store.openDrawer()
+  void store.openDrawer(true)
 }
 
 function onContextMenu(e: MouseEvent) {
@@ -103,7 +100,8 @@ function onContextMenu(e: MouseEvent) {
 }
 
 function onMenuSelect(id: string) {
-  if (id === 'open') void store.openDrawer()
+  if (id === 'open') void store.openDrawer(true)
+  else if (id === 'launcher') void store.openLauncher()
   else if (id === 'settings') void store.openSettings()
   else if (id === 'flip') void store.setDockSide(isRight.value ? 'left' : 'right')
   else if (id === 'exit') void store.exitApp()
@@ -141,7 +139,6 @@ onBeforeUnmount(() => {
         boxShadow: 'var(--sp-shadow-sm)',
       }"
     >
-      <!-- 顶部触发按钮：点击展开侧栏 -->
       <button
         type="button"
         aria-label="打开 SidePocket 侧栏"
@@ -151,7 +148,6 @@ onBeforeUnmount(() => {
         <SidePocketMark :size="18" />
       </button>
 
-      <!-- 底部 6 点握把：按住可上下拖动位置与左右换边 -->
       <div
         role="slider"
         aria-label="拖动调整胶囊位置"

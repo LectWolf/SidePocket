@@ -3,6 +3,15 @@ export type ThemeMode = 'system' | 'dark' | 'light'
 export type EffectiveTheme = 'dark' | 'light'
 export type VisibilityPolicy = 'non-fullscreen' | 'desktop-only' | 'hidden'
 
+export interface MonitorDescriptor {
+  name: string
+  label: string
+  width: number
+  height: number
+  scale: number
+  isPrimary: boolean
+}
+
 export interface SpaceTab {
   id: string
   name: string
@@ -47,16 +56,20 @@ export interface RecoveryReport {
 
 export interface AppStateSnapshot {
   dockSide: DockSide
+  dockMonitor: string | null
+  monitors: MonitorDescriptor[]
   handleYRatio: number
   drawerWidth: number
   drawerOpen: boolean
   drawerPinned: boolean
+  launcherOpen: boolean
   hoverToOpen: boolean
   themeMode: ThemeMode
   effectiveTheme: EffectiveTheme
   visibilityPolicy: VisibilityPolicy
   excludedProcesses: string[]
   globalShortcut: string
+  shortcutError: string | null
   launchOnStartup: boolean
   vaultPath: string
   handleSuppressed: boolean

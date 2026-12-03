@@ -12,6 +12,7 @@ import {
   Power,
   Puzzle,
   RotateCcw,
+  Search,
   ShieldCheck,
   Sliders,
   Upload,
@@ -71,6 +72,26 @@ const dockOptions: { value: DockSide; label: string }[] = [
   { value: 'right', label: '屏幕右侧' },
 ]
 
+const monitorOptions = computed<SelectOption[]>(() => {
+  const list: SelectOption[] = [
+    {
+      value: '__primary__',
+      label: '跟随主显示器',
+      description: '自动停靠在 Windows 主屏幕上',
+    },
+  ]
+  for (const m of store.state.monitors) {
+    list.push({
+      value: m.name,
+      label: m.label,
+      description: `DPI 缩放 ${Math.round(m.scale * 100)}%`,
+    })
+  }
+  return list
+})
+
+const selectedMonitorValue = computed(() => store.state.dockMonitor ?? '__primary__')
+
 const visibilityOptions: SelectOption<VisibilityPolicy>[] = [
   {
     value: 'non-fullscreen',
@@ -120,10 +141,16 @@ async function onStartupToggle(val: boolean) {
 async function onShortcutChange(shortcut: string) {
   try {
     await store.setGlobalShortcut(shortcut)
-    toast.show(`全局快捷键已更新为 ${shortcut}`, 'success')
+    toast.show(`快捷搜索热键已更新为 ${shortcut}`, 'success')
   } catch (err) {
-    toast.show(String(err), 'danger')
+    toast.show(String(err), 'danger', 4200)
   }
+}
+
+function onMonitorChange(value: string) {
+  const next = value === '__primary__' ? null : value
+  void store.setDockMonitor(next)
+  toast.show('停靠显示器已切换')
 }
 
 function onVisibilityChange(policy: VisibilityPolicy) {
@@ -228,84 +255,97 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="h-full w-full p-[1px]">
-    <div class="sp-glass-drawer flex h-full w-full flex-col overflow-hidden rounded-[14px]">
-      <SpWindowBar title="SidePocket 设置" subtitle="v0.1.0">
-        <template #icon>
-          <SidePocketMark :size="18" />
-        </template>
-      </SpWindowBar>
+  <!-- 贴合 Windows 11 原生 DWM 圆角与 Acrylic，无多余外边框与内边距避免双圈轮廓 -->
+  <div class="flex h-full w-full flex-col overflow-hidden bg-[var(--sp-drawer-bg)]">
+    <SpWindowBar title="SidePocket 设置" subtitle="v0.1.0">
+      <template #icon>
+        <SidePocketMark :size="18" />
+      </template>
+    </SpWindowBar>
 
-      <div class="flex min-h-0 flex-1">
-        <!-- 左侧导航栏 -->
-        <nav class="flex w-[196px] shrink-0 flex-col justify-between border-r border-[var(--sp-card-border)] p-3">
-          <div class="space-y-1">
-            <button
-              v-for="item in navItems"
-              :key="item.id"
-              type="button"
-              class="flex w-full items-center gap-2.5 rounded-[var(--sp-radius-control)] px-3 py-2 text-left text-[13px] font-medium transition-all cursor-pointer"
-              :class="
-                activeSection === item.id
-                  ? 'bg-[var(--sp-accent-soft)] text-[var(--sp-accent-text)]'
-                  : 'text-[var(--sp-text-secondary)] hover:bg-[var(--sp-surface-subtle)] hover:text-[var(--sp-text-primary)]'
-              "
-              @click="activeSection = item.id"
-            >
-              <component :is="item.icon" class="h-4 w-4 shrink-0" />
-              <span>{{ item.label }}</span>
-            </button>
+    <div class="flex min-h-0 flex-1">
+      <!-- 左侧导航栏 -->
+      <nav class="flex w-[196px] shrink-0 flex-col justify-between border-r border-[var(--sp-card-border)] p-3">
+        <div class="space-y-1">
+          <button
+            v-for="item in navItems"
+            :key="item.id"
+            type="button"
+            class="flex w-full items-center gap-2.5 rounded-[var(--sp-radius-control)] px-3 py-2 text-left text-[13px] font-medium transition-all cursor-pointer"
+            :class="
+              activeSection === item.id
+                ? 'bg-[var(--sp-accent-soft)] text-[var(--sp-accent-text)]'
+                : 'text-[var(--sp-text-secondary)] hover:bg-[var(--sp-surface-subtle)] hover:text-[var(--sp-text-primary)]'
+            "
+            @click="activeSection = item.id"
+          >
+            <component :is="item.icon" class="h-4 w-4 shrink-0" />
+            <span>{{ item.label }}</span>
+          </button>
+        </div>
+
+        <div class="border-t border-[var(--sp-card-border)] pt-3">
+          <SpButton
+            variant="danger"
+            class="w-full justify-start"
+            @click="exitConfirmVisible = true"
+          >
+            <Power class="h-3.5 w-3.5" />
+            <span>退出 SidePocket</span>
+          </SpButton>
+        </div>
+      </nav>
+
+      <!-- 右侧内容区 -->
+      <SpScrollArea>
+        <main class="space-y-4 p-6">
+          <div>
+            <h1 class="text-base font-semibold text-[var(--sp-text-primary)]">
+              {{ currentSectionTitle }}
+            </h1>
+            <p class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
+              无系统托盘设计 · 所有变更自动原子写盘并实时同步至全部窗口
+            </p>
           </div>
 
-          <div class="border-t border-[var(--sp-card-border)] pt-3">
-            <SpButton
-              variant="danger"
-              class="w-full justify-start"
-              @click="exitConfirmVisible = true"
-            >
-              <Power class="h-3.5 w-3.5" />
-              <span>退出 SidePocket</span>
-            </SpButton>
-          </div>
-        </nav>
-
-        <!-- 右侧内容区 -->
-        <SpScrollArea>
-          <main class="space-y-4 p-6">
-            <div>
-              <h1 class="text-base font-semibold text-[var(--sp-text-primary)]">
-                {{ currentSectionTitle }}
-              </h1>
-              <p class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
-                无系统托盘设计 · 所有变更自动原子写盘并实时同步至全部窗口
-              </p>
-            </div>
-
-            <!-- 常规与启动 -->
-            <template v-if="activeSection === 'general'">
-              <div class="sp-glass-card divide-y divide-[var(--sp-card-border)] rounded-[var(--sp-radius-card)]">
-                <div class="flex items-center justify-between gap-4 p-4">
-                  <div>
-                    <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
-                      开机自动启动
-                    </div>
-                    <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
-                      登录 Windows 后静默贴边启动悬浮胶囊
-                    </div>
+          <!-- 常规与启动 -->
+          <template v-if="activeSection === 'general'">
+            <div class="sp-glass-card divide-y divide-[var(--sp-card-border)] rounded-[var(--sp-radius-card)]">
+              <div class="flex items-center justify-between gap-4 p-4">
+                <div>
+                  <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
+                    开机自动启动
                   </div>
-                  <SpSwitch
-                    :model-value="store.state.launchOnStartup"
-                    @update:model-value="onStartupToggle"
-                  />
+                  <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
+                    登录 Windows 后静默贴边启动悬浮胶囊
+                  </div>
                 </div>
+                <SpSwitch
+                  :model-value="store.state.launchOnStartup"
+                  @update:model-value="onStartupToggle"
+                />
+              </div>
 
-                <div class="flex items-center justify-between gap-4 p-4">
+              <div class="space-y-2.5 p-4">
+                <div class="flex items-center justify-between gap-4">
                   <div>
-                    <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
-                      全局唤出快捷键
+                    <div class="flex items-center gap-2 text-[13px] font-medium text-[var(--sp-text-primary)]">
+                      <span>快捷搜索浮窗快捷键</span>
+                      <span
+                        v-if="!store.state.shortcutError"
+                        class="rounded-full bg-[var(--sp-success-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--sp-success)]"
+                      >
+                        已生效
+                      </span>
+                      <span
+                        v-else
+                        class="rounded-full bg-[var(--sp-danger-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--sp-danger)]"
+                      >
+                        未生效 / 冲突
+                      </span>
                     </div>
                     <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
-                      在任意窗口或隐藏胶囊状态下随时展开/收起侧栏
+                      在屏幕中央唤出快速搜索与最近使用浮窗（若 Alt+Space 被系统或工具占用，请录制如 Alt+Q）
                     </div>
                   </div>
                   <SpHotkeyRecorder
@@ -313,330 +353,352 @@ onBeforeUnmount(() => {
                     @update:model-value="onShortcutChange"
                   />
                 </div>
-
-                <div class="flex items-center justify-between gap-4 p-4">
-                  <div>
-                    <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
-                      单实例唤醒保护
-                    </div>
-                    <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
-                      再次运行程序自动唤出侧栏抽屉，配合全局热键彻底避免无托盘失联
-                    </div>
-                  </div>
-                  <span class="rounded-full bg-[var(--sp-success-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--sp-success)]">
-                    已启用
-                  </span>
+                <div
+                  v-if="store.state.shortcutError"
+                  class="rounded-[var(--sp-radius-control)] bg-[var(--sp-danger-soft)] px-3 py-2 text-xs text-[var(--sp-danger)]"
+                >
+                  {{ store.state.shortcutError }}
                 </div>
               </div>
 
-              <div class="sp-glass-card flex items-center justify-between gap-4 rounded-[var(--sp-radius-card)] p-4">
+              <div class="flex items-center justify-between gap-4 p-4">
                 <div>
                   <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
-                    立即预览侧栏
+                    单实例唤醒保护
                   </div>
                   <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
-                    从屏幕边缘滑出 SidePocket 侧栏主界面
+                    再次运行程序自动唤出侧栏抽屉，防止无托盘失联
                   </div>
                 </div>
-                <SpButton variant="primary" size="sm" @click="store.openDrawer()">
+                <span class="rounded-full bg-[var(--sp-success-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--sp-success)]">
+                  已启用
+                </span>
+              </div>
+            </div>
+
+            <div class="sp-glass-card flex items-center justify-between gap-4 rounded-[var(--sp-radius-card)] p-4">
+              <div>
+                <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
+                  快速预览入口
+                </div>
+                <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
+                  立即预览居中快速搜索浮窗或边缘侧栏抽屉
+                </div>
+              </div>
+              <div class="flex shrink-0 items-center gap-2">
+                <SpButton variant="secondary" size="sm" @click="store.openLauncher()">
+                  <Search class="h-3.5 w-3.5" />
+                  <span>快捷搜索</span>
+                </SpButton>
+                <SpButton variant="primary" size="sm" @click="store.openDrawer(false)">
                   展开侧栏
                 </SpButton>
               </div>
-            </template>
+            </div>
+          </template>
 
-            <!-- 外观与主题 -->
-            <template v-else-if="activeSection === 'appearance'">
-              <div class="sp-glass-card divide-y divide-[var(--sp-card-border)] rounded-[var(--sp-radius-card)]">
-                <div class="flex items-center justify-between gap-4 p-4">
-                  <div>
-                    <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
-                      颜色主题
-                    </div>
-                    <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
-                      同步更新侧栏毛玻璃底色、Windows DWM 与所有卡片插件
-                    </div>
-                  </div>
-                  <SpSegmented
-                    :model-value="store.state.themeMode"
-                    :options="themeOptions"
-                    @update:model-value="store.setThemeMode($event)"
-                  />
-                </div>
-
-                <div class="flex items-center justify-between gap-4 p-4">
-                  <div>
-                    <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
-                      侧栏抽屉宽度
-                    </div>
-                    <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
-                      调节展开后侧栏抽屉的逻辑像素宽度
-                    </div>
-                  </div>
-                  <SpSegmented
-                    :model-value="store.state.drawerWidth"
-                    :options="widthOptions"
-                    @update:model-value="store.setDrawerWidth($event)"
-                  />
-                </div>
-              </div>
-            </template>
-
-            <!-- 显示与停靠 -->
-            <template v-else-if="activeSection === 'display'">
-              <div class="sp-glass-card divide-y divide-[var(--sp-card-border)] rounded-[var(--sp-radius-card)]">
-                <div class="flex items-center justify-between gap-4 p-4">
-                  <div>
-                    <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
-                      屏幕停靠边缘
-                    </div>
-                    <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
-                      也可以直接按住悬浮胶囊底部 6 点握把拖过屏幕中线换边
-                    </div>
-                  </div>
-                  <SpSegmented
-                    :model-value="store.state.dockSide"
-                    :options="dockOptions"
-                    @update:model-value="store.setDockSide($event)"
-                  />
-                </div>
-
-                <div class="flex items-center justify-between gap-4 p-4">
-                  <div>
-                    <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
-                      鼠标悬停自动滑出侧栏
-                    </div>
-                    <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
-                      鼠标放到悬浮胶囊上 120ms 自动平滑滑出侧栏
-                    </div>
-                  </div>
-                  <SpSwitch
-                    :model-value="store.state.hoverToOpen"
-                    @update:model-value="store.setHoverToOpen($event)"
-                  />
-                </div>
-
-                <div class="flex items-center justify-between gap-4 p-4">
-                  <div>
-                    <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
-                      胶囊显示避让策略
-                    </div>
-                    <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
-                      实时监测全屏应用、桌面状态与进程黑名单，避免胶囊遮挡前景窗口
-                    </div>
-                  </div>
-                  <SpSelect
-                    :model-value="store.state.visibilityPolicy"
-                    :options="visibilityOptions"
-                    @update:model-value="onVisibilityChange"
-                  />
-                </div>
-              </div>
-
-              <!-- 进程避让黑名单 -->
-              <div class="sp-glass-card space-y-3 rounded-[var(--sp-radius-card)] p-4">
+          <!-- 外观与主题 -->
+          <template v-else-if="activeSection === 'appearance'">
+            <div class="sp-glass-card divide-y divide-[var(--sp-card-border)] rounded-[var(--sp-radius-card)]">
+              <div class="flex items-center justify-between gap-4 p-4">
                 <div>
                   <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
-                    应用避让黑名单
+                    颜色主题
                   </div>
                   <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
-                    当以下进程位于前台窗口时自动隐藏悬浮胶囊（输入进程名，如 vlc.exe）
+                    同步更新侧栏毛玻璃底色、Windows DWM 与所有卡片插件
                   </div>
                 </div>
+                <SpSegmented
+                  :model-value="store.state.themeMode"
+                  :options="themeOptions"
+                  @update:model-value="store.setThemeMode($event)"
+                />
+              </div>
 
-                <div class="flex items-center gap-2">
-                  <SpInput
-                    v-model="processInput"
-                    placeholder="输入进程名（如 obs64.exe 或 game.exe）..."
-                    @keydown.enter="addExcludedProcess"
-                  />
-                  <SpButton variant="secondary" size="sm" @click="addExcludedProcess">
-                    <Plus class="h-3.5 w-3.5" />
-                    <span>添加</span>
+              <div class="flex items-center justify-between gap-4 p-4">
+                <div>
+                  <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
+                    侧栏抽屉宽度
+                  </div>
+                  <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
+                    调节展开后侧栏抽屉的逻辑像素宽度
+                  </div>
+                </div>
+                <SpSegmented
+                  :model-value="store.state.drawerWidth"
+                  :options="widthOptions"
+                  @update:model-value="store.setDrawerWidth($event)"
+                />
+              </div>
+            </div>
+          </template>
+
+          <!-- 显示与停靠 -->
+          <template v-else-if="activeSection === 'display'">
+            <div class="sp-glass-card divide-y divide-[var(--sp-card-border)] rounded-[var(--sp-radius-card)]">
+              <div class="flex items-center justify-between gap-4 p-4">
+                <div>
+                  <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
+                    停靠显示器
+                  </div>
+                  <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
+                    支持多屏不同分辨率与独立 DPI 缩放；也可直接拖住胶囊跨越屏幕
+                  </div>
+                </div>
+                <SpSelect
+                  :model-value="selectedMonitorValue"
+                  :options="monitorOptions"
+                  @update:model-value="onMonitorChange"
+                />
+              </div>
+
+              <div class="flex items-center justify-between gap-4 p-4">
+                <div>
+                  <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
+                    屏幕停靠边缘
+                  </div>
+                  <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
+                    也可以直接按住悬浮胶囊底部 6 点握把拖过屏幕中线换边
+                  </div>
+                </div>
+                <SpSegmented
+                  :model-value="store.state.dockSide"
+                  :options="dockOptions"
+                  @update:model-value="store.setDockSide($event)"
+                />
+              </div>
+
+              <div class="flex items-center justify-between gap-4 p-4">
+                <div>
+                  <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
+                    鼠标悬停自动滑出侧栏
+                  </div>
+                  <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
+                    鼠标放到悬浮胶囊上 120ms 平滑滑出，移开鼠标自动收起
+                  </div>
+                </div>
+                <SpSwitch
+                  :model-value="store.state.hoverToOpen"
+                  @update:model-value="store.setHoverToOpen($event)"
+                />
+              </div>
+
+              <div class="flex items-center justify-between gap-4 p-4">
+                <div>
+                  <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
+                    胶囊显示避让策略
+                  </div>
+                  <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
+                    实时监测全屏应用、桌面状态与进程黑名单，避免胶囊遮挡前景窗口
+                  </div>
+                </div>
+                <SpSelect
+                  :model-value="store.state.visibilityPolicy"
+                  :options="visibilityOptions"
+                  @update:model-value="onVisibilityChange"
+                />
+              </div>
+            </div>
+
+            <!-- 进程避让黑名单 -->
+            <div class="sp-glass-card space-y-3 rounded-[var(--sp-radius-card)] p-4">
+              <div>
+                <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
+                  应用避让黑名单
+                </div>
+                <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
+                  当以下进程位于前台窗口时自动隐藏悬浮胶囊（输入进程名，如 vlc.exe）
+                </div>
+              </div>
+
+              <div class="flex items-center gap-2">
+                <SpInput
+                  v-model="processInput"
+                  placeholder="输入进程名（如 obs64.exe 或 game.exe）..."
+                  @keydown.enter="addExcludedProcess"
+                />
+                <SpButton variant="secondary" size="sm" @click="addExcludedProcess">
+                  <Plus class="h-3.5 w-3.5" />
+                  <span>添加</span>
+                </SpButton>
+              </div>
+
+              <div v-if="store.state.excludedProcesses.length > 0" class="flex flex-wrap gap-1.5">
+                <span
+                  v-for="proc in store.state.excludedProcesses"
+                  :key="proc"
+                  class="inline-flex items-center gap-1.5 rounded-full border border-[var(--sp-card-border)] bg-[var(--sp-surface-subtle)] px-2.5 py-1 text-xs text-[var(--sp-text-primary)]"
+                >
+                  <span>{{ proc }}</span>
+                  <button
+                    type="button"
+                    aria-label="移除进程"
+                    class="rounded-full text-[var(--sp-text-muted)] hover:text-[var(--sp-danger)] cursor-pointer"
+                    @click="removeExcludedProcess(proc)"
+                  >
+                    <X class="h-3 w-3" />
+                  </button>
+                </span>
+              </div>
+              <p v-else class="text-[11px] text-[var(--sp-text-muted)]">
+                暂无黑名单进程
+              </p>
+            </div>
+          </template>
+
+          <!-- 空间与存档 -->
+          <template v-else-if="activeSection === 'storage'">
+            <div class="sp-glass-card flex items-center justify-between gap-4 rounded-[var(--sp-radius-card)] p-4">
+              <div class="flex items-start gap-3">
+                <AlertTriangle
+                  v-if="store.state.recovery.hasIssues"
+                  class="mt-0.5 h-4 w-4 shrink-0 text-[var(--sp-danger)]"
+                />
+                <ShieldCheck
+                  v-else
+                  class="mt-0.5 h-4 w-4 shrink-0 text-[var(--sp-success)]"
+                />
+                <div>
+                  <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
+                    {{
+                      store.state.recovery.hasIssues
+                        ? '检测到配置校验异常'
+                        : '数据完整性正常 · SHA-256 已校验'
+                    }}
+                  </div>
+                  <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
+                    原子写入保护 + 自动保留最近 10 份滚动快照，损坏绝不静默丢失
+                  </div>
+                </div>
+              </div>
+
+              <SpButton
+                size="sm"
+                variant="primary"
+                :disabled="backupBusy"
+                @click="handleCreateBackup"
+              >
+                <Archive class="h-3.5 w-3.5" />
+                <span>立即存档</span>
+              </SpButton>
+            </div>
+
+            <div class="sp-glass-card divide-y divide-[var(--sp-card-border)] rounded-[var(--sp-radius-card)]">
+              <div class="flex items-center justify-between gap-4 p-4">
+                <div class="min-w-0">
+                  <div class="flex items-center gap-2 text-[13px] font-medium text-[var(--sp-text-primary)]">
+                    <FolderCog class="h-4 w-4 text-[var(--sp-accent)]" />
+                    <span>本地托管空间路径（Vault）</span>
+                  </div>
+                  <div class="mt-1 truncate text-xs text-[var(--sp-text-muted)]">
+                    {{ store.state.vaultPath }}（Phase 3 启用真实文件拖入归档）
+                  </div>
+                </div>
+              </div>
+
+              <div class="flex items-center justify-between gap-4 p-4">
+                <div class="min-w-0">
+                  <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
+                    手动导出与导入配置
+                  </div>
+                  <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
+                    导出或还原包含完整设置、空间卡片与 SHA-256 签名的 `.spbackup.json`
+                  </div>
+                </div>
+                <div class="flex shrink-0 items-center gap-2">
+                  <SpButton size="sm" variant="secondary" @click="handleExportBackup">
+                    <Download class="h-3.5 w-3.5" />
+                    <span>导出</span>
+                  </SpButton>
+                  <SpButton size="sm" variant="secondary" @click="handleImportBackup">
+                    <Upload class="h-3.5 w-3.5" />
+                    <span>导入</span>
                   </SpButton>
                 </div>
-
-                <div v-if="store.state.excludedProcesses.length > 0" class="flex flex-wrap gap-1.5">
-                  <span
-                    v-for="proc in store.state.excludedProcesses"
-                    :key="proc"
-                    class="inline-flex items-center gap-1.5 rounded-full border border-[var(--sp-card-border)] bg-[var(--sp-surface-subtle)] px-2.5 py-1 text-xs text-[var(--sp-text-primary)]"
-                  >
-                    <span>{{ proc }}</span>
-                    <button
-                      type="button"
-                      aria-label="移除进程"
-                      class="rounded-full text-[var(--sp-text-muted)] hover:text-[var(--sp-danger)] cursor-pointer"
-                      @click="removeExcludedProcess(proc)"
-                    >
-                      <X class="h-3 w-3" />
-                    </button>
-                  </span>
-                </div>
-                <p v-else class="text-[11px] text-[var(--sp-text-muted)]">
-                  暂无黑名单进程
-                </p>
               </div>
-            </template>
+            </div>
 
-            <!-- 空间与存档 -->
-            <template v-else-if="activeSection === 'storage'">
-              <!-- 健康校验状态卡片 -->
-              <div class="sp-glass-card flex items-center justify-between gap-4 rounded-[var(--sp-radius-card)] p-4">
-                <div class="flex items-start gap-3">
-                  <AlertTriangle
-                    v-if="store.state.recovery.hasIssues"
-                    class="mt-0.5 h-4 w-4 shrink-0 text-[var(--sp-danger)]"
-                  />
-                  <ShieldCheck
-                    v-else
-                    class="mt-0.5 h-4 w-4 shrink-0 text-[var(--sp-success)]"
-                  />
-                  <div>
-                    <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
-                      {{
-                        store.state.recovery.hasIssues
-                          ? '检测到配置校验异常'
-                          : '数据完整性正常 · SHA-256 已校验'
-                      }}
+            <div class="sp-glass-card space-y-2.5 rounded-[var(--sp-radius-card)] p-4">
+              <div class="flex items-center justify-between">
+                <span class="text-[13px] font-medium text-[var(--sp-text-primary)]">
+                  滚动存档快照（{{ backups.length }} / 10）
+                </span>
+                <span class="text-[11px] text-[var(--sp-text-muted)]">
+                  每次卡片变动或手动创建自动校验归档
+                </span>
+              </div>
+
+              <div v-if="backups.length > 0" class="space-y-1.5">
+                <div
+                  v-for="b in backups"
+                  :key="b.id"
+                  class="flex items-center justify-between rounded-[var(--sp-radius-control)] bg-[var(--sp-surface-subtle)] px-3 py-2"
+                >
+                  <div class="min-w-0">
+                    <div class="flex items-center gap-2 text-xs font-medium text-[var(--sp-text-primary)]">
+                      <span>{{ formatBackupTime(b.createdAtMs) }}</span>
+                      <span class="rounded bg-[var(--sp-surface-subtle-hover)] px-1.5 py-[1px] text-[10px] text-[var(--sp-text-secondary)]">
+                        {{ b.reason }}
+                      </span>
+                      <span
+                        v-if="!b.valid"
+                        class="rounded bg-[var(--sp-danger-soft)] px-1.5 py-[1px] text-[10px] text-[var(--sp-danger)]"
+                      >
+                        校验失败
+                      </span>
                     </div>
-                    <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
-                      原子写入保护 + 自动保留最近 10 份滚动快照，损坏绝不静默丢失
+                    <div class="mt-0.5 text-[11px] text-[var(--sp-text-muted)]">
+                      包含 {{ b.cardCount }} 张卡片配置
                     </div>
                   </div>
-                </div>
 
-                <div class="flex shrink-0 items-center gap-2">
                   <SpButton
                     size="sm"
-                    variant="primary"
-                    :disabled="backupBusy"
-                    @click="handleCreateBackup"
+                    variant="ghost"
+                    :disabled="!b.valid || backupBusy"
+                    @click="restoreTarget = b"
                   >
-                    <Archive class="h-3.5 w-3.5" />
-                    <span>立即存档</span>
+                    <RotateCcw class="h-3.5 w-3.5" />
+                    <span>恢复</span>
                   </SpButton>
                 </div>
               </div>
+              <p v-else class="text-xs text-[var(--sp-text-muted)]">
+                暂无历史快照
+              </p>
+            </div>
+          </template>
 
-              <!-- 导入导出 & Vault 路径 -->
-              <div class="sp-glass-card divide-y divide-[var(--sp-card-border)] rounded-[var(--sp-radius-card)]">
-                <div class="flex items-center justify-between gap-4 p-4">
-                  <div class="min-w-0">
-                    <div class="flex items-center gap-2 text-[13px] font-medium text-[var(--sp-text-primary)]">
-                      <FolderCog class="h-4 w-4 text-[var(--sp-accent)]" />
-                      <span>本地托管空间路径（Vault）</span>
-                    </div>
-                    <div class="mt-1 truncate text-xs text-[var(--sp-text-muted)]">
-                      {{ store.state.vaultPath }}（Phase 3 启用真实文件拖入归档）
-                    </div>
-                  </div>
+          <!-- 插件管理 -->
+          <template v-else-if="activeSection === 'plugins'">
+            <div class="sp-glass-card space-y-3 rounded-[var(--sp-radius-card)] p-4">
+              <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
+                统一卡片插件引擎
+              </div>
+              <p class="text-xs leading-relaxed text-[var(--sp-text-secondary)]">
+                内置核心卡片与外部 plugins 目录插件共用同一套生命周期与主题感知 SDK。在侧栏点击「添加卡片」即可直接实例化任意已注册卡片；Phase 4 将开放导入外部 JS/CSS 插件及「倒计时」「语音备忘」示例插件。
+              </p>
+              <div class="grid grid-cols-3 gap-2 pt-1">
+                <div class="rounded-[var(--sp-radius-control)] bg-[var(--sp-surface-subtle)] p-2.5">
+                  <div class="text-xs font-medium text-[var(--sp-text-primary)]">core.pocket-group</div>
+                  <div class="mt-0.5 text-[11px] text-[var(--sp-text-muted)]">托管空间分组</div>
                 </div>
-
-                <div class="flex items-center justify-between gap-4 p-4">
-                  <div>
-                    <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
-                      手动导出与导入备份包
-                    </div>
-                    <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
-                      导出包含完整设置、空间卡片与 SHA-256 签名的 `.spbackup.json` 文件
-                    </div>
-                  </div>
-                  <div class="flex items-center gap-2">
-                    <SpButton size="sm" variant="secondary" @click="handleExportBackup">
-                      <Download class="h-3.5 w-3.5" />
-                      <span>导出备份</span>
-                    </SpButton>
-                    <SpButton size="sm" variant="secondary" @click="handleImportBackup">
-                      <Upload class="h-3.5 w-3.5" />
-                      <span>导入恢复</span>
-                    </SpButton>
-                  </div>
+                <div class="rounded-[var(--sp-radius-control)] bg-[var(--sp-surface-subtle)] p-2.5">
+                  <div class="text-xs font-medium text-[var(--sp-text-primary)]">core.folder-mirror</div>
+                  <div class="mt-0.5 text-[11px] text-[var(--sp-text-muted)]">外部文件夹映射</div>
+                </div>
+                <div class="rounded-[var(--sp-radius-control)] bg-[var(--sp-surface-subtle)] p-2.5">
+                  <div class="text-xs font-medium text-[var(--sp-text-primary)]">core.recent</div>
+                  <div class="mt-0.5 text-[11px] text-[var(--sp-text-muted)]">最近使用记录</div>
                 </div>
               </div>
-
-              <!-- 滚动历史快照列表 -->
-              <div class="sp-glass-card space-y-2.5 rounded-[var(--sp-radius-card)] p-4">
-                <div class="flex items-center justify-between">
-                  <span class="text-[13px] font-medium text-[var(--sp-text-primary)]">
-                    滚动存档快照（{{ backups.length }} / 10）
-                  </span>
-                  <span class="text-[11px] text-[var(--sp-text-muted)]">
-                    每次卡片变动或手动创建自动校验归档
-                  </span>
-                </div>
-
-                <div v-if="backups.length > 0" class="space-y-1.5">
-                  <div
-                    v-for="b in backups"
-                    :key="b.id"
-                    class="flex items-center justify-between rounded-[var(--sp-radius-control)] bg-[var(--sp-surface-subtle)] px-3 py-2"
-                  >
-                    <div class="min-w-0">
-                      <div class="flex items-center gap-2 text-xs font-medium text-[var(--sp-text-primary)]">
-                        <span>{{ formatBackupTime(b.createdAtMs) }}</span>
-                        <span class="rounded bg-[var(--sp-surface-subtle-hover)] px-1.5 py-[1px] text-[10px] text-[var(--sp-text-secondary)]">
-                          {{ b.reason }}
-                        </span>
-                        <span
-                          v-if="!b.valid"
-                          class="rounded bg-[var(--sp-danger-soft)] px-1.5 py-[1px] text-[10px] text-[var(--sp-danger)]"
-                        >
-                          校验失败
-                        </span>
-                      </div>
-                      <div class="mt-0.5 text-[11px] text-[var(--sp-text-muted)]">
-                        包含 {{ b.cardCount }} 张卡片配置
-                      </div>
-                    </div>
-
-                    <SpButton
-                      size="sm"
-                      variant="ghost"
-                      :disabled="!b.valid || backupBusy"
-                      @click="restoreTarget = b"
-                    >
-                      <RotateCcw class="h-3.5 w-3.5" />
-                      <span>恢复</span>
-                    </SpButton>
-                  </div>
-                </div>
-                <p v-else class="text-xs text-[var(--sp-text-muted)]">
-                  暂无历史快照
-                </p>
-              </div>
-            </template>
-
-            <!-- 插件管理 -->
-            <template v-else-if="activeSection === 'plugins'">
-              <div class="sp-glass-card space-y-3 rounded-[var(--sp-radius-card)] p-4">
-                <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
-                  统一卡片插件引擎
-                </div>
-                <p class="text-xs leading-relaxed text-[var(--sp-text-secondary)]">
-                  内置核心卡片与外部 plugins 目录插件共用同一套生命周期与主题感知 SDK。在侧栏点击「添加卡片」即可直接实例化任意已注册卡片；Phase 4 将开放导入外部 JS/CSS 插件及「倒计时」「语音备忘」示例插件。
-                </p>
-                <div class="grid grid-cols-3 gap-2 pt-1">
-                  <div class="rounded-[var(--sp-radius-control)] bg-[var(--sp-surface-subtle)] p-2.5">
-                    <div class="text-xs font-medium text-[var(--sp-text-primary)]">core.pocket-group</div>
-                    <div class="mt-0.5 text-[11px] text-[var(--sp-text-muted)]">托管空间分组</div>
-                  </div>
-                  <div class="rounded-[var(--sp-radius-control)] bg-[var(--sp-surface-subtle)] p-2.5">
-                    <div class="text-xs font-medium text-[var(--sp-text-primary)]">core.folder-mirror</div>
-                    <div class="mt-0.5 text-[11px] text-[var(--sp-text-muted)]">外部文件夹映射</div>
-                  </div>
-                  <div class="rounded-[var(--sp-radius-control)] bg-[var(--sp-surface-subtle)] p-2.5">
-                    <div class="text-xs font-medium text-[var(--sp-text-primary)]">core.recent</div>
-                    <div class="mt-0.5 text-[11px] text-[var(--sp-text-muted)]">最近使用记录</div>
-                  </div>
-                </div>
-              </div>
-            </template>
-          </main>
-        </SpScrollArea>
-      </div>
+            </div>
+          </template>
+        </main>
+      </SpScrollArea>
     </div>
 
-    <!-- 自定义恢复指定快照确认弹窗 -->
     <SpModal
       :visible="restoreTarget !== null"
       title="恢复历史存档？"
@@ -659,7 +721,6 @@ onBeforeUnmount(() => {
       </template>
     </SpModal>
 
-    <!-- 自定义退出确认弹窗 -->
     <SpModal
       :visible="exitConfirmVisible"
       title="退出 SidePocket？"

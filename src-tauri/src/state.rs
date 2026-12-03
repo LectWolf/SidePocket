@@ -3,24 +3,29 @@ use std::sync::Mutex;
 
 use crate::storage::engine::StorageEngine;
 use crate::storage::models::{
-    DockSide, EffectiveTheme, RecoveryReport, SettingsData, ThemeMode, VisibilityPolicy,
-    WorkspaceData,
+    DockSide, EffectiveTheme, MonitorDescriptor, RecoveryReport, SettingsData, ThemeMode,
+    VisibilityPolicy, WorkspaceData,
 };
+use crate::windows::win32;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppStateSnapshot {
     pub dock_side: DockSide,
+    pub dock_monitor: Option<String>,
+    pub monitors: Vec<MonitorDescriptor>,
     pub handle_y_ratio: f64,
     pub drawer_width: u32,
     pub drawer_open: bool,
     pub drawer_pinned: bool,
+    pub launcher_open: bool,
     pub hover_to_open: bool,
     pub theme_mode: ThemeMode,
     pub effective_theme: EffectiveTheme,
     pub visibility_policy: VisibilityPolicy,
     pub excluded_processes: Vec<String>,
     pub global_shortcut: String,
+    pub shortcut_error: Option<String>,
     pub launch_on_startup: bool,
     pub vault_path: String,
     pub handle_suppressed: bool,
@@ -35,6 +40,11 @@ pub struct AppRuntimeState {
     pub system_dark: bool,
     pub drawer_open: bool,
     pub drawer_pinned: bool,
+    pub drawer_interaction_locked: bool,
+    pub drawer_pointer_entered: bool,
+    pub launcher_open: bool,
+    pub last_launcher_open_ms: u128,
+    pub shortcut_error: Option<String>,
     pub handle_suppressed: bool,
     pub last_drawer_open_ms: u128,
     pub storage: StorageEngine,
@@ -51,6 +61,11 @@ impl AppRuntimeState {
             system_dark: true,
             drawer_open: false,
             drawer_pinned: false,
+            drawer_interaction_locked: false,
+            drawer_pointer_entered: false,
+            launcher_open: false,
+            last_launcher_open_ms: 0,
+            shortcut_error: None,
             handle_suppressed: false,
             last_drawer_open_ms: 0,
             storage,
@@ -72,18 +87,28 @@ impl AppRuntimeState {
     }
 
     pub fn snapshot(&self) -> AppStateSnapshot {
+        let monitors = win32::list_monitors()
+            .into_iter()
+            .enumerate()
+            .map(|(i, m)| m.to_descriptor(i))
+            .collect();
+
         AppStateSnapshot {
             dock_side: self.settings.dock_side,
+            dock_monitor: self.settings.dock_monitor.clone(),
+            monitors,
             handle_y_ratio: self.settings.handle_y_ratio,
             drawer_width: self.settings.drawer_width,
             drawer_open: self.drawer_open,
             drawer_pinned: self.drawer_pinned,
+            launcher_open: self.launcher_open,
             hover_to_open: self.settings.hover_to_open,
             theme_mode: self.settings.theme_mode,
             effective_theme: self.effective_theme(),
             visibility_policy: self.settings.visibility_policy,
             excluded_processes: self.settings.excluded_processes.clone(),
             global_shortcut: self.settings.global_shortcut.clone(),
+            shortcut_error: self.shortcut_error.clone(),
             launch_on_startup: self.settings.launch_on_startup,
             vault_path: self.settings.vault_path.clone(),
             handle_suppressed: self.handle_suppressed,

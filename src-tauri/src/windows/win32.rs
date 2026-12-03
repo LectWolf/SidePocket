@@ -1,15 +1,23 @@
 use tauri::WebviewWindow;
 
-#[derive(Debug, Clone, Copy)]
-pub struct WorkArea {
+use crate::storage::models::MonitorDescriptor;
+
+#[derive(Debug, Clone)]
+pub struct MonitorInfo {
+    pub name: String,
     pub left: i32,
     pub top: i32,
     pub right: i32,
     pub bottom: i32,
+    pub work_left: i32,
+    pub work_top: i32,
+    pub work_right: i32,
+    pub work_bottom: i32,
     pub scale: f64,
+    pub is_primary: bool,
 }
 
-impl WorkArea {
+impl MonitorInfo {
     pub fn width(&self) -> i32 {
         (self.right - self.left).max(640)
     }
@@ -17,70 +25,199 @@ impl WorkArea {
     pub fn height(&self) -> i32 {
         (self.bottom - self.top).max(480)
     }
+
+    pub fn work_width(&self) -> i32 {
+        (self.work_right - self.work_left).max(640)
+    }
+
+    pub fn work_height(&self) -> i32 {
+        (self.work_bottom - self.work_top).max(480)
+    }
+
+    pub fn to_descriptor(&self, index: usize) -> MonitorDescriptor {
+        let pct = (self.scale * 100.0).round() as i32;
+        let primary_tag = if self.is_primary { " · 主屏" } else { "" };
+        MonitorDescriptor {
+            name: self.name.clone(),
+            label: format!(
+                "显示器 {} · {}×{} ({}%){}",
+                index + 1,
+                self.width(),
+                self.height(),
+                pct,
+                primary_tag
+            ),
+            width: self.width(),
+            height: self.height(),
+            scale: self.scale,
+            is_primary: self.is_primary,
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
 mod imp {
-    use super::WorkArea;
+    use super::MonitorInfo;
     use std::ffi::c_void;
     use std::path::Path;
     use tauri::WebviewWindow;
     use windows::core::PWSTR;
-    use windows::Win32::Foundation::{CloseHandle, HWND, RECT};
+    use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, POINT, RECT};
     use windows::Win32::Graphics::Dwm::{
         DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
         DWMWCP_DONOTROUND, DWMWCP_ROUND,
     };
     use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, HDC, HMONITOR, MONITORINFOEXW,
+        MONITOR_DEFAULTTONEAREST,
     };
     use windows::Win32::System::Threading::{
         GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
     use windows::Win32::UI::Shell::{
         SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE,
         QUNS_RUNNING_D3D_FULL_SCREEN,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
+        GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
         GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetWindowLongPtrW, SetWindowPos,
-        SystemParametersInfoW, GWL_EXSTYLE, SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-        WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+        ShowWindow, GWL_EXSTYLE, MONITORINFOF_PRIMARY, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
     };
 
-    pub fn get_primary_work_area(window: Option<&WebviewWindow>) -> WorkArea {
-        let scale = window
-            .and_then(|w| w.scale_factor().ok())
-            .unwrap_or(1.0)
-            .max(1.0);
-        let mut rect = RECT::default();
+    fn extract_monitor_info(hmonitor: HMONITOR) -> Option<MonitorInfo> {
+        let mut mi = MONITORINFOEXW::default();
+        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
         let ok = unsafe {
-            SystemParametersInfoW(
-                SPI_GETWORKAREA,
-                0,
-                Some((&mut rect as *mut RECT).cast::<c_void>()),
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-            )
+            GetMonitorInfoW(hmonitor, (&mut mi as *mut MONITORINFOEXW).cast()).as_bool()
         };
-        if ok.is_ok() && rect.right > rect.left && rect.bottom > rect.top {
-            WorkArea {
-                left: rect.left,
-                top: rect.top,
-                right: rect.right,
-                bottom: rect.bottom,
-                scale,
+        if !ok {
+            return None;
+        }
+        let mut dpi_x = 96u32;
+        let mut dpi_y = 96u32;
+        let scale = unsafe {
+            if GetDpiForMonitor(hmonitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
+                && dpi_x >= 96
+            {
+                dpi_x as f64 / 96.0
+            } else {
+                1.0
             }
-        } else {
-            WorkArea {
+        };
+
+        let raw_name = &mi.szDevice;
+        let end = raw_name
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(raw_name.len());
+        let name = String::from_utf16_lossy(&raw_name[..end]);
+
+        let rc = mi.monitorInfo.rcMonitor;
+        let wk = mi.monitorInfo.rcWork;
+        let is_primary = (mi.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0;
+
+        Some(MonitorInfo {
+            name,
+            left: rc.left,
+            top: rc.top,
+            right: rc.right,
+            bottom: rc.bottom,
+            work_left: wk.left,
+            work_top: wk.top,
+            work_right: wk.right,
+            work_bottom: wk.bottom,
+            scale,
+            is_primary,
+        })
+    }
+
+    unsafe extern "system" fn enum_monitor_proc(
+        hmonitor: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        let list = &mut *(data.0 as *mut Vec<MonitorInfo>);
+        if let Some(info) = extract_monitor_info(hmonitor) {
+            list.push(info);
+        }
+        BOOL(1)
+    }
+
+    pub fn list_monitors() -> Vec<MonitorInfo> {
+        let mut list: Vec<MonitorInfo> = Vec::new();
+        unsafe {
+            let _ = EnumDisplayMonitors(
+                None,
+                None,
+                Some(enum_monitor_proc),
+                LPARAM((&mut list as *mut Vec<MonitorInfo>) as isize),
+            );
+        }
+        list.sort_by(|a, b| {
+            b.is_primary
+                .cmp(&a.is_primary)
+                .then(a.left.cmp(&b.left))
+                .then(a.top.cmp(&b.top))
+        });
+        if list.is_empty() {
+            list.push(MonitorInfo {
+                name: "DISPLAY1".to_string(),
                 left: 0,
                 top: 0,
-                right: (1920.0 * scale) as i32,
-                bottom: (1040.0 * scale) as i32,
-                scale,
+                right: 1920,
+                bottom: 1080,
+                work_left: 0,
+                work_top: 0,
+                work_right: 1920,
+                work_bottom: 1040,
+                scale: 1.0,
+                is_primary: true,
+            });
+        }
+        list
+    }
+
+    pub fn get_cursor_pos() -> Option<(i32, i32)> {
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt).is_ok() } {
+            Some((pt.x, pt.y))
+        } else {
+            None
+        }
+    }
+
+    pub fn get_monitor_at_point(x: i32, y: i32) -> MonitorInfo {
+        let hmon = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
+        extract_monitor_info(hmon).unwrap_or_else(|| list_monitors().into_iter().next().unwrap())
+    }
+
+    pub fn hide_window_immediate(window: &WebviewWindow) {
+        if let Ok(raw_hwnd) = window.hwnd() {
+            unsafe {
+                let _ = ShowWindow(HWND(raw_hwnd.0), SW_HIDE);
             }
         }
+    }
+
+    pub fn is_cursor_inside_window(window: &WebviewWindow, padding_px: i32) -> bool {
+        let Some((cx, cy)) = get_cursor_pos() else {
+            return false;
+        };
+        let Ok(raw_hwnd) = window.hwnd() else {
+            return false;
+        };
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(HWND(raw_hwnd.0), &mut rect).is_err() } {
+            return false;
+        }
+        cx >= rect.left - padding_px
+            && cx <= rect.right + padding_px
+            && cy >= rect.top - padding_px
+            && cy <= rect.bottom + padding_px
     }
 
     pub fn apply_tool_window_style(window: &WebviewWindow) {
@@ -148,24 +285,6 @@ mod imp {
         }
     }
 
-    pub fn set_window_pos_xy(window: &WebviewWindow, x: i32, y: i32) {
-        let Ok(raw_hwnd) = window.hwnd() else {
-            return;
-        };
-        let hwnd = HWND(raw_hwnd.0);
-        unsafe {
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                x,
-                y,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-        }
-    }
-
     fn get_window_class(hwnd: HWND) -> String {
         let mut buf = [0u16; 128];
         let len = unsafe { GetClassNameW(hwnd, &mut buf) };
@@ -223,7 +342,7 @@ mod imp {
         None
     }
 
-    pub fn is_fullscreen_active() -> bool {
+    pub fn is_fullscreen_active(target_monitor: &MonitorInfo) -> bool {
         unsafe {
             if let Ok(state) = SHQueryUserNotificationState() {
                 if state == QUNS_BUSY
@@ -253,19 +372,10 @@ mod imp {
             if GetWindowRect(hwnd, &mut win_rect).is_err() {
                 return false;
             }
-            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-            let mut mi = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if !GetMonitorInfoW(monitor, &mut mi).as_bool() {
-                return false;
-            }
-            let m = mi.rcMonitor;
-            win_rect.left <= m.left + 2
-                && win_rect.top <= m.top + 2
-                && win_rect.right >= m.right - 2
-                && win_rect.bottom >= m.bottom - 2
+            win_rect.left <= target_monitor.left + 2
+                && win_rect.top <= target_monitor.top + 2
+                && win_rect.right >= target_monitor.right - 2
+                && win_rect.bottom >= target_monitor.bottom - 2
         }
     }
 
@@ -286,21 +396,37 @@ mod imp {
 
 #[cfg(not(target_os = "windows"))]
 mod imp {
-    use super::WorkArea;
+    use super::MonitorInfo;
     use tauri::WebviewWindow;
 
-    pub fn get_primary_work_area(window: Option<&WebviewWindow>) -> WorkArea {
-        let scale = window
-            .and_then(|w| w.scale_factor().ok())
-            .unwrap_or(1.0)
-            .max(1.0);
-        WorkArea {
+    pub fn list_monitors() -> Vec<MonitorInfo> {
+        vec![MonitorInfo {
+            name: "DISPLAY1".to_string(),
             left: 0,
             top: 0,
-            right: (1920.0 * scale) as i32,
-            bottom: (1040.0 * scale) as i32,
-            scale,
-        }
+            right: 1920,
+            bottom: 1080,
+            work_left: 0,
+            work_top: 0,
+            work_right: 1920,
+            work_bottom: 1040,
+            scale: 1.0,
+            is_primary: true,
+        }]
+    }
+
+    pub fn get_cursor_pos() -> Option<(i32, i32)> {
+        None
+    }
+
+    pub fn get_monitor_at_point(_x: i32, _y: i32) -> MonitorInfo {
+        list_monitors().into_iter().next().unwrap()
+    }
+
+    pub fn hide_window_immediate(_window: &WebviewWindow) {}
+
+    pub fn is_cursor_inside_window(_window: &WebviewWindow, _padding_px: i32) -> bool {
+        false
     }
 
     pub fn apply_tool_window_style(_window: &WebviewWindow) {}
@@ -313,13 +439,11 @@ mod imp {
     ) {
     }
 
-    pub fn set_window_pos_xy(_window: &WebviewWindow, _x: i32, _y: i32) {}
-
     pub fn get_foreground_process_name() -> Option<String> {
         None
     }
 
-    pub fn is_fullscreen_active() -> bool {
+    pub fn is_fullscreen_active(_target_monitor: &MonitorInfo) -> bool {
         false
     }
 
@@ -328,8 +452,38 @@ mod imp {
     }
 }
 
-pub fn get_primary_work_area(window: Option<&WebviewWindow>) -> WorkArea {
-    imp::get_primary_work_area(window)
+pub fn list_monitors() -> Vec<MonitorInfo> {
+    imp::list_monitors()
+}
+
+pub fn resolve_monitor(preferred: Option<&str>) -> MonitorInfo {
+    let monitors = list_monitors();
+    if let Some(name) = preferred {
+        if let Some(found) = monitors.iter().find(|m| m.name == name) {
+            return found.clone();
+        }
+    }
+    monitors
+        .iter()
+        .find(|m| m.is_primary)
+        .cloned()
+        .unwrap_or_else(|| monitors.into_iter().next().unwrap())
+}
+
+pub fn get_cursor_pos() -> Option<(i32, i32)> {
+    imp::get_cursor_pos()
+}
+
+pub fn get_monitor_at_point(x: i32, y: i32) -> MonitorInfo {
+    imp::get_monitor_at_point(x, y)
+}
+
+pub fn hide_window_immediate(window: &WebviewWindow) {
+    imp::hide_window_immediate(window);
+}
+
+pub fn is_cursor_inside_window(window: &WebviewWindow, padding_px: i32) -> bool {
+    imp::is_cursor_inside_window(window, padding_px)
 }
 
 pub fn apply_tool_window_style(window: &WebviewWindow) {
@@ -345,16 +499,12 @@ pub fn apply_dwm_appearance(
     imp::apply_dwm_appearance(window, is_dark, enable_acrylic, rounded_corners);
 }
 
-pub fn set_window_pos_xy(window: &WebviewWindow, x: i32, y: i32) {
-    imp::set_window_pos_xy(window, x, y);
-}
-
 pub fn get_foreground_process_name() -> Option<String> {
     imp::get_foreground_process_name()
 }
 
-pub fn is_fullscreen_active() -> bool {
-    imp::is_fullscreen_active()
+pub fn is_fullscreen_active(target_monitor: &MonitorInfo) -> bool {
+    imp::is_fullscreen_active(target_monitor)
 }
 
 pub fn is_desktop_foreground() -> bool {
