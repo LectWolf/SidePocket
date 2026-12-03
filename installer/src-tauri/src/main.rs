@@ -572,7 +572,82 @@ fn close_window(app: AppHandle) {
     app.exit(0);
 }
 
+fn write_payload_with_retry(exe_path: &Path) -> Result<Vec<u8>, String> {
+    let mut decoder = GzDecoder::new(PAYLOAD_GZ);
+    let mut raw_bytes = Vec::new();
+    decoder
+        .read_to_end(&mut raw_bytes)
+        .map_err(|e| format!("解压主程序失败: {e}"))?;
+
+    for attempt in 0..6 {
+        match File::create(exe_path).and_then(|mut f| f.write_all(&raw_bytes)) {
+            Ok(()) => return Ok(raw_bytes),
+            Err(e) => {
+                if attempt == 5 {
+                    return Err(format!("写入 {} 失败: {e}", exe_path.display()));
+                }
+                thread::sleep(Duration::from_millis(220));
+            }
+        }
+    }
+    Ok(raw_bytes)
+}
+
+fn run_silent_install() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().collect();
+    let launch_after = args.iter().any(|a| a.eq_ignore_ascii_case("--launch"));
+    let portable_mode = args.iter().any(|a| a.eq_ignore_ascii_case("--portable"));
+    let dir_arg = args.iter().find_map(|a| {
+        if let Some(rest) = a.strip_prefix("--dir=") {
+            Some(rest.trim().trim_matches('"').to_string())
+        } else {
+            None
+        }
+    });
+
+    let install_dir = match dir_arg {
+        Some(d) if !d.is_empty() => PathBuf::from(d),
+        _ => read_existing_install()
+            .0
+            .map(PathBuf::from)
+            .unwrap_or_else(default_install_dir),
+    };
+
+    kill_running_sidepocket();
+    fs::create_dir_all(&install_dir).map_err(|e| format!("无法创建安装目录: {e}"))?;
+
+    let exe_path = install_dir.join("SidePocket.exe");
+    let raw_bytes = write_payload_with_retry(&exe_path)?;
+
+    if !portable_mode {
+        let uninstall_exe = install_dir.join("Uninstall.exe");
+        if let Ok(self_exe) = std::env::current_exe() {
+            if self_exe != uninstall_exe {
+                let _ = fs::copy(&self_exe, &uninstall_exe);
+            }
+        }
+        let size_kb = ((raw_bytes.len() as u64) / 1024).max(1) as u32;
+        let _ = write_uninstall_registry(&install_dir, &exe_path, &uninstall_exe, size_kb);
+    }
+
+    if launch_after {
+        let _ = Command::new(&exe_path)
+            .current_dir(&install_dir)
+            .spawn();
+    }
+
+    Ok(())
+}
+
 fn main() {
+    if std::env::args().any(|a| a.eq_ignore_ascii_case("--silent")) {
+        if let Err(err) = run_silent_install() {
+            eprintln!("{err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {

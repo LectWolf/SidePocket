@@ -12,9 +12,7 @@ pub struct IconCache {
 
 impl IconCache {
     pub fn default_root() -> Self {
-        let cache_dir = dirs::config_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("SidePocket")
+        let cache_dir = crate::storage::engine::StorageEngine::resolve_base_dir()
             .join("cache")
             .join("icons");
         let _ = fs::create_dir_all(&cache_dir);

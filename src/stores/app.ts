@@ -31,6 +31,12 @@ const DEFAULT_SNAPSHOT: AppStateSnapshot = {
   defaultCopyOnDrop: false,
   fileOpenMode: 'double',
   vaultPath: '',
+  dataDir: '',
+  updateChannel: 'stable',
+  updateCdnUrl: '',
+  appVersion: '0.1.1',
+  buildChannel: 'stable',
+  gitSha: 'dev',
   disabledPlugins: [],
   handleSuppressed: false,
   workspace: {

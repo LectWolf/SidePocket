@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { ArrowLeftRight, FolderOpen, Monitor, Power, Search, Settings } from 'lucide-vue-next'
 import SidePocketMark from '@/components/common/SidePocketMark.vue'
@@ -11,6 +11,7 @@ import type { ContextMenuItem } from '@/types/app'
 const store = useAppStore()
 const hovered = ref(false)
 const dragging = ref(false)
+const capsuleTop = ref(0)
 const menuState = ref({ visible: false, x: 0, y: 0 })
 
 let hoverOpenTimer: number | undefined
@@ -143,17 +144,31 @@ function onPillClick() {
   void store.openDrawer(true)
 }
 
-function onContextMenu(e: MouseEvent) {
+function closeMenu() {
+  if (menuState.value.visible) {
+    menuState.value.visible = false
+  }
+  capsuleTop.value = 0
+  void ipc.setHandleMenuOpen(false, 0)
+}
+
+async function onContextMenu(e: MouseEvent) {
   e.preventDefault()
   cancelHoverOpen()
+  const layout = await ipc.setHandleMenuOpen(true, menuItems.value.length)
+  if (!layout) return
+  capsuleTop.value = layout.capsuleTop
+  await nextTick()
+  await new Promise((r) => window.setTimeout(r, 24))
   menuState.value = {
     visible: true,
-    x: e.clientX,
-    y: e.clientY,
+    x: layout.menuX,
+    y: layout.menuY,
   }
 }
 
 function onMenuSelect(id: string) {
+  closeMenu()
   if (id === 'open') void store.openDrawer(true)
   else if (id === 'launcher') void store.openLauncher()
   else if (id === 'desktop-all') void store.showDesktop()
@@ -164,14 +179,20 @@ function onMenuSelect(id: string) {
 }
 
 let unlistenDrop: (() => void) | null = null
+let unlistenCloseMenu: (() => void) | null = null
 
 onMounted(async () => {
   void store.init()
   window.addEventListener('pointerup', stopDrag)
   window.addEventListener('pointercancel', stopDrag)
   window.addEventListener('blur', stopDrag)
+  unlistenCloseMenu = await ipc.onHandleCloseMenu(() => {
+    menuState.value.visible = false
+    capsuleTop.value = 0
+  })
   unlistenDrop = await getCurrentWebview().onDragDropEvent((event) => {
     if (event.payload.type === 'enter' || event.payload.type === 'over') {
+      closeMenu()
       void store.openDrawer(true)
     }
   })
@@ -183,6 +204,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('pointerup', stopDrag)
   window.removeEventListener('pointercancel', stopDrag)
   window.removeEventListener('blur', stopDrag)
+  unlistenCloseMenu?.()
   unlistenDrop?.()
   store.dispose()
 })
@@ -190,22 +212,24 @@ onBeforeUnmount(() => {
 
 <template>
   <div
-    class="flex h-full w-full items-stretch"
+    class="flex h-full w-full items-start"
     :class="isRight ? 'justify-end' : 'justify-start'"
     @mouseenter="onMouseEnter"
     @mouseleave="onMouseLeave"
+    @mousedown.self="closeMenu"
     @contextmenu="onContextMenu"
   >
     <!-- 贴死显示器边缘零留白：上部大面积展开热区 + 底部紧凑抓手条 -->
     <div
-      class="flex h-full w-[30px] flex-col overflow-hidden backdrop-blur-xl transition-all duration-180 ease-[cubic-bezier(0.16,1,0.3,1)]"
+      class="flex h-[96px] w-[30px] flex-col overflow-hidden backdrop-blur-xl transition-all duration-180 ease-[cubic-bezier(0.16,1,0.3,1)]"
       :class="[
         isRight
           ? 'rounded-l-[13px] border-y border-l'
           : 'rounded-r-[13px] border-y border-r',
-        hovered || dragging ? 'w-[34px] opacity-98' : 'opacity-65',
+        hovered || dragging || menuState.visible ? 'w-[34px] opacity-98' : 'opacity-65',
       ]"
       :style="{
+        marginTop: menuState.visible ? `${capsuleTop}px` : '0px',
         background: 'var(--sp-handle-bg)',
         borderColor: 'var(--sp-handle-border)',
         boxShadow: 'var(--sp-shadow-sm)',
@@ -249,7 +273,7 @@ onBeforeUnmount(() => {
       :x="menuState.x"
       :y="menuState.y"
       :items="menuItems"
-      @close="menuState.visible = false"
+      @close="closeMenu"
       @select="onMenuSelect"
     />
   </div>

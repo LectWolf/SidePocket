@@ -3,6 +3,36 @@ export type ThemeMode = 'system' | 'dark' | 'light'
 export type EffectiveTheme = 'dark' | 'light'
 export type VisibilityPolicy = 'non-fullscreen' | 'desktop-only' | 'hidden'
 export type FileOpenMode = 'single' | 'double'
+export type UpdateChannel = 'stable' | 'preview'
+
+export interface UpdateCheckResult {
+  currentVersion: string
+  currentGitSha: string
+  currentChannel: string
+  latestVersion: string
+  latestTag: string
+  latestCommit: string
+  hasUpdate: boolean
+  isPrerelease: boolean
+  sourceName: string
+  sourceUrl: string
+  publishedAt: string
+  notes: string
+  releaseUrl: string
+  installerName: string
+  installerSize: number
+  installerSha256: string
+  installerUrl: string
+  installerMirrors: string[]
+}
+
+export interface UpdateProgressEvent {
+  stage: 'downloading' | 'verifying' | 'installing'
+  percent: number
+  downloadedBytes: number
+  totalBytes: number
+  sourceLabel: string
+}
 
 export interface MonitorDescriptor {
   name: string
@@ -125,6 +155,12 @@ export interface AppStateSnapshot {
   defaultCopyOnDrop: boolean
   fileOpenMode: FileOpenMode
   vaultPath: string
+  dataDir: string
+  updateChannel: UpdateChannel
+  updateCdnUrl: string
+  appVersion: string
+  buildChannel: string
+  gitSha: string
   disabledPlugins: string[]
   handleSuppressed: boolean
   workspace: WorkspaceData

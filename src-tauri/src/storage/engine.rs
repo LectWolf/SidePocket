@@ -43,6 +43,12 @@ pub fn compute_bundle_digest(settings: &SettingsData, workspace: &WorkspaceData)
     sha256_hex(&bytes)
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StorageLocationPointer {
+    data_dir: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct StorageEngine {
     base_dir: PathBuf,
@@ -50,11 +56,60 @@ pub struct StorageEngine {
 }
 
 impl StorageEngine {
-    pub fn default_root() -> Self {
-        let base_dir = dirs::config_dir()
+    pub fn default_bootstrap_dir() -> PathBuf {
+        dirs::config_dir()
             .unwrap_or_else(|| PathBuf::from("."))
-            .join("SidePocket");
-        Self::with_base_dir(base_dir)
+            .join("SidePocket")
+    }
+
+    pub fn resolve_base_dir_from(bootstrap_dir: &Path) -> PathBuf {
+        let ptr_path = bootstrap_dir.join("storage-location.json");
+        if let Ok(bytes) = fs::read(&ptr_path) {
+            if let Ok(ptr) = serde_json::from_slice::<StorageLocationPointer>(&bytes) {
+                let trimmed = ptr.data_dir.trim();
+                if !trimmed.is_empty() {
+                    return PathBuf::from(trimmed);
+                }
+            }
+        }
+        bootstrap_dir.to_path_buf()
+    }
+
+    pub fn resolve_base_dir() -> PathBuf {
+        Self::resolve_base_dir_from(&Self::default_bootstrap_dir())
+    }
+
+    pub fn write_base_dir_pointer_at(bootstrap_dir: &Path, new_dir: &Path) -> Result<(), String> {
+        fs::create_dir_all(bootstrap_dir).map_err(|e| e.to_string())?;
+        let ptr_path = bootstrap_dir.join("storage-location.json");
+        if paths_equal_norm(bootstrap_dir, new_dir) {
+            if ptr_path.exists() {
+                let _ = fs::remove_file(&ptr_path);
+            }
+            return Ok(());
+        }
+        let ptr = StorageLocationPointer {
+            data_dir: new_dir.to_string_lossy().into_owned(),
+        };
+        let bytes = serde_json::to_vec_pretty(&ptr).map_err(|e| e.to_string())?;
+        let tmp = ptr_path.with_extension("json.tmp");
+        fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
+        if ptr_path.exists() {
+            let _ = fs::remove_file(&ptr_path);
+        }
+        fs::rename(&tmp, &ptr_path).map_err(|e| e.to_string())
+    }
+
+    pub fn write_base_dir_pointer(new_dir: &Path) -> Result<(), String> {
+        Self::write_base_dir_pointer_at(&Self::default_bootstrap_dir(), new_dir)
+    }
+
+    pub fn default_root() -> Self {
+        Self::with_base_dir(Self::resolve_base_dir())
+    }
+
+    pub fn base_dir(&self) -> &Path {
+        &self.base_dir
     }
 
     pub fn with_base_dir(base_dir: PathBuf) -> Self {
@@ -168,6 +223,29 @@ impl StorageEngine {
         };
         self.atomic_write_json(&self.recent_path(), &data)?;
         Ok(data)
+    }
+
+    pub fn rewrite_recent_prefix(&self, old_prefix: &Path, new_prefix: &Path) {
+        let mut data = self.load_recent();
+        let old_norm = normalize_path_str(old_prefix);
+        let new_base = new_prefix.to_string_lossy();
+        let new_trimmed = new_base.trim_end_matches(['\\', '/']);
+        let mut changed = false;
+
+        for item in &mut data.items {
+            let item_norm = item.path.replace('/', "\\").to_ascii_lowercase();
+            if item_norm == old_norm {
+                item.path = new_trimmed.to_string();
+                changed = true;
+            } else if item_norm.starts_with(&(old_norm.clone() + "\\")) {
+                let rel = &item.path[old_norm.len()..];
+                item.path = format!("{new_trimmed}{rel}");
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = self.atomic_write_json(&self.recent_path(), &data);
+        }
     }
 
     fn ensure_dirs(&self) -> Result<(), String> {
@@ -640,4 +718,94 @@ mod tests {
 
         let _ = fs::remove_dir_all(root);
     }
+
+    #[test]
+    fn test_storage_pointer_resolve_and_clear() {
+        let bootstrap = temp_root("bootstrap_ptr");
+        let custom = temp_root("custom_data");
+        assert_eq!(StorageEngine::resolve_base_dir_from(&bootstrap), bootstrap);
+
+        StorageEngine::write_base_dir_pointer_at(&bootstrap, &custom).unwrap();
+        assert_eq!(StorageEngine::resolve_base_dir_from(&bootstrap), custom);
+
+        StorageEngine::write_base_dir_pointer_at(&bootstrap, &bootstrap).unwrap();
+        assert_eq!(StorageEngine::resolve_base_dir_from(&bootstrap), bootstrap);
+
+        let _ = fs::remove_dir_all(bootstrap);
+        let _ = fs::remove_dir_all(custom);
+    }
+
+    #[test]
+    fn test_copy_dir_contents_recursive_and_recent_prefix() {
+        let src = temp_root("migrate_src");
+        let dst = temp_root("migrate_dst");
+        fs::create_dir_all(src.join("nested")).unwrap();
+        fs::write(src.join("a.txt"), "hello").unwrap();
+        fs::write(src.join("nested").join("b.txt"), "world").unwrap();
+
+        let copied = copy_dir_contents_recursive(&src, &dst).unwrap();
+        assert_eq!(copied, 2);
+        assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "hello");
+        assert_eq!(
+            fs::read_to_string(dst.join("nested").join("b.txt")).unwrap(),
+            "world"
+        );
+
+        let data_root = temp_root("migrate_data_root");
+        let engine = StorageEngine::with_base_dir(data_root.clone());
+        let old_file = src.join("nested").join("b.txt");
+        engine
+            .record_recent(&old_file.to_string_lossy(), "b.txt", false)
+            .unwrap();
+        engine.rewrite_recent_prefix(&src, &dst);
+        let updated = engine.load_recent();
+        assert_eq!(
+            updated.items[0].path.to_ascii_lowercase(),
+            dst.join("nested").join("b.txt").to_string_lossy().to_ascii_lowercase()
+        );
+
+        let _ = fs::remove_dir_all(src);
+        let _ = fs::remove_dir_all(dst);
+        let _ = fs::remove_dir_all(data_root);
+    }
+}
+
+pub fn normalize_path_str(p: &Path) -> String {
+    p.to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+pub fn paths_equal_norm(a: &Path, b: &Path) -> bool {
+    normalize_path_str(a) == normalize_path_str(b)
+}
+
+pub fn is_subpath_of(candidate: &Path, ancestor: &Path) -> bool {
+    let cand = normalize_path_str(candidate);
+    let anc = normalize_path_str(ancestor);
+    cand == anc || cand.starts_with(&(anc + "\\"))
+}
+
+pub fn copy_dir_contents_recursive(src: &Path, dst: &Path) -> Result<usize, String> {
+    if !src.exists() {
+        return Ok(0);
+    }
+    fs::create_dir_all(dst).map_err(|e| format!("无法创建目标目录 {}: {e}", dst.display()))?;
+    let mut count = 0usize;
+    let entries = fs::read_dir(src).map_err(|e| format!("读取目录失败 {}: {e}", src.display()))?;
+    for entry in entries.flatten() {
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if from.is_dir() {
+            count += copy_dir_contents_recursive(&from, &to)?;
+        } else if from.is_file() {
+            if !to.exists() {
+                fs::copy(&from, &to)
+                    .map_err(|e| format!("复制文件 {} 失败: {e}", from.display()))?;
+            }
+            count += 1;
+        }
+    }
+    Ok(count)
 }

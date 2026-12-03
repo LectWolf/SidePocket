@@ -15,6 +15,9 @@ import type {
   SearchableFile,
   SpaceTab,
   ThemeMode,
+  UpdateChannel,
+  UpdateCheckResult,
+  UpdateProgressEvent,
   VisibilityPolicy,
 } from '@/types/app'
 
@@ -52,6 +55,11 @@ export const ipc = {
   reportSystemTheme: (isDark: boolean) => invoke<void>('report_system_theme', { isDark }),
   dragHandleTo: (persist = false) => invoke<void>('drag_handle_to', { persist }),
   openSettings: () => invoke<void>('open_settings'),
+  setHandleMenuOpen: (open: boolean, itemCount = 0) =>
+    invoke<{ capsuleTop: number; menuX: number; menuY: number } | null>('set_handle_menu_open', {
+      open,
+      itemCount,
+    }),
   exitApp: () => invoke<void>('exit_app'),
   showDesktop: (monitorName?: string | null) =>
     invoke<void>('show_desktop', { monitorName: monitorName ?? null }),
@@ -93,6 +101,7 @@ export const ipc = {
   setDefaultCopyOnDrop: (enabled: boolean) =>
     invoke<void>('set_default_copy_on_drop', { enabled }),
   setVaultPathDialog: () => invoke<string | null>('set_vault_path_dialog'),
+  migrateDataDirDialog: () => invoke<string | null>('migrate_data_dir_dialog'),
   pickFolderDialog: () => invoke<string | null>('pick_folder_dialog'),
   listCardEntries: (cardId: string, subPath?: string, sortBy?: string) =>
     invoke<DirectoryListing>('list_card_entries', { cardId, subPath, sortBy }),
@@ -173,4 +182,22 @@ export const ipc = {
     listen<void>('app:recent-changed', () => handler()),
   onPluginsChanged: (handler: () => void): Promise<UnlistenFn> =>
     listen<void>('plugins:changed', () => handler()),
+  onHandleCloseMenu: (handler: () => void): Promise<UnlistenFn> =>
+    listen<void>('handle:close-menu', () => handler()),
+
+  setUpdateChannel: (channel: UpdateChannel) =>
+    invoke<void>('set_update_channel', { channel }),
+  setUpdateCdnUrl: (url: string) => invoke<void>('set_update_cdn_url', { url }),
+  checkForUpdates: (customCdnUrl?: string) =>
+    invoke<UpdateCheckResult>('check_for_updates', { customCdnUrl }),
+  downloadAndInstallUpdate: (payload: {
+    installerUrl: string
+    mirrors: string[]
+    fileName: string
+    expectedSha256: string
+    expectedSize: number
+  }) => invoke<void>('download_and_install_update', payload),
+  openExternalUrl: (url: string) => invoke<void>('open_external_url', { url }),
+  onUpdaterProgress: (handler: (ev: UpdateProgressEvent) => void): Promise<UnlistenFn> =>
+    listen<UpdateProgressEvent>('updater:progress', (event) => handler(event.payload)),
 }

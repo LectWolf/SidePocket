@@ -1,4 +1,6 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use serde::Serialize;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{
@@ -12,6 +14,7 @@ use crate::windows::{visibility, win32};
 
 const HANDLE_LOGICAL_WIDTH: f64 = 34.0;
 const HANDLE_LOGICAL_HEIGHT: f64 = 96.0;
+const HANDLE_MENU_LOGICAL_WIDTH: f64 = 252.0;
 const LAUNCHER_LOGICAL_WIDTH: f64 = 600.0;
 const LAUNCHER_LOGICAL_HEIGHT: f64 = 430.0;
 const DRAWER_FOCUS_GRACE_MS: u128 = 240;
@@ -19,6 +22,16 @@ const LAUNCHER_FOCUS_GRACE_MS: u128 = 200;
 const DRAWER_HIDE_DELAY_MS: u64 = 150;
 
 static DRAWER_CLOSE_GEN: AtomicU64 = AtomicU64::new(0);
+static HANDLE_MENU_OPEN: AtomicBool = AtomicBool::new(false);
+static WINDOW_BUILD_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandleMenuLayout {
+    pub capsule_top: f64,
+    pub menu_x: f64,
+    pub menu_y: f64,
+}
 
 fn now_ms() -> u128 {
     SystemTime::now()
@@ -45,6 +58,7 @@ fn current_is_dark(app: &AppHandle) -> bool {
 }
 
 pub fn ensure_drawer_window(app: &AppHandle) -> Option<WebviewWindow> {
+    let _build_guard = WINDOW_BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = app.get_webview_window("drawer") {
         return Some(existing);
     }
@@ -96,6 +110,7 @@ pub fn ensure_drawer_window(app: &AppHandle) -> Option<WebviewWindow> {
 }
 
 pub fn ensure_launcher_window(app: &AppHandle) -> Option<WebviewWindow> {
+    let _build_guard = WINDOW_BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = app.get_webview_window("launcher") {
         return Some(existing);
     }
@@ -145,6 +160,7 @@ pub fn ensure_launcher_window(app: &AppHandle) -> Option<WebviewWindow> {
 }
 
 pub fn ensure_settings_window(app: &AppHandle) -> Option<WebviewWindow> {
+    let _build_guard = WINDOW_BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = app.get_webview_window("settings") {
         return Some(existing);
     }
@@ -211,19 +227,29 @@ pub fn init_windows(app: &AppHandle) {
         }
 
         let app_handle = app.clone();
-        handle_win.on_window_event(move |event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
+        handle_win.on_window_event(move |event| match event {
+            WindowEvent::Focused(false) => {
+                if HANDLE_MENU_OPEN.load(Ordering::SeqCst) {
+                    set_handle_menu_open(&app_handle, false, 0);
+                    let _ = app_handle.emit("handle:close-menu", ());
+                }
+            }
+            WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
                 if let Some(w) = app_handle.get_webview_window("handle") {
                     win32::hide_window_immediate(&w);
                     let _ = w.hide();
                 }
             }
+            _ => {}
         });
     }
 
     if has_recovery_issues {
-        open_settings(app);
+        let app_settings = app.clone();
+        thread::spawn(move || {
+            open_settings(&app_settings);
+        });
     }
 
     // 极速冷启动：主窗口已就绪后在后台错峰预热抽屉和启动台，设置窗口保持完全按需创建
@@ -244,6 +270,7 @@ pub fn init_windows(app: &AppHandle) {
 }
 
 pub fn position_handle_window(app: &AppHandle, handle_win: &WebviewWindow) {
+    HANDLE_MENU_OPEN.store(false, Ordering::SeqCst);
     let (dock_side, dock_monitor, y_ratio) = {
         let state = app.state::<ManagedAppState>();
         let guard = state.0.lock().expect("app state lock poisoned");
@@ -269,6 +296,72 @@ pub fn position_handle_window(app: &AppHandle, handle_win: &WebviewWindow) {
 
     let _ = handle_win.set_size(Size::Physical(PhysicalSize::new(w as u32, h as u32)));
     let _ = handle_win.set_position(Position::Physical(PhysicalPosition::new(x, y)));
+}
+
+pub fn set_handle_menu_open(
+    app: &AppHandle,
+    open: bool,
+    item_count: usize,
+) -> Option<HandleMenuLayout> {
+    let handle_win = app.get_webview_window("handle")?;
+
+    if !open {
+        HANDLE_MENU_OPEN.store(false, Ordering::SeqCst);
+        position_handle_window(app, &handle_win);
+        return None;
+    }
+
+    let (dock_side, dock_monitor, y_ratio) = {
+        let state = app.state::<ManagedAppState>();
+        let guard = state.0.lock().expect("app state lock poisoned");
+        (
+            guard.settings.dock_side,
+            guard.settings.dock_monitor.clone(),
+            guard.settings.handle_y_ratio,
+        )
+    };
+
+    let mon = win32::resolve_monitor(dock_monitor.as_deref());
+    let hh = (HANDLE_LOGICAL_HEIGHT * mon.scale).round() as i32;
+    let pad_y = (16.0 * mon.scale).round() as i32;
+    let min_y = mon.work_top + pad_y;
+    let max_y = (mon.work_bottom - hh - pad_y).max(min_y);
+    let hy = (min_y as f64 + (max_y - min_y) as f64 * y_ratio.clamp(0.0, 1.0)).round() as i32;
+
+    let logical_h = ((item_count as f64) * 34.0 + 36.0).clamp(210.0, 380.0);
+    let pw = (HANDLE_MENU_LOGICAL_WIDTH * mon.scale).round() as i32;
+    let ph = (logical_h * mon.scale).round() as i32;
+
+    let wx = match dock_side {
+        DockSide::Right => mon.work_right - pw,
+        DockSide::Left => mon.work_left,
+    };
+    let min_wy = mon.work_top + 8;
+    let max_wy = (mon.work_bottom - ph - 8).max(min_wy);
+    let mut wy = (hy + hh / 2 - ph / 2).clamp(min_wy, max_wy);
+    if wy > hy {
+        wy = hy;
+    }
+    if wy + ph < hy + hh {
+        wy = (hy + hh - ph).max(mon.work_top);
+    }
+
+    HANDLE_MENU_OPEN.store(true, Ordering::SeqCst);
+    let _ = handle_win.set_size(Size::Physical(PhysicalSize::new(pw as u32, ph as u32)));
+    let _ = handle_win.set_position(Position::Physical(PhysicalPosition::new(wx, wy)));
+    let _ = handle_win.set_focus();
+
+    let capsule_top = ((hy - wy).max(0) as f64) / mon.scale;
+    let menu_x = match dock_side {
+        DockSide::Right => 8.0,
+        DockSide::Left => 42.0,
+    };
+
+    Some(HandleMenuLayout {
+        capsule_top,
+        menu_x,
+        menu_y: 8.0,
+    })
 }
 
 pub fn position_drawer_window(app: &AppHandle, drawer_win: &WebviewWindow) {
@@ -299,11 +392,13 @@ pub fn position_drawer_window(app: &AppHandle, drawer_win: &WebviewWindow) {
 
 pub fn open_drawer(app: &AppHandle, triggered_by_pointer: bool) {
     DRAWER_CLOSE_GEN.fetch_add(1, Ordering::SeqCst);
+    HANDLE_MENU_OPEN.store(false, Ordering::SeqCst);
 
     if let Some(handle_win) = app.get_webview_window("handle") {
-        // 先同步用 Win32 SW_HIDE 立刻隐藏胶囊，再显示侧栏，消除残影
+        // 先同步用 Win32 SW_HIDE 立刻隐藏胶囊并恢复紧凑尺寸，再显示侧栏，消除残影
         win32::hide_window_immediate(&handle_win);
         let _ = handle_win.hide();
+        position_handle_window(app, &handle_win);
     }
 
     {

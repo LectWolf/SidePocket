@@ -8,6 +8,7 @@ import {
   Crosshair,
   Database,
   Download,
+  ExternalLink,
   Eye,
   FolderCog,
   FolderOpen,
@@ -47,6 +48,9 @@ import type {
   InstalledPluginInfo,
   RunningWindowInfo,
   ThemeMode,
+  UpdateChannel,
+  UpdateCheckResult,
+  UpdateProgressEvent,
   VisibilityPolicy,
 } from '@/types/app'
 
@@ -68,8 +72,18 @@ const restoreTarget = ref<BackupSummary | null>(null)
 const installedPlugins = ref<InstalledPluginInfo[]>([])
 const pluginsBusy = ref(false)
 const armedUninstallId = ref<string | null>(null)
+const vaultMigrating = ref(false)
+const dataMigrating = ref(false)
+const checkingUpdate = ref(false)
+const updatingNow = ref(false)
+const updateResult = ref<UpdateCheckResult | null>(null)
+const updateError = ref('')
+const updateProgress = ref<UpdateProgressEvent | null>(null)
+const showCdnConfig = ref(false)
+const customCdnDraft = ref('')
 let armUninstallTimer: number | undefined
 let unlistenPlugins: (() => void) | null = null
+let unlistenUpdater: (() => void) | null = null
 
 const navItems: { id: SectionId; label: string; icon: unknown }[] = [
   { id: 'general', label: '常规', icon: Sliders },
@@ -104,6 +118,11 @@ const dropModeOptions = [
 const fileOpenModeOptions: { value: FileOpenMode; label: string }[] = [
   { value: 'double', label: '双击打开' },
   { value: 'single', label: '单击打开' },
+]
+
+const updateChannelOptions: { value: UpdateChannel; label: string }[] = [
+  { value: 'stable', label: '稳定版' },
+  { value: 'preview', label: '预览版' },
 ]
 
 const monitorOptions = computed<SelectOption[]>(() => {
@@ -349,13 +368,16 @@ async function handleImportBackup() {
 }
 
 async function handleChangeVaultPath() {
+  vaultMigrating.value = true
   try {
     const path = await ipc.setVaultPathDialog()
     if (path) {
-      toast.show('收纳文件夹位置已更新', 'success')
+      toast.show('收纳文件夹已迁移至新位置', 'success')
     }
   } catch (err) {
     toast.show(String(err), 'danger')
+  } finally {
+    vaultMigrating.value = false
   }
 }
 
@@ -366,6 +388,105 @@ async function handleOpenVaultDir() {
   } catch {
     toast.show('目录尚未创建，拖入任意文件后将自动生成')
   }
+}
+
+async function handleOpenDataDir() {
+  if (!store.state.dataDir) return
+  try {
+    await ipc.openFileEntry(store.state.dataDir, false, false)
+  } catch (err) {
+    toast.show(String(err), 'danger')
+  }
+}
+
+async function handleMigrateDataDir() {
+  dataMigrating.value = true
+  try {
+    const path = await ipc.migrateDataDirDialog()
+    if (path) {
+      await Promise.all([refreshBackups(), refreshInstalledPlugins()])
+      toast.show('配置与扩展数据目录已迁移并生效', 'success')
+    }
+  } catch (err) {
+    toast.show(String(err), 'danger')
+  } finally {
+    dataMigrating.value = false
+  }
+}
+
+async function handleUpdateChannelChange(channel: UpdateChannel) {
+  try {
+    await ipc.setUpdateChannel(channel)
+    updateResult.value = null
+    updateError.value = ''
+    toast.show(channel === 'preview' ? '已切换至预览版通道' : '已切换至稳定版通道')
+  } catch (err) {
+    toast.show(String(err), 'danger')
+  }
+}
+
+async function handleSaveCdnUrl() {
+  try {
+    await ipc.setUpdateCdnUrl(customCdnDraft.value.trim())
+    toast.show('自定义更新源已保存', 'success')
+  } catch (err) {
+    toast.show(String(err), 'danger')
+  }
+}
+
+async function handleCheckForUpdates() {
+  checkingUpdate.value = true
+  updateError.value = ''
+  try {
+    const res = await ipc.checkForUpdates(customCdnDraft.value.trim())
+    updateResult.value = res
+    if (!res.hasUpdate) {
+      toast.show('当前已是最新版本', 'success')
+    }
+  } catch (err) {
+    updateError.value = String(err)
+    toast.show('检查更新失败', 'danger')
+  } finally {
+    checkingUpdate.value = false
+  }
+}
+
+async function handleDownloadAndInstall() {
+  const res = updateResult.value
+  if (!res || !res.installerUrl) {
+    if (res?.releaseUrl) {
+      await ipc.openExternalUrl(res.releaseUrl)
+    }
+    return
+  }
+  updatingNow.value = true
+  updateError.value = ''
+  updateProgress.value = {
+    stage: 'downloading',
+    percent: 1,
+    downloadedBytes: 0,
+    totalBytes: res.installerSize,
+    sourceLabel: '准备下载...',
+  }
+  try {
+    await ipc.downloadAndInstallUpdate({
+      installerUrl: res.installerUrl,
+      mirrors: res.installerMirrors,
+      fileName: res.installerName,
+      expectedSha256: res.installerSha256,
+      expectedSize: res.installerSize,
+    })
+  } catch (err) {
+    updatingNow.value = false
+    updateProgress.value = null
+    updateError.value = String(err)
+    toast.show(String(err), 'danger')
+  }
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes <= 0) return '0 MB'
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
 }
 
 async function refreshInstalledPlugins() {
@@ -440,15 +561,20 @@ watch(activeSection, (sec) => {
 
 onMounted(async () => {
   await store.init()
+  customCdnDraft.value = store.state.updateCdnUrl ?? ''
   await Promise.all([refreshBackups(), refreshInstalledPlugins()])
   unlistenPlugins = await ipc.onPluginsChanged(() => {
     void refreshInstalledPlugins()
+  })
+  unlistenUpdater = await ipc.onUpdaterProgress((ev) => {
+    updateProgress.value = ev
   })
 })
 
 onBeforeUnmount(() => {
   window.clearTimeout(armUninstallTimer)
   unlistenPlugins?.()
+  unlistenUpdater?.()
   store.dispose()
 })
 </script>
@@ -580,6 +706,143 @@ onBeforeUnmount(() => {
                   class="rounded-[var(--sp-radius-control)] bg-[var(--sp-danger-soft)] px-3 py-2 text-xs text-[var(--sp-danger)]"
                 >
                   {{ store.state.shortcutError }}
+                </div>
+              </div>
+            </div>
+
+            <!-- 版本与更新 -->
+            <div class="sp-glass-card divide-y divide-[var(--sp-card-border)] rounded-[var(--sp-radius-card)]">
+              <div class="flex items-center justify-between gap-4 p-4">
+                <div>
+                  <div class="flex items-center gap-2 text-[13px] font-medium text-[var(--sp-text-primary)]">
+                    <span>版本与更新</span>
+                    <span class="rounded-full bg-[var(--sp-surface-subtle)] px-2 py-0.5 text-[11px] font-medium text-[var(--sp-text-secondary)]">
+                      v{{ store.state.appVersion }}
+                    </span>
+                  </div>
+                  <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
+                    默认跟随稳定版；开启预览版可抢先体验开发中的新功能
+                  </div>
+                </div>
+                <SpSegmented
+                  :model-value="store.state.updateChannel"
+                  :options="updateChannelOptions"
+                  @update:model-value="handleUpdateChannelChange($event as UpdateChannel)"
+                />
+              </div>
+
+              <div class="space-y-3 p-4">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="text-xs text-[var(--sp-text-secondary)]">
+                    <template v-if="updateResult">
+                      <span v-if="updateResult.hasUpdate" class="font-medium text-[var(--sp-accent)]">
+                        发现新版本 v{{ updateResult.latestVersion }}（{{ updateResult.isPrerelease ? '预览版' : '稳定版' }} · {{ updateResult.sourceName }}）
+                      </span>
+                      <span v-else class="text-[var(--sp-success)]">
+                        当前已是最新{{ store.state.updateChannel === 'preview' ? '预览版' : '稳定版' }} · 来源 {{ updateResult.sourceName }}
+                      </span>
+                    </template>
+                    <template v-else>
+                      通过 CDN 加速检查更新并支持校验后自动覆盖升级
+                    </template>
+                  </div>
+
+                  <div class="flex items-center gap-2">
+                    <SpButton
+                      size="sm"
+                      variant="ghost"
+                      @click="showCdnConfig = !showCdnConfig"
+                    >
+                      <span>{{ showCdnConfig ? '收起源设置' : '自定义源' }}</span>
+                    </SpButton>
+                    <SpButton
+                      size="sm"
+                      variant="secondary"
+                      :disabled="checkingUpdate || updatingNow"
+                      @click="handleCheckForUpdates"
+                    >
+                      <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': checkingUpdate }" />
+                      <span>{{ checkingUpdate ? '检查中...' : '检查更新' }}</span>
+                    </SpButton>
+                  </div>
+                </div>
+
+                <div v-if="showCdnConfig" class="flex items-center gap-2 rounded-[var(--sp-radius-control)] bg-[var(--sp-surface-subtle)] p-2.5">
+                  <SpInput
+                    v-model="customCdnDraft"
+                    placeholder="留空默认优先 jsDelivr CDN（可填写自定义 update.json 地址）"
+                  />
+                  <SpButton size="sm" variant="secondary" @click="handleSaveCdnUrl">
+                    保存
+                  </SpButton>
+                </div>
+
+                <div
+                  v-if="updateError"
+                  class="rounded-[var(--sp-radius-control)] bg-[var(--sp-danger-soft)] px-3 py-2 text-xs text-[var(--sp-danger)]"
+                >
+                  {{ updateError }}
+                </div>
+
+                <div
+                  v-if="updateProgress"
+                  class="space-y-1.5 rounded-[var(--sp-radius-control)] bg-[var(--sp-surface-subtle)] p-3"
+                >
+                  <div class="flex items-center justify-between text-xs">
+                    <span class="font-medium text-[var(--sp-text-primary)]">
+                      {{
+                        updateProgress.stage === 'verifying'
+                          ? '正在校验安装包完整性...'
+                          : updateProgress.stage === 'installing'
+                            ? '校验通过，正在自动重启完成升级...'
+                            : `正在通过 ${updateProgress.sourceLabel} 下载更新...`
+                      }}
+                    </span>
+                    <span class="tabular-nums text-[var(--sp-text-secondary)]">
+                      {{ updateProgress.percent }}%
+                      <template v-if="updateProgress.totalBytes > 0">
+                        · {{ formatBytes(updateProgress.downloadedBytes) }} / {{ formatBytes(updateProgress.totalBytes) }}
+                      </template>
+                    </span>
+                  </div>
+                  <div class="h-1.5 w-full overflow-hidden rounded-full bg-[var(--sp-card-border)]">
+                    <div
+                      class="h-full rounded-full bg-[var(--sp-accent)] transition-all duration-150"
+                      :style="{ width: `${updateProgress.percent}%` }"
+                    />
+                  </div>
+                </div>
+
+                <div
+                  v-if="updateResult && updateResult.hasUpdate"
+                  class="space-y-2.5 rounded-[var(--sp-radius-control)] border border-[var(--sp-accent)]/25 bg-[var(--sp-surface-subtle)] p-3"
+                >
+                  <div
+                    v-if="updateResult.notes"
+                    class="max-h-[110px] overflow-y-auto whitespace-pre-wrap text-xs leading-relaxed text-[var(--sp-text-secondary)]"
+                  >
+                    {{ updateResult.notes }}
+                  </div>
+                  <div class="flex items-center justify-end gap-2">
+                    <SpButton
+                      v-if="updateResult.releaseUrl"
+                      size="sm"
+                      variant="ghost"
+                      @click="ipc.openExternalUrl(updateResult.releaseUrl)"
+                    >
+                      <ExternalLink class="h-3.5 w-3.5" />
+                      <span>查看发布页</span>
+                    </SpButton>
+                    <SpButton
+                      size="sm"
+                      variant="primary"
+                      :disabled="updatingNow"
+                      @click="handleDownloadAndInstall"
+                    >
+                      <Download class="h-3.5 w-3.5" />
+                      <span>{{ updatingNow ? '更新中...' : '立即更新并重启' }}</span>
+                    </SpButton>
+                  </div>
                 </div>
               </div>
             </div>
@@ -797,16 +1060,46 @@ onBeforeUnmount(() => {
                     <FolderCog class="h-4 w-4 text-[var(--sp-accent)]" />
                     <span>收纳文件夹位置</span>
                   </div>
-                  <div class="mt-1 truncate text-xs text-[var(--sp-text-muted)]">
-                    {{ store.state.vaultPath }}
+                  <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
+                    {{ store.state.vaultPath }}（迁移时自动转移已有收纳文件）
                   </div>
                 </div>
                 <div class="flex shrink-0 items-center gap-2">
                   <SpButton size="sm" variant="secondary" @click="handleOpenVaultDir">
                     <span>打开</span>
                   </SpButton>
-                  <SpButton size="sm" variant="secondary" @click="handleChangeVaultPath">
-                    <span>更改</span>
+                  <SpButton
+                    size="sm"
+                    variant="secondary"
+                    :disabled="vaultMigrating"
+                    @click="handleChangeVaultPath"
+                  >
+                    <span>{{ vaultMigrating ? '迁移中...' : '迁移' }}</span>
+                  </SpButton>
+                </div>
+              </div>
+
+              <div class="flex items-center justify-between gap-4 p-4">
+                <div class="min-w-0 flex-1">
+                  <div class="flex items-center gap-2 text-[13px] font-medium text-[var(--sp-text-primary)]">
+                    <Database class="h-4 w-4 text-[var(--sp-accent)]" />
+                    <span>配置与扩展数据位置</span>
+                  </div>
+                  <div class="mt-0.5 truncate text-xs text-[var(--sp-text-muted)]">
+                    {{ store.state.dataDir }}
+                  </div>
+                </div>
+                <div class="flex shrink-0 items-center gap-2">
+                  <SpButton size="sm" variant="secondary" @click="handleOpenDataDir">
+                    <span>打开</span>
+                  </SpButton>
+                  <SpButton
+                    size="sm"
+                    variant="secondary"
+                    :disabled="dataMigrating"
+                    @click="handleMigrateDataDir"
+                  >
+                    <span>{{ dataMigrating ? '迁移中...' : '迁移' }}</span>
                   </SpButton>
                 </div>
               </div>

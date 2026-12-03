@@ -6,6 +6,7 @@ mod plugins;
 mod space;
 mod state;
 mod storage;
+mod updater;
 mod windows;
 
 use std::sync::{Arc, Mutex};
@@ -114,6 +115,7 @@ pub fn run() {
             commands::report_system_theme,
             commands::drag_handle_to,
             commands::open_settings,
+            commands::set_handle_menu_open,
             commands::exit_app,
             commands::show_desktop,
             commands::set_active_space,
@@ -130,6 +132,7 @@ pub fn run() {
             commands::import_backup_dialog,
             commands::set_default_copy_on_drop,
             commands::set_vault_path_dialog,
+            commands::migrate_data_dir_dialog,
             commands::pick_folder_dialog,
             commands::list_card_entries,
             commands::sync_watched_dirs,
@@ -163,6 +166,11 @@ pub fn run() {
             commands::plugin_vault_write_base64,
             commands::plugin_vault_read_base64,
             commands::plugin_vault_delete,
+            commands::set_update_channel,
+            commands::set_update_cdn_url,
+            commands::check_for_updates,
+            commands::download_and_install_update,
+            commands::open_external_url,
         ])
         .run(tauri::generate_context!())
         .expect("error while running SidePocket");

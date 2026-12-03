@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use crate::storage::engine::StorageEngine;
 use crate::storage::models::{
     DockSide, EffectiveTheme, FileOpenMode, MonitorDescriptor, RecoveryReport, SettingsData,
-    ThemeMode, VisibilityPolicy, WorkspaceData,
+    ThemeMode, UpdateChannel, VisibilityPolicy, WorkspaceData,
 };
 use crate::windows::win32;
 
@@ -30,6 +30,12 @@ pub struct AppStateSnapshot {
     pub default_copy_on_drop: bool,
     pub file_open_mode: FileOpenMode,
     pub vault_path: String,
+    pub data_dir: String,
+    pub update_channel: UpdateChannel,
+    pub update_cdn_url: String,
+    pub app_version: String,
+    pub build_channel: String,
+    pub git_sha: String,
     pub disabled_plugins: Vec<String>,
     pub handle_suppressed: bool,
     pub workspace: WorkspaceData,
@@ -116,6 +122,12 @@ impl AppRuntimeState {
             default_copy_on_drop: self.settings.default_copy_on_drop,
             file_open_mode: self.settings.file_open_mode,
             vault_path: self.settings.vault_path.clone(),
+            data_dir: self.storage.base_dir().to_string_lossy().into_owned(),
+            update_channel: self.settings.update_channel,
+            update_cdn_url: self.settings.update_cdn_url.clone(),
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            build_channel: env!("SIDEPOCKET_BUILD_CHANNEL").to_string(),
+            git_sha: env!("SIDEPOCKET_GIT_SHA").to_string(),
             disabled_plugins: self.settings.disabled_plugins.clone(),
             handle_suppressed: self.handle_suppressed,
             workspace: self.workspace.clone(),

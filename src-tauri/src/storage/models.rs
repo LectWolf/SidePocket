@@ -46,6 +46,19 @@ impl Default for FileOpenMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateChannel {
+    Stable,
+    Preview,
+}
+
+impl Default for UpdateChannel {
+    fn default() -> Self {
+        Self::Stable
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MonitorDescriptor {
@@ -86,6 +99,10 @@ pub struct SettingsData {
     pub file_open_mode: FileOpenMode,
     pub vault_path: String,
     #[serde(default)]
+    pub update_channel: UpdateChannel,
+    #[serde(default)]
+    pub update_cdn_url: String,
+    #[serde(default)]
     pub disabled_plugins: Vec<String>,
     #[serde(default)]
     pub sample_plugins_seeded: bool,
@@ -115,6 +132,8 @@ impl Default for SettingsData {
             default_copy_on_drop: false,
             file_open_mode: FileOpenMode::Double,
             vault_path,
+            update_channel: UpdateChannel::Stable,
+            update_cdn_url: String::new(),
             disabled_plugins: Vec::new(),
             sample_plugins_seeded: false,
         }

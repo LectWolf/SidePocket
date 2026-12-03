@@ -11,11 +11,15 @@ use crate::icons::IconCache;
 use crate::plugins::{self, InstalledPluginInfo, PluginBundle};
 use crate::space::{ops, watcher::DirWatcherManager};
 use crate::state::{AppStateSnapshot, ManagedAppState};
+use crate::storage::engine::{
+    copy_dir_contents_recursive, is_subpath_of, paths_equal_norm, StorageEngine,
+};
 use crate::storage::models::{
     BackupSummary, CardInstance, DirectoryListing, DockSide, FileOpenMode, IngestSummary,
     RecentEntry, RecoveryReport, RunningWindowInfo, SearchableFile, SpaceTab, ThemeMode,
-    VisibilityPolicy,
+    UpdateChannel, VisibilityPolicy,
 };
+use crate::updater::{self, UpdateCheckResult};
 use crate::windows::{manager, win32};
 
 fn now_ms() -> u64 {
@@ -31,7 +35,7 @@ pub fn get_app_state(app: AppHandle) -> AppStateSnapshot {
 }
 
 #[tauri::command]
-pub fn open_drawer(app: AppHandle, from_pointer: Option<bool>) {
+pub async fn open_drawer(app: AppHandle, from_pointer: Option<bool>) {
     manager::open_drawer(&app, from_pointer.unwrap_or(false));
 }
 
@@ -41,12 +45,12 @@ pub fn close_drawer(app: AppHandle) {
 }
 
 #[tauri::command]
-pub fn toggle_drawer(app: AppHandle) {
+pub async fn toggle_drawer(app: AppHandle) {
     manager::toggle_drawer(&app);
 }
 
 #[tauri::command]
-pub fn open_launcher(app: AppHandle) {
+pub async fn open_launcher(app: AppHandle) {
     manager::open_launcher(&app);
 }
 
@@ -56,8 +60,17 @@ pub fn close_launcher(app: AppHandle) {
 }
 
 #[tauri::command]
-pub fn toggle_launcher(app: AppHandle) {
+pub async fn toggle_launcher(app: AppHandle) {
     manager::toggle_launcher(&app);
+}
+
+#[tauri::command]
+pub fn set_handle_menu_open(
+    app: AppHandle,
+    open: bool,
+    item_count: Option<usize>,
+) -> Option<manager::HandleMenuLayout> {
+    manager::set_handle_menu_open(&app, open, item_count.unwrap_or(0))
 }
 
 #[tauri::command]
@@ -194,7 +207,7 @@ pub fn drag_handle_to(app: AppHandle, persist: Option<bool>) {
 }
 
 #[tauri::command]
-pub fn open_settings(app: AppHandle) {
+pub async fn open_settings(app: AppHandle) {
     manager::open_settings(&app);
 }
 
@@ -572,20 +585,167 @@ pub async fn set_vault_path_dialog(app: AppHandle) -> Result<Option<String>, Str
     let Some(folder) = picked else {
         return Ok(None);
     };
-    let path = folder
+    let picked_path = folder
         .into_path()
         .map_err(|e| format!("无效目录路径: {}", e))?;
-    let path_str = path.to_string_lossy().into_owned();
+
+    let old_vault = {
+        let state = app.state::<ManagedAppState>();
+        let guard = state.0.lock().expect("app state lock poisoned");
+        PathBuf::from(&guard.settings.vault_path)
+    };
+
+    let target_vault = if !paths_equal_norm(&picked_path, &old_vault)
+        && picked_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| !s.eq_ignore_ascii_case("Vault") && !s.eq_ignore_ascii_case("SidePocketVault"))
+            .unwrap_or(true)
+        && fs_dir_has_entries(&picked_path)
+    {
+        picked_path.join("SidePocketVault")
+    } else {
+        picked_path
+    };
+
+    if paths_equal_norm(&old_vault, &target_vault)
+        || is_subpath_of(&target_vault, &old_vault)
+        || is_subpath_of(&old_vault, &target_vault)
+    {
+        return Err("新目录与当前收纳目录相同或存在包含关系，请选择其他目录".to_string());
+    }
+
+    let old_for_copy = old_vault.clone();
+    let new_for_copy = target_vault.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        copy_dir_contents_recursive(&old_for_copy, &new_for_copy)?;
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|e| format!("迁移收纳目录失败: {e}"))??;
+
+    let new_path_str = target_vault.to_string_lossy().into_owned();
     {
         let state = app.state::<ManagedAppState>();
         let mut guard = state.0.lock().expect("app state lock poisoned");
-        guard.settings.vault_path = path_str.clone();
+        guard.settings.vault_path = new_path_str.clone();
         let s = guard.settings.clone();
         let w = guard.workspace.clone();
         guard.storage.save_settings(&s, &w)?;
+        guard.storage.rewrite_recent_prefix(&old_vault, &target_vault);
     }
+
+    if old_vault.exists() {
+        let _ = std::fs::remove_dir_all(&old_vault);
+        if let Some(parent) = old_vault.parent() {
+            if parent
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(|s| s.eq_ignore_ascii_case("SidePocket"))
+                .unwrap_or(false)
+                && !fs_dir_has_entries(parent)
+            {
+                let _ = std::fs::remove_dir(parent);
+            }
+        }
+    }
+
     manager::emit_state(&app);
-    Ok(Some(path_str))
+    let _ = app.emit("app:recent-changed", ());
+    Ok(Some(new_path_str))
+}
+
+fn fs_dir_has_entries(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .ok()
+        .and_then(|mut it| it.next())
+        .is_some()
+}
+
+#[tauri::command]
+pub async fn migrate_data_dir_dialog(app: AppHandle) -> Result<Option<String>, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.dialog().file().pick_folder(move |folder| {
+        let _ = tx.send(folder);
+    });
+    let picked = rx.recv().map_err(|e| e.to_string())?;
+    let Some(folder) = picked else {
+        return Ok(None);
+    };
+    let picked_path = folder
+        .into_path()
+        .map_err(|e| format!("无效目录路径: {}", e))?;
+
+    let old_base = {
+        let state = app.state::<ManagedAppState>();
+        let guard = state.0.lock().expect("app state lock poisoned");
+        guard.storage.base_dir().to_path_buf()
+    };
+
+    let target_base = if !paths_equal_norm(&picked_path, &old_base)
+        && picked_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| {
+                !s.eq_ignore_ascii_case("SidePocketData")
+                    && !s.eq_ignore_ascii_case("SidePocket")
+            })
+            .unwrap_or(true)
+        && fs_dir_has_entries(&picked_path)
+    {
+        picked_path.join("SidePocketData")
+    } else {
+        picked_path
+    };
+
+    if paths_equal_norm(&old_base, &target_base)
+        || is_subpath_of(&target_base, &old_base)
+        || is_subpath_of(&old_base, &target_base)
+    {
+        return Err("目标路径与当前数据目录相同或存在包含关系，请选择其他位置".to_string());
+    }
+
+    let subdirs = ["meta", "backups", "corrupted", "plugins", "plugin_data", "cache"];
+    let old_clone = old_base.clone();
+    let new_clone = target_base.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        std::fs::create_dir_all(&new_clone).map_err(|e| format!("创建目标数据目录失败: {e}"))?;
+        for sub in subdirs {
+            let src = old_clone.join(sub);
+            if src.exists() {
+                copy_dir_contents_recursive(&src, &new_clone.join(sub))?;
+            }
+        }
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|e| format!("数据目录迁移异常: {e}"))??;
+
+    StorageEngine::write_base_dir_pointer(&target_base)?;
+
+    {
+        let state = app.state::<ManagedAppState>();
+        let mut guard = state.0.lock().expect("app state lock poisoned");
+        guard.storage = StorageEngine::with_base_dir(target_base.clone());
+    }
+
+    // 清理旧目录中的已迁出子目录（默认路径下会保留 storage-location.json 引导指针）
+    for sub in subdirs {
+        let src = old_base.join(sub);
+        if src.exists() {
+            let _ = std::fs::remove_dir_all(&src);
+        }
+    }
+    if !paths_equal_norm(&old_base, &StorageEngine::default_bootstrap_dir())
+        && !fs_dir_has_entries(&old_base)
+    {
+        let _ = std::fs::remove_dir(&old_base);
+    }
+
+    manager::emit_state(&app);
+    let _ = app.emit("plugins:changed", ());
+    let _ = app.emit("app:recent-changed", ());
+    Ok(Some(target_base.to_string_lossy().into_owned()))
 }
 
 #[tauri::command]
@@ -1154,4 +1314,92 @@ pub fn plugin_vault_delete(
         )
     };
     plugins::plugin_vault_delete(&plugins_dir, &vault_path, &plugin_id, &file_name)
+}
+
+// ---------- 检查更新、通道切换与外部链接 ----------
+
+#[tauri::command]
+pub fn set_update_channel(app: AppHandle, channel: UpdateChannel) -> Result<(), String> {
+    {
+        let state = app.state::<ManagedAppState>();
+        let mut guard = state.0.lock().expect("app state lock poisoned");
+        guard.settings.update_channel = channel;
+        let s = guard.settings.clone();
+        let w = guard.workspace.clone();
+        guard.storage.save_settings(&s, &w)?;
+    }
+    manager::emit_state(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_update_cdn_url(app: AppHandle, url: String) -> Result<(), String> {
+    {
+        let state = app.state::<ManagedAppState>();
+        let mut guard = state.0.lock().expect("app state lock poisoned");
+        guard.settings.update_cdn_url = url.trim().to_string();
+        let s = guard.settings.clone();
+        let w = guard.workspace.clone();
+        guard.storage.save_settings(&s, &w)?;
+    }
+    manager::emit_state(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn check_for_updates(
+    app: AppHandle,
+    custom_cdn_url: Option<String>,
+) -> Result<UpdateCheckResult, String> {
+    let (channel, saved_cdn) = {
+        let state = app.state::<ManagedAppState>();
+        let guard = state.0.lock().expect("app state lock poisoned");
+        (guard.settings.update_channel, guard.settings.update_cdn_url.clone())
+    };
+    let cdn = custom_cdn_url.unwrap_or(saved_cdn);
+    tauri::async_runtime::spawn_blocking(move || updater::check_for_updates(channel, &cdn))
+        .await
+        .map_err(|e| format!("检查更新任务异常: {e}"))?
+}
+
+#[tauri::command]
+pub async fn download_and_install_update(
+    app: AppHandle,
+    installer_url: String,
+    mirrors: Vec<String>,
+    file_name: String,
+    expected_sha256: String,
+    expected_size: u64,
+) -> Result<(), String> {
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        updater::download_and_install_update(
+            &app_clone,
+            installer_url,
+            mirrors,
+            file_name,
+            expected_sha256,
+            expected_size,
+        )
+    })
+    .await
+    .map_err(|e| format!("更新安装任务异常: {e}"))?
+}
+
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+        return Err("仅支持打开 http/https 链接".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", trimmed])
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .map_err(|e| format!("无法打开浏览器: {e}"))?;
+    }
+    Ok(())
 }

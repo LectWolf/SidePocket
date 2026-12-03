@@ -1,0 +1,288 @@
+name: Build and Release SidePocket
+
+on:
+  push:
+    tags:
+      - 'v*'
+    branches:
+      - dev
+    paths-ignore:
+      - 'README.md'
+      - 'docs/**'
+      - 'update.json'
+      - 'LICENSE'
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: '发布通道（stable = 正式稳定版，preview = 开发预览版）'
+        required: true
+        default: 'stable'
+        type: choice
+        options:
+          - stable
+          - preview
+      version:
+        description: '可选指定版本号（如 0.1.2；留空则使用仓库当前版本或 tag）'
+        required: false
+        default: ''
+        type: string
+      notes:
+        description: '可选更新说明'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            src-tauri
+            installer/src-tauri
+
+      - name: Resolve release channel & version
+        id: meta
+        shell: pwsh
+        run: |
+          $eventName = "${{ github.event_name }}"
+          $ref = "${{ github.ref }}"
+          $refName = "${{ github.ref_name }}"
+          $inputChannel = "${{ inputs.channel }}"
+          $inputVer = "${{ inputs.version }}".Trim().TrimStart('v', 'V')
+
+          $pkgVer = (Get-Content "package.json" -Raw | ConvertFrom-Json).version
+
+          if ($eventName -eq "push" -and $ref.StartsWith("refs/tags/v")) {
+            $tagName = $refName
+            $ver = $tagName.TrimStart('v', 'V')
+            if ($tagName -match '-(preview|beta|alpha|rc)') {
+              $channel = "preview"
+              $isPrerelease = "true"
+            } else {
+              $channel = "stable"
+              $isPrerelease = "false"
+            }
+          } elseif ($eventName -eq "push" -and $ref -eq "refs/heads/dev") {
+            $channel = "preview"
+            $isPrerelease = "true"
+            $tagName = "preview"
+            $ver = "$pkgVer-preview"
+          } else {
+            $channel = if ($inputChannel -eq "preview") { "preview" } else { "stable" }
+            $isPrerelease = if ($channel -eq "preview") { "true" } else { "false" }
+            if ($channel -eq "preview") {
+              $ver = if ($inputVer) { $inputVer } else { "$pkgVer-preview" }
+              $tagName = if ($inputVer) { "v$inputVer" } else { "preview" }
+            } else {
+              $ver = if ($inputVer) { $inputVer } else { $pkgVer }
+              $tagName = "v$ver"
+            }
+          }
+
+          $cleanSemver = ($ver -split '[-+]')[0]
+          $shortSha = (git rev-parse --short=7 HEAD).Trim()
+
+          "channel=$channel" >> $env:GITHUB_OUTPUT
+          "is_prerelease=$isPrerelease" >> $env:GITHUB_OUTPUT
+          "tag_name=$tagName" >> $env:GITHUB_OUTPUT
+          "asset_ver=$ver" >> $env:GITHUB_OUTPUT
+          "semver=$cleanSemver" >> $env:GITHUB_OUTPUT
+          "short_sha=$shortSha" >> $env:GITHUB_OUTPUT
+          "SIDEPOCKET_BUILD_CHANNEL=$channel" >> $env:GITHUB_ENV
+
+      - name: Sync version files when specified
+        if: inputs.version != ''
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.semver }}"
+          $dispVer = "${{ steps.meta.outputs.asset_ver }}"
+          (Get-Content "package.json" -Raw) -replace '"version":\s*"[^"]+"', "`"version`": `"$ver`"" | Set-Content "package.json" -NoNewline
+          (Get-Content "src-tauri/Cargo.toml" -Raw) -replace '(?m)^version = "[^"]+"', "version = `"$ver`"" | Set-Content "src-tauri/Cargo.toml" -NoNewline
+          (Get-Content "src-tauri/tauri.conf.json" -Raw) -replace '"version":\s*"[^"]+"', "`"version`": `"$ver`"" | Set-Content "src-tauri/tauri.conf.json" -NoNewline
+          (Get-Content "installer/src-tauri/Cargo.toml" -Raw) -replace '(?m)^version = "[^"]+"', "version = `"$ver`"" | Set-Content "installer/src-tauri/Cargo.toml" -NoNewline
+          (Get-Content "installer/src-tauri/tauri.conf.json" -Raw) -replace '"version":\s*"[^"]+"', "`"version`": `"$ver`"" | Set-Content "installer/src-tauri/tauri.conf.json" -NoNewline
+          (Get-Content "installer/src-tauri/src/main.rs" -Raw) -replace 'const APP_VERSION: &str = "[^"]+";', "const APP_VERSION: &str = `"$dispVer`";" | Set-Content "installer/src-tauri/src/main.rs" -NoNewline
+          (Get-Content "installer/ui/index.html" -Raw) -replace 'id="version-badge">v[^<]+<', "id=`"version-badge`">v$dispVer<" | Set-Content "installer/ui/index.html" -NoNewline
+
+      - name: Install dependencies & verify
+        shell: pwsh
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build SidePocket Windows binary
+        shell: pwsh
+        run: pnpm tauri build --no-bundle
+
+      - name: Build custom glassmorphic Windows installer
+        shell: pwsh
+        run: cargo build --release --manifest-path installer/src-tauri/Cargo.toml
+
+      - name: Package release assets & compute checksums
+        id: pkg
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.asset_ver }}"
+          $setupName = "SidePocket-Setup-$ver-x64.exe"
+          $zipName = "SidePocket-$ver-win-x64-portable.zip"
+
+          New-Item -ItemType Directory -Force -Path "release-artifacts" | Out-Null
+          Copy-Item "installer\src-tauri\target\release\sidepocket-setup.exe" "release-artifacts\$setupName" -Force
+
+          $tmp = Join-Path $env:RUNNER_TEMP "portable"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          Copy-Item "src-tauri\target\release\sidepocket.exe" (Join-Path $tmp "SidePocket.exe") -Force
+          Compress-Archive -Path (Join-Path $tmp "SidePocket.exe") -DestinationPath "release-artifacts\$zipName" -Force
+
+          $setupItem = Get-Item "release-artifacts\$setupName"
+          $zipItem = Get-Item "release-artifacts\$zipName"
+          $setupSha = (Get-FileHash $setupItem.FullName -Algorithm SHA256).Hash.ToLower()
+          $zipSha = (Get-FileHash $zipItem.FullName -Algorithm SHA256).Hash.ToLower()
+
+          "setup_name=$setupName" >> $env:GITHUB_OUTPUT
+          "setup_size=$($setupItem.Length)" >> $env:GITHUB_OUTPUT
+          "setup_sha=$setupSha" >> $env:GITHUB_OUTPUT
+          "zip_name=$zipName" >> $env:GITHUB_OUTPUT
+          "zip_size=$($zipItem.Length)" >> $env:GITHUB_OUTPUT
+          "zip_sha=$zipSha" >> $env:GITHUB_OUTPUT
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag_name }}"
+          $ver = "${{ steps.meta.outputs.asset_ver }}"
+          $channel = "${{ steps.meta.outputs.channel }}"
+          $isPre = "${{ steps.meta.outputs.is_prerelease }}" -eq "true"
+          $setupName = "${{ steps.pkg.outputs.setup_name }}"
+          $zipName = "${{ steps.pkg.outputs.zip_name }}"
+          $setupSha = "${{ steps.pkg.outputs.setup_sha }}"
+          $zipSha = "${{ steps.pkg.outputs.zip_sha }}"
+          $sha = "${{ steps.meta.outputs.short_sha }}"
+          $customNotes = "${{ inputs.notes }}".Trim()
+
+          $body = if ($customNotes) {
+            "$customNotes`n`n### 文件校验 (SHA-256)`n- ``$setupName``: ``$setupSha```n- ``$zipName``: ``$zipSha``"
+          } else {
+            $kindLabel = if ($isPre) { "开发预览版 ($sha)" } else { "正式稳定版" }
+            "## SidePocket v$ver ($kindLabel)`n`n### 文件校验 (SHA-256)`n- ``$setupName``: ``$setupSha```n- ``$zipName``: ``$zipSha``"
+          }
+
+          $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          Set-Content -Path $notesFile -Value $body -Encoding utf8
+
+          if ($tag -eq "preview") {
+            # 确保滚动预览标签永远指向最新构建 commit
+            git push origin ":refs/tags/preview" 2>$null
+            $exists = $true
+            try { gh release view preview --repo ${{ github.repository }} *> $null } catch { $exists = $false }
+            if ($exists) {
+              gh release delete preview --repo ${{ github.repository }} --yes
+            }
+          }
+
+          $args = @(
+            "release", "create", $tag,
+            "release-artifacts\$setupName",
+            "release-artifacts\$zipName",
+            "--repo", "${{ github.repository }}",
+            "--title", "SidePocket v$ver",
+            "--notes-file", $notesFile
+          )
+          if ($isPre) { $args += "--prerelease" }
+
+          gh @args
+
+      - name: Update update.json on main and purge jsDelivr CDN cache
+        shell: pwsh
+        run: |
+          $channel = "${{ steps.meta.outputs.channel }}"
+          $tag = "${{ steps.meta.outputs.tag_name }}"
+          $ver = "${{ steps.meta.outputs.asset_ver }}"
+          $sha = "${{ steps.meta.outputs.short_sha }}"
+          $setupName = "${{ steps.pkg.outputs.setup_name }}"
+          $setupSize = [int64]"${{ steps.pkg.outputs.setup_size }}"
+          $setupSha = "${{ steps.pkg.outputs.setup_sha }}"
+          $zipName = "${{ steps.pkg.outputs.zip_name }}"
+          $zipSize = [int64]"${{ steps.pkg.outputs.zip_size }}"
+          $zipSha = "${{ steps.pkg.outputs.zip_sha }}"
+          $nowIso = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          $nowTs = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+          $baseDl = "https://github.com/${{ github.repository }}/releases/download/$tag"
+
+          git fetch origin main
+          git checkout main
+          git pull --ff-only origin main
+
+          $manifest = Get-Content "update.json" -Raw | ConvertFrom-Json
+          $entry = [ordered]@{
+            version = $ver
+            tag = $tag
+            commit = $sha
+            publishedAt = $nowIso
+            publishedTs = $nowTs
+            notes = if ($channel -eq "preview") { "开发预览版构建 ($sha)" } else { "SidePocket v$ver 正式稳定版" }
+            releaseUrl = "https://github.com/${{ github.repository }}/releases/tag/$tag"
+            installer = [ordered]@{
+              name = $setupName
+              size = $setupSize
+              sha256 = $setupSha
+              url = "$baseDl/$setupName"
+              mirrors = @(
+                "https://ghfast.top/$baseDl/$setupName",
+                "https://gh-proxy.com/$baseDl/$setupName"
+              )
+            }
+            portable = [ordered]@{
+              name = $zipName
+              size = $zipSize
+              sha256 = $zipSha
+              url = "$baseDl/$zipName"
+            }
+          }
+
+          if ($channel -eq "preview") {
+            $manifest.preview = $entry
+          } else {
+            $manifest.stable = $entry
+          }
+
+          $manifest | ConvertTo-Json -Depth 8 | Set-Content "update.json" -Encoding utf8
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add update.json
+          git commit -m "chore(release): update $channel manifest for v$ver [skip ci]"
+          git push origin main
+
+          try {
+            Invoke-WebRequest -Uri "https://purge.jsdelivr.net/gh/${{ github.repository }}@main/update.json" -TimeoutSec 10 | Out-Null
+          } catch {
+            Write-Host "CDN purge request skipped: $($_.Exception.Message)"
+          }
