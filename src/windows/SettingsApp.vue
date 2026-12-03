@@ -43,6 +43,7 @@ import { useAppStore } from '@/stores/app'
 import type {
   BackupSummary,
   DockSide,
+  FileOpenMode,
   InstalledPluginInfo,
   RunningWindowInfo,
   ThemeMode,
@@ -98,6 +99,11 @@ const dockOptions: { value: DockSide; label: string }[] = [
 const dropModeOptions = [
   { value: 'move', label: '默认移入' },
   { value: 'copy', label: '默认复制' },
+]
+
+const fileOpenModeOptions: { value: FileOpenMode; label: string }[] = [
+  { value: 'double', label: '双击打开' },
+  { value: 'single', label: '单击打开' },
 ]
 
 const monitorOptions = computed<SelectOption[]>(() => {
@@ -161,6 +167,15 @@ async function onStartupToggle(val: boolean) {
   try {
     await store.setLaunchOnStartup(val)
     toast.show(val ? '已开启 Windows 开机自启' : '已关闭开机自启', 'success')
+  } catch (err) {
+    toast.show(String(err), 'danger')
+  }
+}
+
+async function onFileOpenModeChange(mode: FileOpenMode) {
+  try {
+    await store.setFileOpenMode(mode)
+    toast.show(mode === 'double' ? '已切换为双击打开文件' : '已切换为单击打开文件', 'success')
   } catch (err) {
     toast.show(String(err), 'danger')
   }
@@ -500,6 +515,22 @@ onBeforeUnmount(() => {
                 <SpSwitch
                   :model-value="store.state.launchOnStartup"
                   @update:model-value="onStartupToggle"
+                />
+              </div>
+
+              <div class="flex items-center justify-between gap-4 p-4">
+                <div>
+                  <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
+                    文件与文件夹打开方式
+                  </div>
+                  <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
+                    控制侧栏文件卡片与最近使用中的打开方式（默认双击，贴近桌面操作习惯）
+                  </div>
+                </div>
+                <SpSegmented
+                  :model-value="store.state.fileOpenMode"
+                  :options="fileOpenModeOptions"
+                  @update:model-value="onFileOpenModeChange($event as FileOpenMode)"
                 />
               </div>
 

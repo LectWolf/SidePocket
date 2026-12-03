@@ -33,6 +33,19 @@ pub enum VisibilityPolicy {
     Hidden,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FileOpenMode {
+    Single,
+    Double,
+}
+
+impl Default for FileOpenMode {
+    fn default() -> Self {
+        Self::Double
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MonitorDescriptor {
@@ -69,6 +82,8 @@ pub struct SettingsData {
     pub launch_on_startup: bool,
     #[serde(default)]
     pub default_copy_on_drop: bool,
+    #[serde(default)]
+    pub file_open_mode: FileOpenMode,
     pub vault_path: String,
     #[serde(default)]
     pub disabled_plugins: Vec<String>,
@@ -98,6 +113,7 @@ impl Default for SettingsData {
             global_shortcut: "Alt+Space".to_string(),
             launch_on_startup: false,
             default_copy_on_drop: false,
+            file_open_mode: FileOpenMode::Double,
             vault_path,
             disabled_plugins: Vec::new(),
             sample_plugins_seeded: false,

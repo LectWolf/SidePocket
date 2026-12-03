@@ -2,6 +2,7 @@ export type DockSide = 'left' | 'right'
 export type ThemeMode = 'system' | 'dark' | 'light'
 export type EffectiveTheme = 'dark' | 'light'
 export type VisibilityPolicy = 'non-fullscreen' | 'desktop-only' | 'hidden'
+export type FileOpenMode = 'single' | 'double'
 
 export interface MonitorDescriptor {
   name: string
@@ -122,6 +123,7 @@ export interface AppStateSnapshot {
   shortcutError: string | null
   launchOnStartup: boolean
   defaultCopyOnDrop: boolean
+  fileOpenMode: FileOpenMode
   vaultPath: string
   disabledPlugins: string[]
   handleSuppressed: boolean

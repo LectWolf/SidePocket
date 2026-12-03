@@ -3,8 +3,8 @@ use std::sync::Mutex;
 
 use crate::storage::engine::StorageEngine;
 use crate::storage::models::{
-    DockSide, EffectiveTheme, MonitorDescriptor, RecoveryReport, SettingsData, ThemeMode,
-    VisibilityPolicy, WorkspaceData,
+    DockSide, EffectiveTheme, FileOpenMode, MonitorDescriptor, RecoveryReport, SettingsData,
+    ThemeMode, VisibilityPolicy, WorkspaceData,
 };
 use crate::windows::win32;
 
@@ -28,6 +28,7 @@ pub struct AppStateSnapshot {
     pub shortcut_error: Option<String>,
     pub launch_on_startup: bool,
     pub default_copy_on_drop: bool,
+    pub file_open_mode: FileOpenMode,
     pub vault_path: String,
     pub disabled_plugins: Vec<String>,
     pub handle_suppressed: bool,
@@ -113,6 +114,7 @@ impl AppRuntimeState {
             shortcut_error: self.shortcut_error.clone(),
             launch_on_startup: self.settings.launch_on_startup,
             default_copy_on_drop: self.settings.default_copy_on_drop,
+            file_open_mode: self.settings.file_open_mode,
             vault_path: self.settings.vault_path.clone(),
             disabled_plugins: self.settings.disabled_plugins.clone(),
             handle_suppressed: self.handle_suppressed,

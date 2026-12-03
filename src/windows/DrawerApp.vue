@@ -4,6 +4,7 @@ import { getCurrentWebview } from '@tauri-apps/api/webview'
 import {
   AlertTriangle,
   ArrowLeft,
+  Check,
   ChevronDown,
   Clock,
   ExternalLink,
@@ -24,6 +25,7 @@ import {
   Search,
   Settings,
   Shield,
+  SlidersHorizontal,
   Sparkles,
   Timer,
   Trash2,
@@ -71,6 +73,7 @@ const { ensureIcons, getIcon } = useFileIcons()
 
 const searchQuery = ref('')
 const searchInputRef = ref<InstanceType<typeof SpInput> | null>(null)
+const editMode = ref(false)
 const pickerOpen = ref(false)
 const pickerEl = ref<HTMLElement | null>(null)
 const recoveryBusy = ref(false)
@@ -79,6 +82,7 @@ const recoveryBusy = ref(false)
 const listings = ref<Record<string, DirectoryListing>>({})
 const cardSubPaths = ref<Record<string, string>>({})
 const recentItems = ref<RecentEntry[]>([])
+const selectedRecentPath = ref<string | null>(null)
 const fileDragging = ref(false)
 
 // 最近使用长文件名悬浮气泡
@@ -217,6 +221,9 @@ watch(
       void refreshAllVisibleCards()
     } else {
       panelVisible.value = false
+      editMode.value = false
+      pickerOpen.value = false
+      selectedRecentPath.value = null
     }
   },
   { immediate: true },
@@ -300,6 +307,7 @@ watch(
 
 watch(
   [
+    editMode,
     pickerOpen,
     dragActive,
     fileDragging,
@@ -451,9 +459,9 @@ async function resetCardFileOrder(card: CardInstance) {
 
 const filteredRecentItems = computed(() => {
   const q = searchQuery.value.trim()
-  const top = recentItems.value.slice(0, 8)
+  const top = recentItems.value.slice(0, 10)
   if (!q) return top
-  return recentItems.value.filter((item) => matchPinyin(item.name, q)).slice(0, 8)
+  return recentItems.value.filter((item) => matchPinyin(item.name, q)).slice(0, 10)
 })
 
 const filteredCards = computed(() => {
@@ -541,6 +549,7 @@ watch(activeSpaceId, () => {
   previewOrderIds.value = null
   draggingCardId.value = null
   cardGhost.value = null
+  selectedRecentPath.value = null
 })
 
 // 卡片右键菜单（类型展示 + 视图切换 + 重命名/目录操作 + 原地二次确认移除）
@@ -654,7 +663,9 @@ function openRecentContextMenu(item: RecentEntry, e: MouseEvent) {
 }
 
 const spaceMenuItems = computed<ContextMenuItem[]>(() => [
+  { id: 'new-space', label: '新建空间', icon: Plus },
   { id: 'rename-space', label: '重命名空间', icon: Pencil },
+  { id: 'div-space', label: '', divider: true },
   {
     id: 'delete-space',
     label: '删除空间',
@@ -671,6 +682,10 @@ function openSpaceContextMenu(spaceId: string, e: MouseEvent) {
 }
 
 async function onSpaceMenuSelect(actionId: string) {
+  if (actionId === 'new-space') {
+    newSpaceDialog.value = { visible: true, name: '' }
+    return
+  }
   const spaceId = spaceMenu.value.spaceId
   const space = store.state.workspace.spaces.find((s) => s.id === spaceId)
   if (!space || !spaceId) return
@@ -822,6 +837,21 @@ async function onRecentMenuSelect(actionId: string) {
         toast.show('已撤回移除', 'success')
       },
     })
+  }
+}
+
+function onRecentItemClick(item: RecentEntry, e: MouseEvent) {
+  if (store.state.fileOpenMode === 'single') {
+    void handleOpenRecent(item, e)
+  } else {
+    selectedRecentPath.value = item.path
+  }
+}
+
+function onRecentItemDblClick(item: RecentEntry, e: MouseEvent) {
+  if (store.state.fileOpenMode === 'double') {
+    selectedRecentPath.value = null
+    void handleOpenRecent(item, e)
   }
 }
 
@@ -1305,6 +1335,10 @@ function handleKeydown(e: KeyboardEvent) {
       renameDialog.value.visible = false
       return
     }
+    if (editMode.value) {
+      editMode.value = false
+      return
+    }
     if (
       !store.state.drawerPinned &&
       !cardMenu.value.visible &&
@@ -1450,6 +1484,22 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="flex items-center gap-1">
+          <button
+            v-if="editMode"
+            type="button"
+            class="mr-0.5 inline-flex h-7 items-center gap-1 rounded-[var(--sp-radius-control)] bg-[var(--sp-accent)] px-2.5 text-[11px] font-medium text-white transition-opacity hover:opacity-90 cursor-pointer"
+            @click="editMode = false; pickerOpen = false"
+          >
+            <Check class="h-3 w-3" />
+            <span>完成</span>
+          </button>
+          <SpIconButton
+            v-else
+            label="整理空间与卡片"
+            @click="editMode = true"
+          >
+            <SlidersHorizontal class="h-3.5 w-3.5" />
+          </SpIconButton>
           <SpIconButton
             :label="store.state.drawerPinned ? '取消钉住' : '钉住侧栏'"
             :active="store.state.drawerPinned"
@@ -1464,113 +1514,44 @@ onBeforeUnmount(() => {
         </div>
       </header>
 
-      <!-- 空间标签 + 添加卡片选择器 + 搜索 -->
+      <!-- 空间标签 + 搜索（编辑模式下展示新建空间与添加卡片操作栏，日常免误触） -->
       <div class="shrink-0 space-y-2.5 px-3.5 pb-2.5">
-        <div class="flex items-center justify-between gap-2">
-          <div class="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto rounded-[var(--sp-radius-control)] bg-[var(--sp-surface-subtle)] p-[3px] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-            <TransitionGroup
-              :css="Boolean(draggingSpaceId)"
-              :name="draggingSpaceId ? 'sp-sort' : undefined"
-              tag="div"
-              class="flex items-center gap-1"
-              :class="{ 'sp-sort-active': Boolean(draggingSpaceId) }"
-            >
-              <button
-                v-for="space in orderedSpaces"
-                :key="space.id"
-                :ref="(el) => setSpaceRef(space.id, el)"
-                type="button"
-                class="shrink-0 rounded-[6px] px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer touch-none"
-                :class="[
-                  draggingSpaceId === space.id
-                    ? 'border border-dashed border-[var(--sp-accent)] bg-[var(--sp-accent-soft)] text-[var(--sp-accent-text)] opacity-45'
-                    : activeSpaceId === space.id
-                      ? 'bg-[var(--sp-surface-elevated)] text-[var(--sp-text-primary)] shadow-sm'
-                      : 'text-[var(--sp-text-secondary)] hover:text-[var(--sp-text-primary)]',
-                ]"
-                @pointerdown="onSpacePointerDown($event, space)"
-                @contextmenu.prevent="openSpaceContextMenu(space.id, $event)"
-              >
-                {{ space.name }}
-              </button>
-            </TransitionGroup>
+        <div class="flex w-full items-center gap-1 overflow-x-auto rounded-[var(--sp-radius-control)] bg-[var(--sp-surface-subtle)] p-[3px] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+          <TransitionGroup
+            :css="Boolean(draggingSpaceId)"
+            :name="draggingSpaceId ? 'sp-sort' : undefined"
+            tag="div"
+            class="flex items-center gap-1"
+            :class="{ 'sp-sort-active': Boolean(draggingSpaceId) }"
+          >
             <button
+              v-for="space in orderedSpaces"
+              :key="space.id"
+              :ref="(el) => setSpaceRef(space.id, el)"
               type="button"
-              aria-label="新建空间"
-              class="flex h-6 w-6 shrink-0 items-center justify-center rounded-[5px] text-[var(--sp-text-muted)] transition-colors hover:bg-[var(--sp-surface-subtle-hover)] hover:text-[var(--sp-text-primary)] cursor-pointer"
-              @click="newSpaceDialog = { visible: true, name: '' }"
+              class="shrink-0 rounded-[6px] px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer touch-none"
+              :class="[
+                draggingSpaceId === space.id
+                  ? 'border border-dashed border-[var(--sp-accent)] bg-[var(--sp-accent-soft)] text-[var(--sp-accent-text)] opacity-45'
+                  : activeSpaceId === space.id
+                    ? 'bg-[var(--sp-surface-elevated)] text-[var(--sp-text-primary)] shadow-sm'
+                    : 'text-[var(--sp-text-secondary)] hover:text-[var(--sp-text-primary)]',
+              ]"
+              @pointerdown="onSpacePointerDown($event, space)"
+              @contextmenu.prevent="openSpaceContextMenu(space.id, $event)"
             >
-              <Plus class="h-3 w-3" />
+              {{ space.name }}
             </button>
-          </div>
-
-          <div ref="pickerEl" class="relative shrink-0">
-            <button
-              type="button"
-              class="inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-[var(--sp-radius-control)] border border-[var(--sp-card-border)] bg-[var(--sp-surface-subtle)] px-2.5 text-[11px] font-medium text-[var(--sp-text-secondary)] transition-colors hover:bg-[var(--sp-surface-subtle-hover)] hover:text-[var(--sp-text-primary)] cursor-pointer"
-              @click="pickerOpen = !pickerOpen"
-            >
-              <Plus class="h-3 w-3" />
-              <span>添加卡片</span>
-            </button>
-
-            <Transition
-              enter-active-class="transition duration-150 ease-out"
-              enter-from-class="opacity-0 -translate-y-1 scale-95"
-              enter-to-class="opacity-100 translate-y-0 scale-100"
-              leave-active-class="transition duration-100 ease-in"
-              leave-from-class="opacity-100 translate-y-0 scale-100"
-              leave-to-class="opacity-0 -translate-y-1 scale-95"
-            >
-              <div
-                v-if="pickerOpen"
-                class="sp-popover-surface absolute right-0 top-full z-40 mt-1.5 w-[264px] space-y-1 rounded-[var(--sp-radius-card)] p-1.5"
-              >
-                <div class="px-2 py-1 text-[10.5px] font-semibold text-[var(--sp-text-muted)]">
-                  选择卡片插件
-                </div>
-                <button
-                  v-for="plugin in addablePlugins"
-                  :key="plugin.pluginId"
-                  type="button"
-                  class="flex w-full items-start gap-2.5 rounded-[var(--sp-radius-control)] px-2 py-2 text-left transition-colors cursor-pointer"
-                  :class="
-                    plugin.available
-                      ? 'hover:bg-[var(--sp-surface-subtle-hover)]'
-                      : 'opacity-55 hover:bg-[var(--sp-surface-subtle)]'
-                  "
-                  @click="handlePickPlugin(plugin)"
-                >
-                  <span
-                    class="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md"
-                    :class="
-                      plugin.available
-                        ? 'bg-[var(--sp-accent-soft)] text-[var(--sp-accent-text)]'
-                        : 'bg-[var(--sp-surface-subtle)] text-[var(--sp-text-muted)]'
-                    "
-                  >
-                    <component :is="plugin.icon" class="h-3.5 w-3.5" />
-                  </span>
-                  <span class="min-w-0 flex-1">
-                    <span class="flex items-center justify-between gap-1">
-                      <span class="text-xs font-medium text-[var(--sp-text-primary)]">
-                        {{ plugin.name }}
-                      </span>
-                      <span
-                        v-if="!plugin.available"
-                        class="rounded px-1 py-[1px] text-[9.5px] bg-[var(--sp-surface-subtle)] text-[var(--sp-text-muted)]"
-                      >
-                        Phase 4
-                      </span>
-                    </span>
-                    <span class="mt-0.5 block text-[10.5px] leading-snug text-[var(--sp-text-muted)]">
-                      {{ plugin.desc }}
-                    </span>
-                  </span>
-                </button>
-              </div>
-            </Transition>
-          </div>
+          </TransitionGroup>
+          <button
+            v-if="editMode"
+            type="button"
+            aria-label="新建空间"
+            class="flex h-6 w-6 shrink-0 items-center justify-center rounded-[5px] text-[var(--sp-text-muted)] transition-colors hover:bg-[var(--sp-surface-subtle-hover)] hover:text-[var(--sp-text-primary)] cursor-pointer"
+            @click="newSpaceDialog = { visible: true, name: '' }"
+          >
+            <Plus class="h-3 w-3" />
+          </button>
         </div>
 
         <SpInput
@@ -1583,6 +1564,76 @@ onBeforeUnmount(() => {
             <Search class="h-3.5 w-3.5" />
           </template>
         </SpInput>
+
+        <div
+          v-if="editMode"
+          ref="pickerEl"
+          class="relative flex items-center justify-between gap-2 rounded-[var(--sp-radius-control)] border border-[var(--sp-accent)]/35 bg-[var(--sp-accent-soft)] px-2.5 py-1.5"
+        >
+          <span class="text-[11px] font-medium text-[var(--sp-accent-text)]">
+            整理模式 · 长按标签或卡片标题可排序
+          </span>
+
+          <button
+            type="button"
+            class="inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-[6px] border border-[var(--sp-card-border)] bg-[var(--sp-surface-elevated)] px-2 text-[11px] font-medium text-[var(--sp-text-primary)] transition-colors hover:bg-[var(--sp-surface-subtle-hover)] cursor-pointer"
+            @click="pickerOpen = !pickerOpen"
+          >
+            <Plus class="h-3 w-3" />
+            <span>添加卡片</span>
+          </button>
+
+          <Transition
+            enter-active-class="transition duration-150 ease-out"
+            enter-from-class="opacity-0 -translate-y-1 scale-95"
+            enter-to-class="opacity-100 translate-y-0 scale-100"
+            leave-active-class="transition duration-100 ease-in"
+            leave-from-class="opacity-100 translate-y-0 scale-100"
+            leave-to-class="opacity-0 -translate-y-1 scale-95"
+          >
+            <div
+              v-if="pickerOpen"
+              class="sp-popover-surface absolute right-0 top-full z-40 mt-1.5 w-[264px] space-y-1 rounded-[var(--sp-radius-card)] p-1.5"
+            >
+              <div class="px-2 py-1 text-[10.5px] font-semibold text-[var(--sp-text-muted)]">
+                选择卡片插件（新卡片将添加到最顶部）
+              </div>
+              <button
+                v-for="plugin in addablePlugins"
+                :key="plugin.pluginId"
+                type="button"
+                class="flex w-full items-start gap-2.5 rounded-[var(--sp-radius-control)] px-2 py-2 text-left transition-colors cursor-pointer"
+                :class="
+                  plugin.available
+                    ? 'hover:bg-[var(--sp-surface-subtle-hover)]'
+                    : 'opacity-55 hover:bg-[var(--sp-surface-subtle)]'
+                "
+                @click="handlePickPlugin(plugin)"
+              >
+                <span
+                  class="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md"
+                  :class="
+                    plugin.available
+                      ? 'bg-[var(--sp-accent-soft)] text-[var(--sp-accent-text)]'
+                      : 'bg-[var(--sp-surface-subtle)] text-[var(--sp-text-muted)]'
+                  "
+                >
+                  <component :is="plugin.icon" class="h-3.5 w-3.5" />
+                </span>
+                <span class="min-w-0 flex-1">
+                  <span class="flex items-center justify-between gap-1">
+                    <span class="text-xs font-medium text-[var(--sp-text-primary)]">
+                      {{ plugin.name }}
+                    </span>
+                  </span>
+                  <span class="mt-0.5 block text-[10.5px] leading-snug text-[var(--sp-text-muted)]">
+                    {{ plugin.desc }}
+                  </span>
+                </span>
+              </button>
+            </div>
+          </Transition>
+        </div>
       </div>
 
       <!-- 卡片列表区域（仅在拖拽卡片时启用 FLIP 动画，切空间标签瞬间切换） -->
@@ -1707,6 +1758,7 @@ onBeforeUnmount(() => {
                   :view-mode="card.viewMode"
                   :get-icon="getIcon"
                   :allow-reorder="searchQuery.trim().length === 0"
+                  :open-mode="store.state.fileOpenMode"
                   @open="(entry, ev) => handleOpenEntry(card.id, entry, ev)"
                   @contextmenu="(entry, ev) => openFileContextMenu(entry, ev, card.id)"
                   @reorder="(ordered) => saveCardFileOrder(card, ordered)"
@@ -1735,24 +1787,30 @@ onBeforeUnmount(() => {
                   <div
                     v-if="card.viewMode === 'grid'"
                     :key="`${card.id}|grid`"
-                    class="grid grid-cols-4 gap-1.5"
+                    class="grid grid-cols-5 gap-1"
                   >
                     <button
                       v-for="item in filteredRecentItems"
                       :key="item.path"
                       type="button"
-                      class="group flex flex-col items-center gap-1 rounded-[var(--sp-radius-control)] px-1 py-2 text-center transition-colors duration-120 hover:bg-[var(--sp-surface-subtle-hover)] active:scale-95 cursor-pointer"
+                      class="group flex flex-col items-center gap-1 rounded-[var(--sp-radius-control)] px-0.5 py-1.5 text-center transition-colors duration-120 cursor-pointer"
+                      :class="
+                        selectedRecentPath === item.path
+                          ? 'bg-[var(--sp-accent-soft)] ring-1 ring-[var(--sp-accent)]/40'
+                          : 'hover:bg-[var(--sp-surface-subtle-hover)] active:scale-95'
+                      "
                       @mouseenter="onRecentMouseEnter(item, $event)"
                       @mouseleave="hideRecentTooltip"
-                      @click="handleOpenRecent(item, $event)"
+                      @click="onRecentItemClick(item, $event)"
+                      @dblclick="onRecentItemDblClick(item, $event)"
                       @contextmenu.stop.prevent="openRecentContextMenu(item, $event)"
                     >
-                      <div class="flex h-8 w-8 items-center justify-center">
+                      <div class="flex h-[30px] w-[30px] items-center justify-center">
                         <img
                           v-if="getIcon(item.path)"
                           :src="getIcon(item.path)"
                           alt=""
-                          class="h-8 w-8 object-contain transition-transform duration-150 group-hover:scale-105"
+                          class="h-[30px] w-[30px] object-contain transition-transform duration-150 group-hover:scale-105"
                           draggable="false"
                         />
                         <Folder
@@ -1764,7 +1822,7 @@ onBeforeUnmount(() => {
                           class="h-6 w-6 text-[var(--sp-text-secondary)]"
                         />
                       </div>
-                      <span class="line-clamp-2 min-h-[26px] w-full [overflow-wrap:anywhere] text-[10.5px] leading-[1.28] text-[var(--sp-text-primary)]">
+                      <span class="line-clamp-2 min-h-[25px] w-full [overflow-wrap:anywhere] text-[10px] leading-[1.24] text-[var(--sp-text-primary)]">
                         {{ item.name }}
                       </span>
                     </button>
@@ -1775,10 +1833,16 @@ onBeforeUnmount(() => {
                       v-for="item in filteredRecentItems"
                       :key="item.path"
                       type="button"
-                      class="flex w-full items-center justify-between gap-2.5 rounded-[var(--sp-radius-control)] px-2 py-1.5 text-left transition-colors hover:bg-[var(--sp-surface-subtle-hover)] cursor-pointer"
+                      class="flex w-full items-center justify-between gap-2.5 rounded-[var(--sp-radius-control)] px-2 py-1.5 text-left transition-colors cursor-pointer"
+                      :class="
+                        selectedRecentPath === item.path
+                          ? 'bg-[var(--sp-accent-soft)] ring-1 ring-[var(--sp-accent)]/40'
+                          : 'hover:bg-[var(--sp-surface-subtle-hover)]'
+                      "
                       @mouseenter="onRecentMouseEnter(item, $event)"
                       @mouseleave="hideRecentTooltip"
-                      @click="handleOpenRecent(item, $event)"
+                      @click="onRecentItemClick(item, $event)"
+                      @dblclick="onRecentItemDblClick(item, $event)"
                       @contextmenu.stop.prevent="openRecentContextMenu(item, $event)"
                     >
                       <div class="flex min-w-0 items-center gap-2">
@@ -1834,8 +1898,18 @@ onBeforeUnmount(() => {
           >
             <Sparkles class="h-5 w-5 text-[var(--sp-text-muted)]" />
             <p class="mt-2 text-xs text-[var(--sp-text-secondary)]">
-              {{ searchQuery ? '没有匹配的卡片或文件' : '当前空间还没有卡片，点击上方「添加卡片」创建' }}
+              {{ searchQuery ? '没有匹配的卡片或文件' : '当前空间还没有卡片，进入整理模式即可添加' }}
             </p>
+            <SpButton
+              v-if="!searchQuery"
+              size="sm"
+              variant="secondary"
+              class="mt-3"
+              @click="editMode = true; pickerOpen = true"
+            >
+              <Plus class="h-3.5 w-3.5" />
+              <span>添加卡片</span>
+            </SpButton>
           </div>
         </TransitionGroup>
       </SpScrollArea>

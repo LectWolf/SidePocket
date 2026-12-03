@@ -88,6 +88,7 @@ pub fn run() {
             commands::capture_window_process,
             commands::set_global_shortcut,
             commands::set_launch_on_startup,
+            commands::set_file_open_mode,
             commands::set_theme_mode,
             commands::report_system_theme,
             commands::drag_handle_to,

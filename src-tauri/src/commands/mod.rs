@@ -12,8 +12,9 @@ use crate::plugins::{self, InstalledPluginInfo, PluginBundle};
 use crate::space::{ops, watcher::DirWatcherManager};
 use crate::state::{AppStateSnapshot, ManagedAppState};
 use crate::storage::models::{
-    BackupSummary, CardInstance, DirectoryListing, DockSide, IngestSummary, RecentEntry,
-    RecoveryReport, RunningWindowInfo, SearchableFile, SpaceTab, ThemeMode, VisibilityPolicy,
+    BackupSummary, CardInstance, DirectoryListing, DockSide, FileOpenMode, IngestSummary,
+    RecentEntry, RecoveryReport, RunningWindowInfo, SearchableFile, SpaceTab, ThemeMode,
+    VisibilityPolicy,
 };
 use crate::windows::{manager, win32};
 
@@ -164,6 +165,20 @@ pub fn set_launch_on_startup(app: AppHandle, enabled: bool) -> Result<(), String
 }
 
 #[tauri::command]
+pub fn set_file_open_mode(app: AppHandle, mode: FileOpenMode) -> Result<(), String> {
+    {
+        let state = app.state::<ManagedAppState>();
+        let mut guard = state.0.lock().expect("app state lock poisoned");
+        guard.settings.file_open_mode = mode;
+        let s = guard.settings.clone();
+        let w = guard.workspace.clone();
+        guard.storage.save_settings(&s, &w)?;
+    }
+    manager::emit_state(&app);
+    Ok(())
+}
+
+#[tauri::command]
 pub fn set_theme_mode(app: AppHandle, mode: ThemeMode) {
     manager::set_theme_mode(&app, mode);
 }
@@ -229,7 +244,7 @@ pub fn add_card(
     {
         let state = app.state::<ManagedAppState>();
         let mut guard = state.0.lock().expect("app state lock poisoned");
-        guard.workspace.cards.push(card.clone());
+        guard.workspace.cards.insert(0, card.clone());
         let s = guard.settings.clone();
         let w = guard.workspace.clone();
         guard.storage.save_workspace(&s, &w)?;

@@ -9,9 +9,11 @@ const props = withDefaults(
     viewMode: 'grid' | 'list'
     getIcon: (path: string) => string | undefined
     allowReorder?: boolean
+    openMode?: 'single' | 'double'
   }>(),
   {
     allowReorder: true,
+    openMode: 'double',
   },
 )
 
@@ -42,6 +44,7 @@ const hoverTooltip = ref<{
 let tooltipTimer: number | undefined
 
 // 卡片内文件拖动排序状态
+const selectedPath = ref<string | null>(null)
 const draggingPath = ref<string | null>(null)
 const previewPaths = ref<string[] | null>(null)
 const ghostBox = ref<{
@@ -56,6 +59,8 @@ const itemElMap = new Map<string, HTMLElement>()
 let armTimer: number | undefined
 let pendingClearPreviewTimer: number | undefined
 let pendingEntry: FileEntry | null = null
+let lastClickPath: string | null = null
+let lastClickAt = 0
 let downX = 0
 let downY = 0
 let offsetX = 0
@@ -85,6 +90,8 @@ const displayEntries = computed(() => {
 watch(
   () => props.entries,
   () => {
+    selectedPath.value = null
+    lastClickPath = null
     if (!draggingPath.value) {
       window.clearTimeout(pendingClearPreviewTimer)
       previewPaths.value = null
@@ -154,6 +161,8 @@ function activateDrag(entry: FileEntry, clientX: number, clientY: number) {
   offsetX = clientX - rect.left
   offsetY = clientY - rect.top
   draggingPath.value = entry.path
+  selectedPath.value = null
+  lastClickPath = null
   previewPaths.value = props.entries.map((e) => e.path)
   ghostBox.value = {
     entry,
@@ -290,7 +299,21 @@ function onWindowPointerUp(e: PointerEvent) {
 
   previewPaths.value = null
   if (clicked && !didMove && e.button === 0) {
-    emit('open', clicked, e)
+    if (props.openMode === 'single') {
+      emit('open', clicked, e)
+    } else {
+      const now = performance.now()
+      if (lastClickPath === clicked.path && now - lastClickAt <= 380) {
+        lastClickPath = null
+        lastClickAt = 0
+        selectedPath.value = null
+        emit('open', clicked, e)
+      } else {
+        lastClickPath = clicked.path
+        lastClickAt = now
+        selectedPath.value = clicked.path
+      }
+    }
   }
 }
 
@@ -311,13 +334,13 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <!-- 网格视图（仅在拖动过程中启用 FLIP 动画，切目录零延迟零残留） -->
+  <!-- 网格视图（每行 5 列舒适排版 + 仅拖动期间启用 FLIP 动画） -->
   <TransitionGroup
     v-if="viewMode === 'grid'"
     :css="Boolean(draggingPath)"
     :name="draggingPath ? 'sp-sort' : undefined"
     tag="div"
-    class="grid grid-cols-4 gap-1.5"
+    class="grid grid-cols-5 gap-1"
     :class="{ 'sp-sort-active': Boolean(draggingPath) }"
   >
     <button
@@ -325,23 +348,25 @@ onBeforeUnmount(() => {
       :key="entry.path"
       :ref="(el) => setItemRef(entry.path, el)"
       type="button"
-      class="group flex flex-col items-center gap-1 rounded-[var(--sp-radius-control)] px-1 py-2 text-center transition-colors duration-120 cursor-pointer touch-none"
+      class="group flex flex-col items-center gap-1 rounded-[var(--sp-radius-control)] px-0.5 py-1.5 text-center transition-colors duration-120 cursor-pointer touch-none"
       :class="
         draggingPath === entry.path
           ? 'border border-dashed border-[var(--sp-accent)] bg-[var(--sp-accent-soft)] opacity-35'
-          : 'hover:bg-[var(--sp-surface-subtle-hover)] active:scale-95'
+          : selectedPath === entry.path
+            ? 'bg-[var(--sp-accent-soft)] ring-1 ring-[var(--sp-accent)]/40'
+            : 'hover:bg-[var(--sp-surface-subtle-hover)] active:scale-95'
       "
       @mouseenter="onItemMouseEnter(entry, $event)"
       @mouseleave="hideHoverTooltip"
       @pointerdown="onItemPointerDown(entry, $event)"
       @contextmenu.stop.prevent="hideHoverTooltip(); emit('contextmenu', entry, $event)"
     >
-      <div class="flex h-8 w-8 items-center justify-center">
+      <div class="flex h-[30px] w-[30px] items-center justify-center">
         <img
           v-if="getIcon(entry.path)"
           :src="getIcon(entry.path)"
           alt=""
-          class="h-8 w-8 object-contain transition-transform duration-150 group-hover:scale-105"
+          class="h-[30px] w-[30px] object-contain transition-transform duration-150 group-hover:scale-105"
           draggable="false"
         />
         <Folder
@@ -353,7 +378,7 @@ onBeforeUnmount(() => {
           class="h-6 w-6 text-[var(--sp-text-secondary)]"
         />
       </div>
-      <span class="line-clamp-2 min-h-[26px] w-full [overflow-wrap:anywhere] text-[10.5px] leading-[1.28] text-[var(--sp-text-primary)]">
+      <span class="line-clamp-2 min-h-[25px] w-full [overflow-wrap:anywhere] text-[10px] leading-[1.24] text-[var(--sp-text-primary)]">
         {{ entry.name }}
       </span>
     </button>
@@ -377,7 +402,9 @@ onBeforeUnmount(() => {
       :class="
         draggingPath === entry.path
           ? 'border border-dashed border-[var(--sp-accent)] bg-[var(--sp-accent-soft)] opacity-35'
-          : 'hover:bg-[var(--sp-surface-subtle-hover)]'
+          : selectedPath === entry.path
+            ? 'bg-[var(--sp-accent-soft)] ring-1 ring-[var(--sp-accent)]/40'
+            : 'hover:bg-[var(--sp-surface-subtle-hover)]'
       "
       @mouseenter="onItemMouseEnter(entry, $event)"
       @mouseleave="hideHoverTooltip"

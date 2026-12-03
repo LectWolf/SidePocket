@@ -6,6 +6,7 @@ import type {
   CardInstance,
   DirectoryListing,
   DockSide,
+  FileOpenMode,
   IngestSummary,
   InstalledPluginInfo,
   PluginBundle,
@@ -45,6 +46,8 @@ export const ipc = {
     invoke<void>('set_global_shortcut', { shortcut }),
   setLaunchOnStartup: (enabled: boolean) =>
     invoke<void>('set_launch_on_startup', { enabled }),
+  setFileOpenMode: (mode: FileOpenMode) =>
+    invoke<void>('set_file_open_mode', { mode }),
   setThemeMode: (mode: ThemeMode) => invoke<void>('set_theme_mode', { mode }),
   reportSystemTheme: (isDark: boolean) => invoke<void>('report_system_theme', { isDark }),
   dragHandleTo: (persist = false) => invoke<void>('drag_handle_to', { persist }),

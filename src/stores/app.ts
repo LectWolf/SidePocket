@@ -5,6 +5,7 @@ import type {
   AppStateSnapshot,
   CardInstance,
   DockSide,
+  FileOpenMode,
   SpaceTab,
   ThemeMode,
   VisibilityPolicy,
@@ -28,6 +29,7 @@ const DEFAULT_SNAPSHOT: AppStateSnapshot = {
   shortcutError: null,
   launchOnStartup: false,
   defaultCopyOnDrop: false,
+  fileOpenMode: 'double',
   vaultPath: '',
   disabledPlugins: [],
   handleSuppressed: false,
@@ -93,6 +95,7 @@ export const useAppStore = defineStore('app', () => {
   const setExcludedProcesses = (processes: string[]) => ipc.setExcludedProcesses(processes)
   const setGlobalShortcut = (shortcut: string) => ipc.setGlobalShortcut(shortcut)
   const setLaunchOnStartup = (enabled: boolean) => ipc.setLaunchOnStartup(enabled)
+  const setFileOpenMode = (mode: FileOpenMode) => ipc.setFileOpenMode(mode)
   const setDefaultCopyOnDrop = (enabled: boolean) => ipc.setDefaultCopyOnDrop(enabled)
   const setThemeMode = (mode: ThemeMode) => ipc.setThemeMode(mode)
   const openSettings = () => ipc.openSettings()
@@ -153,6 +156,7 @@ export const useAppStore = defineStore('app', () => {
     setExcludedProcesses,
     setGlobalShortcut,
     setLaunchOnStartup,
+    setFileOpenMode,
     setDefaultCopyOnDrop,
     setThemeMode,
     openSettings,
