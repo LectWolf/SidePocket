@@ -14,7 +14,7 @@ use tauri_plugin_dialog::DialogExt;
 use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
 use winreg::RegKey;
 
-const APP_VERSION: &str = "0.1.2";
+const APP_VERSION: &str = "0.1.3";
 const APP_NAME: &str = "SidePocket";
 const PUBLISHER: &str = "LectWolf";
 const UNINSTALL_REG_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\SidePocket";
