@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { useId } from 'vue'
+
 withDefaults(
   defineProps<{
     size?: number
@@ -7,57 +9,61 @@ withDefaults(
     size: 18,
   },
 )
+
+const uid = useId().replace(/:/g, '_')
+const bgId = `sp_bg_${uid}`
+const rimId = `sp_rim_${uid}`
+const capId = `sp_cap_${uid}`
+const backId = `sp_back_${uid}`
+const frontId = `sp_front_${uid}`
 </script>
 
 <template>
   <svg
     :width="size"
     :height="size"
-    viewBox="0 0 28 28"
+    viewBox="0 0 256 256"
     fill="none"
     xmlns="http://www.w3.org/2000/svg"
     class="shrink-0"
   >
     <defs>
-      <linearGradient id="sp_bg_grad" x1="3" y1="2" x2="25" y2="26" gradientUnits="userSpaceOnUse">
-        <stop offset="0%" stop-color="#6E94FF" />
-        <stop offset="55%" stop-color="#4B72F5" />
-        <stop offset="100%" stop-color="#3B82F6" />
+      <linearGradient :id="bgId" x1="22" y1="16" x2="234" y2="242" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stop-color="#5584FF" />
+        <stop offset="52%" stop-color="#345EF5" />
+        <stop offset="100%" stop-color="#1E40C8" />
       </linearGradient>
-      <linearGradient id="sp_card_top" x1="8" y1="6" x2="20" y2="14" gradientUnits="userSpaceOnUse">
-        <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.65" />
-        <stop offset="100%" stop-color="#DCE8FF" stop-opacity="0.32" />
+      <linearGradient :id="rimId" x1="128" y1="12" x2="128" y2="160" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.38" />
+        <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.04" />
       </linearGradient>
-      <linearGradient id="sp_pocket_front" x1="14" y1="10.5" x2="14" y2="22.5" gradientUnits="userSpaceOnUse">
+      <linearGradient :id="capId" x1="204" y1="76" x2="204" y2="180" gradientUnits="userSpaceOnUse">
         <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.96" />
-        <stop offset="100%" stop-color="#E7EEFF" stop-opacity="0.88" />
+        <stop offset="100%" stop-color="#B9D0FF" stop-opacity="0.72" />
+      </linearGradient>
+      <linearGradient :id="backId" x1="56" y1="50" x2="172" y2="128" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.56" />
+        <stop offset="100%" stop-color="#D7E4FF" stop-opacity="0.26" />
+      </linearGradient>
+      <linearGradient :id="frontId" x1="113" y1="88" x2="113" y2="204" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stop-color="#FFFFFF" />
+        <stop offset="100%" stop-color="#EDF2FF" />
       </linearGradient>
     </defs>
 
-    <!-- 柔和 Squircle 底板 -->
-    <rect x="2" y="2" width="24" height="24" rx="7.2" fill="url(#sp_bg_grad)" />
-    <!-- 顶部微弱高光 -->
-    <rect
-      x="2.5"
-      y="2.5"
-      width="23"
-      height="23"
-      rx="6.7"
-      stroke="white"
-      stroke-opacity="0.24"
-      stroke-width="1"
-    />
+    <rect x="12" y="12" width="232" height="232" rx="58" :fill="`url(#${bgId})`" />
+    <rect x="14" y="14" width="228" height="228" rx="56" :stroke="`url(#${rimId})`" stroke-width="4" />
 
-    <!-- 后层收纳卡片轮廓 -->
-    <rect x="7.8" y="6.2" width="12.4" height="8" rx="2.4" fill="url(#sp_card_top)" />
+    <rect x="196" y="76" width="16" height="104" rx="8" :fill="`url(#${capId})`" />
 
-    <!-- 前层温柔圆弧口袋 -->
+    <rect x="56" y="50" width="116" height="78" rx="20" :fill="`url(#${backId})`" />
+    <rect x="57.5" y="51.5" width="113" height="75" rx="18.5" stroke="#FFFFFF" stroke-opacity="0.30" stroke-width="3" />
+
     <path
-      d="M6.4 11.4C6.4 10.3507 7.25066 9.5 8.3 9.5H10.7C11.15 9.5 11.55 9.75 11.82 10.12C12.26 10.72 13.06 11.1 14 11.1C14.94 11.1 15.74 10.72 16.18 10.12C16.45 9.75 16.85 9.5 17.3 9.5H19.7C20.7493 9.5 21.6 10.3507 21.6 11.4V16.6C21.6 19.6928 19.0928 22.2 16 22.2H12C8.90721 22.2 6.4 19.6928 6.4 16.6V11.4Z"
-      fill="url(#sp_pocket_front)"
+      d="M42 106C42 96.0589 50.0589 88 60 88H83C87.2 88 91.05 90.35 93.6 93.8C97.7 99.4 104.7 103 113 103C121.3 103 128.3 99.4 132.4 93.8C134.95 90.35 138.8 88 143 88H166C175.941 88 184 96.0589 184 106V154C184 181.614 161.614 204 134 204H92C64.3858 204 42 181.614 42 154V106Z"
+      :fill="`url(#${frontId})`"
     />
 
-    <!-- 口袋中央极简指示条 -->
-    <rect x="11.4" y="14.7" width="5.2" height="1.5" rx="0.75" fill="#4B72F5" fill-opacity="0.55" />
+    <rect x="89" y="144" width="48" height="12" rx="6" fill="#345EF5" />
   </svg>
 </template>

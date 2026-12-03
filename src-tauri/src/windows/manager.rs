@@ -2,8 +2,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{
-    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Position, Size, WebviewWindow,
-    WindowEvent,
+    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Position, Size, WebviewUrl,
+    WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
 
 use crate::state::{AppStateSnapshot, ManagedAppState};
@@ -38,8 +38,151 @@ pub fn get_snapshot(app: &AppHandle) -> AppStateSnapshot {
     guard.snapshot()
 }
 
+fn current_is_dark(app: &AppHandle) -> bool {
+    let state = app.state::<ManagedAppState>();
+    let guard = state.0.lock().expect("app state lock poisoned");
+    guard.effective_theme() == EffectiveTheme::Dark
+}
+
+pub fn ensure_drawer_window(app: &AppHandle) -> Option<WebviewWindow> {
+    if let Some(existing) = app.get_webview_window("drawer") {
+        return Some(existing);
+    }
+
+    let is_dark = current_is_dark(app);
+    let builder = WebviewWindowBuilder::new(app, "drawer", WebviewUrl::App("drawer.html".into()))
+        .title("SidePocket")
+        .inner_size(352.0, 760.0)
+        .decorations(false)
+        .transparent(true)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .shadow(false)
+        .visible(false);
+
+    let Ok(drawer_win) = builder.build() else {
+        return None;
+    };
+
+    win32::apply_tool_window_style(&drawer_win);
+    // 抽屉在显示器工作区内通过 CSS GPU transform 滑入/滑出，禁用整窗 Acrylic 与系统圆角
+    win32::apply_dwm_appearance(&drawer_win, is_dark, false, false);
+    position_drawer_window(app, &drawer_win);
+
+    let app_handle = app.clone();
+    drawer_win.on_window_event(move |event| match event {
+        WindowEvent::Focused(false) => {
+            let should_close = {
+                let state = app_handle.state::<ManagedAppState>();
+                let guard = state.0.lock().expect("app state lock poisoned");
+                guard.drawer_open
+                    && !guard.drawer_pinned
+                    && !guard.drawer_interaction_locked
+                    && now_ms().saturating_sub(guard.last_drawer_open_ms) > DRAWER_FOCUS_GRACE_MS
+            };
+            if should_close {
+                close_drawer(&app_handle);
+            }
+        }
+        WindowEvent::CloseRequested { api, .. } => {
+            api.prevent_close();
+            close_drawer(&app_handle);
+        }
+        _ => {}
+    });
+
+    Some(drawer_win)
+}
+
+pub fn ensure_launcher_window(app: &AppHandle) -> Option<WebviewWindow> {
+    if let Some(existing) = app.get_webview_window("launcher") {
+        return Some(existing);
+    }
+
+    let is_dark = current_is_dark(app);
+    let builder =
+        WebviewWindowBuilder::new(app, "launcher", WebviewUrl::App("launcher.html".into()))
+            .title("SidePocket 搜索")
+            .inner_size(LAUNCHER_LOGICAL_WIDTH, LAUNCHER_LOGICAL_HEIGHT)
+            .decorations(false)
+            .transparent(true)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .resizable(false)
+            .shadow(false)
+            .visible(false);
+
+    let Ok(launcher_win) = builder.build() else {
+        return None;
+    };
+
+    win32::apply_tool_window_style(&launcher_win);
+    win32::apply_dwm_appearance(&launcher_win, is_dark, true, true);
+
+    let app_handle = app.clone();
+    launcher_win.on_window_event(move |event| match event {
+        WindowEvent::Focused(false) => {
+            let should_close = {
+                let state = app_handle.state::<ManagedAppState>();
+                let guard = state.0.lock().expect("app state lock poisoned");
+                guard.launcher_open
+                    && now_ms().saturating_sub(guard.last_launcher_open_ms)
+                        > LAUNCHER_FOCUS_GRACE_MS
+            };
+            if should_close {
+                close_launcher(&app_handle);
+            }
+        }
+        WindowEvent::CloseRequested { api, .. } => {
+            api.prevent_close();
+            close_launcher(&app_handle);
+        }
+        _ => {}
+    });
+
+    Some(launcher_win)
+}
+
+pub fn ensure_settings_window(app: &AppHandle) -> Option<WebviewWindow> {
+    if let Some(existing) = app.get_webview_window("settings") {
+        return Some(existing);
+    }
+
+    let is_dark = current_is_dark(app);
+    let builder =
+        WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("settings.html".into()))
+            .title("SidePocket 设置")
+            .inner_size(840.0, 600.0)
+            .min_inner_size(740.0, 500.0)
+            .center()
+            .decorations(false)
+            .transparent(true)
+            .skip_taskbar(false)
+            .resizable(true)
+            .shadow(false)
+            .visible(false);
+
+    let Ok(settings_win) = builder.build() else {
+        return None;
+    };
+
+    win32::apply_dwm_appearance(&settings_win, is_dark, true, true);
+    let app_handle = app.clone();
+    settings_win.on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            if let Some(w) = app_handle.get_webview_window("settings") {
+                let _ = w.hide();
+            }
+        }
+    });
+
+    Some(settings_win)
+}
+
 pub fn init_windows(app: &AppHandle) {
-    let (is_dark, dock_monitor, policy, excluded, has_recovery_issues) = {
+    let has_recovery_issues = {
         let state = app.state::<ManagedAppState>();
         let mut guard = state.0.lock().expect("app state lock poisoned");
         let mon = win32::resolve_monitor(guard.settings.dock_monitor.as_deref());
@@ -49,15 +192,8 @@ pub fn init_windows(app: &AppHandle) {
             &mon,
         );
         guard.handle_suppressed = suppressed;
-        (
-            guard.effective_theme() == EffectiveTheme::Dark,
-            guard.settings.dock_monitor.clone(),
-            guard.settings.visibility_policy,
-            guard.settings.excluded_processes.clone(),
-            guard.recovery.has_issues,
-        )
+        guard.recovery.has_issues
     };
-    let _ = (dock_monitor, policy, excluded);
 
     if let Some(handle_win) = app.get_webview_window("handle") {
         win32::apply_tool_window_style(&handle_win);
@@ -86,76 +222,25 @@ pub fn init_windows(app: &AppHandle) {
         });
     }
 
-    if let Some(drawer_win) = app.get_webview_window("drawer") {
-        win32::apply_tool_window_style(&drawer_win);
-        // 抽屉在显示器工作区内通过 CSS GPU transform 滑入/滑出，禁用整窗 Acrylic 与系统圆角
-        win32::apply_dwm_appearance(&drawer_win, is_dark, false, false);
-        position_drawer_window(app, &drawer_win);
-
-        let app_handle = app.clone();
-        drawer_win.on_window_event(move |event| match event {
-            WindowEvent::Focused(false) => {
-                let should_close = {
-                    let state = app_handle.state::<ManagedAppState>();
-                    let guard = state.0.lock().expect("app state lock poisoned");
-                    guard.drawer_open
-                        && !guard.drawer_pinned
-                        && !guard.drawer_interaction_locked
-                        && now_ms().saturating_sub(guard.last_drawer_open_ms) > DRAWER_FOCUS_GRACE_MS
-                };
-                if should_close {
-                    close_drawer(&app_handle);
-                }
-            }
-            WindowEvent::CloseRequested { api, .. } => {
-                api.prevent_close();
-                close_drawer(&app_handle);
-            }
-            _ => {}
-        });
+    if has_recovery_issues {
+        open_settings(app);
     }
 
-    if let Some(settings_win) = app.get_webview_window("settings") {
-        win32::apply_dwm_appearance(&settings_win, is_dark, true, true);
-        let app_handle = app.clone();
-        settings_win.on_window_event(move |event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                if let Some(w) = app_handle.get_webview_window("settings") {
-                    let _ = w.hide();
-                }
-            }
+    // 极速冷启动：主窗口已就绪后在后台错峰预热抽屉和启动台，设置窗口保持完全按需创建
+    let app_prewarm = app.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(180));
+        let app_drawer = app_prewarm.clone();
+        let _ = app_prewarm.run_on_main_thread(move || {
+            let _ = ensure_drawer_window(&app_drawer);
         });
 
-        if has_recovery_issues {
-            open_settings(app);
-        }
-    }
-
-    if let Some(launcher_win) = app.get_webview_window("launcher") {
-        win32::apply_tool_window_style(&launcher_win);
-        win32::apply_dwm_appearance(&launcher_win, is_dark, true, true);
-        let app_handle = app.clone();
-        launcher_win.on_window_event(move |event| match event {
-            WindowEvent::Focused(false) => {
-                let should_close = {
-                    let state = app_handle.state::<ManagedAppState>();
-                    let guard = state.0.lock().expect("app state lock poisoned");
-                    guard.launcher_open
-                        && now_ms().saturating_sub(guard.last_launcher_open_ms)
-                            > LAUNCHER_FOCUS_GRACE_MS
-                };
-                if should_close {
-                    close_launcher(&app_handle);
-                }
-            }
-            WindowEvent::CloseRequested { api, .. } => {
-                api.prevent_close();
-                close_launcher(&app_handle);
-            }
-            _ => {}
+        thread::sleep(Duration::from_millis(320));
+        let app_launcher = app_prewarm.clone();
+        let _ = app_prewarm.run_on_main_thread(move || {
+            let _ = ensure_launcher_window(&app_launcher);
         });
-    }
+    });
 }
 
 pub fn position_handle_window(app: &AppHandle, handle_win: &WebviewWindow) {
@@ -229,7 +314,7 @@ pub fn open_drawer(app: &AppHandle, triggered_by_pointer: bool) {
         guard.last_drawer_open_ms = now_ms();
     }
 
-    if let Some(drawer_win) = app.get_webview_window("drawer") {
+    if let Some(drawer_win) = ensure_drawer_window(app) {
         position_drawer_window(app, &drawer_win);
         let _ = drawer_win.show();
         let _ = drawer_win.set_focus();
@@ -332,7 +417,7 @@ pub fn open_launcher(app: &AppHandle) {
         guard.last_launcher_open_ms = now_ms();
     }
 
-    if let Some(launcher_win) = app.get_webview_window("launcher") {
+    if let Some(launcher_win) = ensure_launcher_window(app) {
         let _ = launcher_win.set_size(Size::Physical(PhysicalSize::new(w as u32, h as u32)));
         let _ = launcher_win.set_position(Position::Physical(PhysicalPosition::new(x, y)));
         let _ = launcher_win.show();
@@ -640,7 +725,7 @@ pub fn drag_handle_to(app: &AppHandle, persist: bool) {
 }
 
 pub fn open_settings(app: &AppHandle) {
-    if let Some(settings_win) = app.get_webview_window("settings") {
+    if let Some(settings_win) = ensure_settings_window(app) {
         let _ = settings_win.unminimize();
         let _ = settings_win.center();
         let _ = settings_win.show();

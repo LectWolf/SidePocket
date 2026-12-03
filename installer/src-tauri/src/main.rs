@@ -14,7 +14,7 @@ use tauri_plugin_dialog::DialogExt;
 use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
 use winreg::RegKey;
 
-const APP_VERSION: &str = "0.1.0";
+const APP_VERSION: &str = "0.1.1";
 const APP_NAME: &str = "SidePocket";
 const PUBLISHER: &str = "LectWolf";
 const UNINSTALL_REG_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\SidePocket";
@@ -216,13 +216,137 @@ fn write_uninstall_registry(install_dir: &Path, exe_path: &Path, uninstall_exe: 
     Ok(())
 }
 
+const AUTOSTART_TASK_NAME: &str = "SidePocketAutoStart";
+
+fn xml_escape(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn current_windows_user_id() -> Option<String> {
+    let user = std::env::var("USERNAME").ok()?;
+    let user = user.trim();
+    if user.is_empty() {
+        return None;
+    }
+    match std::env::var("USERDOMAIN") {
+        Ok(dom) if !dom.trim().is_empty() => Some(format!("{}\\{}", dom.trim(), user)),
+        _ => Some(user.to_string()),
+    }
+}
+
+fn register_fast_logon_task(exe_path: &Path) -> Result<(), String> {
+    let user_id = current_windows_user_id()
+        .ok_or_else(|| "无法获取当前用户名".to_string())?;
+    let work_dir = exe_path
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| ".".to_string());
+
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>SidePocket 零延迟登录自启动任务</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>{user_id}</UserId>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>{user_id}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>false</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>4</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{exe}</Command>
+      <Arguments>--autostart</Arguments>
+      <WorkingDirectory>{dir}</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>"#,
+        user_id = xml_escape(&user_id),
+        exe = xml_escape(&exe_path.to_string_lossy()),
+        dir = xml_escape(&work_dir),
+    );
+
+    let xml_path = std::env::temp_dir().join("sidepocket_setup_autostart.xml");
+    let mut utf16_bytes = Vec::with_capacity(2 + xml.len() * 2);
+    utf16_bytes.extend_from_slice(&[0xFF, 0xFE]);
+    for unit in xml.encode_utf16() {
+        utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    fs::write(&xml_path, &utf16_bytes).map_err(|e| format!("写入自启任务 XML 失败: {e}"))?;
+
+    let output = Command::new("schtasks")
+        .args([
+            "/Create",
+            "/TN",
+            AUTOSTART_TASK_NAME,
+            "/XML",
+            &xml_path.to_string_lossy(),
+            "/F",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+
+    let _ = fs::remove_file(&xml_path);
+
+    let output = output.map_err(|e| format!("调用 schtasks 失败: {e}"))?;
+    if !output.status.success() {
+        return Err("schtasks create failed".to_string());
+    }
+    Ok(())
+}
+
+fn remove_fast_logon_task() {
+    let _ = Command::new("schtasks")
+        .args(["/Delete", "/TN", AUTOSTART_TASK_NAME, "/F"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+}
+
 fn sync_autostart_registry(exe_path: &Path, enable: bool) {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    if let Ok((key, _)) = hkcu.create_subkey(RUN_REG_PATH) {
-        if enable {
+    if enable {
+        if register_fast_logon_task(exe_path).is_ok() {
+            if let Ok((key, _)) = hkcu.create_subkey(RUN_REG_PATH) {
+                let _ = key.delete_value(APP_NAME);
+                let _ = key.delete_value("sidepocket");
+            }
+            return;
+        }
+        if let Ok((key, _)) = hkcu.create_subkey(RUN_REG_PATH) {
             let cmd = format!("\"{}\"", exe_path.to_string_lossy());
             let _ = key.set_value(APP_NAME, &cmd);
-        } else {
+        }
+    } else {
+        remove_fast_logon_task();
+        if let Ok((key, _)) = hkcu.create_subkey(RUN_REG_PATH) {
             let _ = key.delete_value(APP_NAME);
             let _ = key.delete_value("sidepocket");
         }

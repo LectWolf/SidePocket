@@ -35,8 +35,10 @@ pub fn run() {
         .manage(ManagedAppState(Mutex::new(initial_state)))
         .manage(Arc::new(IconCache::default_root()))
         .manage(DirWatcherManager::new())
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            windows::manager::open_drawer(app, false);
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if !args.iter().any(|a| a == "--autostart") {
+                windows::manager::open_drawer(app, false);
+            }
         }))
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
@@ -56,29 +58,35 @@ pub fn run() {
             app.state::<DirWatcherManager>()
                 .attach_app(app.handle().clone());
 
-            let detected_autostart = if initial_launch_on_startup {
-                let _ = autostart::sync_autostart(app.handle(), true);
-                None
-            } else {
-                Some(autostart::is_autostart_enabled(app.handle()))
-            };
-
             let shortcut_err = hotkey::register_global_shortcut(app.handle(), &initial_shortcut).err();
-
-            {
+            if let Some(err) = shortcut_err {
                 let state = app.state::<ManagedAppState>();
                 let mut guard = state.0.lock().expect("app state lock poisoned");
-                if let Some(enabled) = detected_autostart {
-                    guard.settings.launch_on_startup = enabled;
-                }
-                if let Some(err) = shortcut_err {
-                    guard.shortcut_error = Some(err);
-                }
+                guard.shortcut_error = Some(err);
             }
 
             windows::manager::init_windows(app.handle());
             windows::manager::emit_state(app.handle());
             windows::visibility::start_visibility_watcher(app.handle().clone());
+
+            // 后台异步检测/注册零延迟开机自启，绝不阻塞主线程冷启动
+            let app_autostart = app.handle().clone();
+            std::thread::spawn(move || {
+                if initial_launch_on_startup {
+                    let _ = autostart::sync_autostart(&app_autostart, true);
+                } else {
+                    let enabled = autostart::is_autostart_enabled(&app_autostart);
+                    if enabled {
+                        {
+                            let state = app_autostart.state::<ManagedAppState>();
+                            let mut guard = state.0.lock().expect("app state lock poisoned");
+                            guard.settings.launch_on_startup = true;
+                        }
+                        windows::manager::emit_state(&app_autostart);
+                    }
+                }
+            });
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
