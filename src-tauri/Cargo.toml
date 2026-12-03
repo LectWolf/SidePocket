@@ -1,6 +1,6 @@
 [package]
 name = "sidepocket"
-version = "0.1.3"
+version = "0.1.4"
 description = "轻量、美观、可扩展的 Windows 侧栏桌面收纳与快捷空间工具"
 authors = ["LectWolf"]
 edition = "2021"
