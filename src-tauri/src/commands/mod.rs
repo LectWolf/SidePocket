@@ -204,6 +204,20 @@ pub fn exit_app(app: AppHandle) {
 }
 
 #[tauri::command]
+pub fn show_desktop(app: AppHandle) {
+    manager::close_launcher(&app);
+    let should_close_drawer = {
+        let state = app.state::<ManagedAppState>();
+        let guard = state.0.lock().expect("app state lock poisoned");
+        guard.drawer_open && !guard.drawer_pinned
+    };
+    if should_close_drawer {
+        manager::close_drawer(&app);
+    }
+    win32::toggle_show_desktop();
+}
+
+#[tauri::command]
 pub fn set_active_space(app: AppHandle, space_id: String) -> Result<(), String> {
     {
         let state = app.state::<ManagedAppState>();

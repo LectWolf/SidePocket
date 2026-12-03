@@ -94,6 +94,7 @@ pub fn run() {
             commands::drag_handle_to,
             commands::open_settings,
             commands::exit_app,
+            commands::show_desktop,
             commands::set_active_space,
             commands::add_card,
             commands::update_card,

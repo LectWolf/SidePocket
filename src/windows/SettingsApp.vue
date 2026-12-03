@@ -553,13 +553,23 @@ onBeforeUnmount(() => {
                       </span>
                     </div>
                     <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
-                      在屏幕中央唤出快速搜索与最近使用浮窗（若 Alt+Space 被系统或工具占用，请录制如 Alt+Q）
+                      默认 Alt+Space 在屏幕中央唤出快速搜索（若与 PowerToys / 系统菜单冲突，可点击右侧录制或恢复默认）
                     </div>
                   </div>
-                  <SpHotkeyRecorder
-                    :model-value="store.state.globalShortcut"
-                    @update:model-value="onShortcutChange"
-                  />
+                  <div class="flex shrink-0 items-center gap-2">
+                    <SpButton
+                      v-if="store.state.globalShortcut !== 'Alt+Space'"
+                      size="sm"
+                      variant="ghost"
+                      @click="onShortcutChange('Alt+Space')"
+                    >
+                      恢复默认
+                    </SpButton>
+                    <SpHotkeyRecorder
+                      :model-value="store.state.globalShortcut"
+                      @update:model-value="onShortcutChange"
+                    />
+                  </div>
                 </div>
                 <div
                   v-if="store.state.shortcutError"

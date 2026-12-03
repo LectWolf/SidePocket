@@ -64,8 +64,8 @@ mod imp {
     use std::thread;
     use std::time::{Duration, Instant};
     use tauri::WebviewWindow;
-    use windows::core::PWSTR;
-    use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, POINT, RECT};
+    use windows::core::{HSTRING, PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Dwm::{
         DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
         DWMWCP_DONOTROUND, DWMWCP_ROUND,
@@ -80,19 +80,20 @@ mod imp {
     };
     use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON,
+        GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+        VK_D, VK_ESCAPE, VK_LBUTTON, VK_LWIN, VK_RBUTTON,
     };
     use windows::Win32::UI::Shell::{
         SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE,
         QUNS_RUNNING_D3D_FULL_SCREEN,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow,
+        EnumWindows, FindWindowW, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow,
         GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-        GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetWindowLongPtrW, SetWindowPos,
-        ShowWindow, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, MONITORINFOF_PRIMARY, SWP_FRAMECHANGED,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, WS_EX_APPWINDOW,
-        WS_EX_TOOLWINDOW,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, SetWindowLongPtrW,
+        SetWindowPos, ShowWindow, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, MONITORINFOF_PRIMARY,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+        WM_COMMAND, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
     };
 
     fn extract_monitor_info(hmonitor: HMONITOR) -> Option<MonitorInfo> {
@@ -200,6 +201,58 @@ mod imp {
 
     pub fn is_left_mouse_down() -> bool {
         (unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000) != 0
+    }
+
+    pub fn toggle_show_desktop() {
+        unsafe {
+            if let Ok(tray) = FindWindowW(&HSTRING::from("Shell_TrayWnd"), PCWSTR::null()) {
+                if tray.0 != std::ptr::null_mut() {
+                    let _ = PostMessageW(tray, WM_COMMAND, WPARAM(407), LPARAM(0));
+                    return;
+                }
+            }
+            let inputs = [
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VK_LWIN,
+                            ..Default::default()
+                        },
+                    },
+                },
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VK_D,
+                            ..Default::default()
+                        },
+                    },
+                },
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VK_D,
+                            dwFlags: KEYEVENTF_KEYUP,
+                            ..Default::default()
+                        },
+                    },
+                },
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VK_LWIN,
+                            dwFlags: KEYEVENTF_KEYUP,
+                            ..Default::default()
+                        },
+                    },
+                },
+            ];
+            let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        }
     }
 
     pub fn get_monitor_at_point(x: i32, y: i32) -> MonitorInfo {
@@ -566,6 +619,8 @@ mod imp {
         false
     }
 
+    pub fn toggle_show_desktop() {}
+
     pub fn get_monitor_at_point(_x: i32, _y: i32) -> MonitorInfo {
         list_monitors().into_iter().next().unwrap()
     }
@@ -631,6 +686,10 @@ pub fn get_cursor_pos() -> Option<(i32, i32)> {
 
 pub fn is_left_mouse_down() -> bool {
     imp::is_left_mouse_down()
+}
+
+pub fn toggle_show_desktop() {
+    imp::toggle_show_desktop()
 }
 
 pub fn get_monitor_at_point(x: i32, y: i32) -> MonitorInfo {

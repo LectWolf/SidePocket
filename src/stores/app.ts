@@ -100,6 +100,7 @@ export const useAppStore = defineStore('app', () => {
   const setThemeMode = (mode: ThemeMode) => ipc.setThemeMode(mode)
   const openSettings = () => ipc.openSettings()
   const exitApp = () => ipc.exitApp()
+  const showDesktop = () => ipc.showDesktop()
 
   const setActiveSpace = (spaceId: string) => ipc.setActiveSpace(spaceId)
   const addSpace = (name: string) => ipc.addSpace(name)
@@ -161,6 +162,7 @@ export const useAppStore = defineStore('app', () => {
     setThemeMode,
     openSettings,
     exitApp,
+    showDesktop,
     setActiveSpace,
     addSpace,
     renameSpace,

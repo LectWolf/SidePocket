@@ -16,6 +16,7 @@ import {
   LayoutGrid,
   List,
   Mic,
+  Monitor,
   Pencil,
   Pin,
   PinOff,
@@ -1492,6 +1493,9 @@ onBeforeUnmount(() => {
             @click="editMode = true"
           >
             <SlidersHorizontal class="h-3.5 w-3.5" />
+          </SpIconButton>
+          <SpIconButton label="显示桌面" @click="store.showDesktop()">
+            <Monitor class="h-3.5 w-3.5" />
           </SpIconButton>
           <SpIconButton
             :label="store.state.drawerPinned ? '取消钉住' : '钉住侧栏'"

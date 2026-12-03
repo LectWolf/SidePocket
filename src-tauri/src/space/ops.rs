@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -587,12 +588,20 @@ pub fn restore_trashed_entry(_original_path: &Path) -> Result<(), String> {
     Err("当前平台暂不支持自动从回收站还原".to_string())
 }
 
+fn is_ignored_search_dir(name: &str) -> bool {
+    matches!(
+        name.to_lowercase().as_str(),
+        ".git" | "node_modules" | "target" | ".venv" | "$recycle.bin" | "system volume information"
+    )
+}
+
 pub fn collect_searchable_files(
     vault_path: &str,
     workspace: &WorkspaceData,
 ) -> Vec<SearchableFile> {
     let mut results = Vec::new();
-    const LIMIT: usize = 400;
+    let mut seen_paths = HashSet::<String>::new();
+    const LIMIT: usize = 600;
 
     for card in &workspace.cards {
         if card.plugin_id != "core.pocket-group" && card.plugin_id != "core.folder-mirror" {
@@ -601,18 +610,63 @@ pub fn collect_searchable_files(
         let Some(base_dir) = resolve_card_base_dir(vault_path, card) else {
             continue;
         };
-        let listing = list_directory(&base_dir, "name");
-        for entry in listing.entries {
+        if !base_dir.exists() || !base_dir.is_dir() {
+            continue;
+        }
+
+        // 将映射目录 / 托管空间本身也纳入搜索，搜到卡片名或目录名即可直接打开文件夹
+        let base_str = base_dir.to_string_lossy().into_owned();
+        if seen_paths.insert(base_str.to_lowercase()) {
             results.push(SearchableFile {
-                name: entry.name,
-                path: entry.path,
-                is_dir: entry.is_dir,
+                name: card.title.clone(),
+                path: base_str,
+                is_dir: true,
                 card_id: card.id.clone(),
-                card_title: card.title.clone(),
+                card_title: if card.plugin_id == "core.folder-mirror" {
+                    "目录映射".to_string()
+                } else {
+                    "托管空间".to_string()
+                },
                 space_id: card.space_id.clone(),
             });
             if results.len() >= LIMIT {
                 return results;
+            }
+        }
+
+        let level1 = list_directory(&base_dir, "name");
+        for entry in level1.entries {
+            if seen_paths.insert(entry.path.to_lowercase()) {
+                results.push(SearchableFile {
+                    name: entry.name.clone(),
+                    path: entry.path.clone(),
+                    is_dir: entry.is_dir,
+                    card_id: card.id.clone(),
+                    card_title: card.title.clone(),
+                    space_id: card.space_id.clone(),
+                });
+                if results.len() >= LIMIT {
+                    return results;
+                }
+            }
+
+            if entry.is_dir && !is_ignored_search_dir(&entry.file_name) {
+                let sub = list_directory(Path::new(&entry.path), "name");
+                for child in sub.entries {
+                    if seen_paths.insert(child.path.to_lowercase()) {
+                        results.push(SearchableFile {
+                            name: child.name,
+                            path: child.path,
+                            is_dir: child.is_dir,
+                            card_id: card.id.clone(),
+                            card_title: format!("{} / {}", card.title, entry.name),
+                            space_id: card.space_id.clone(),
+                        });
+                        if results.len() >= LIMIT {
+                            return results;
+                        }
+                    }
+                }
             }
         }
     }
@@ -701,6 +755,37 @@ mod tests {
         assert_eq!(sum3.results[0].action, "moved");
         assert!(!file_a.exists());
         assert!(dst_dir.join("a (2).txt").exists());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn test_collect_searchable_files_includes_mirror_root_and_subfolders() {
+        let root = temp_dir("search-deep");
+        let mirror_dir = root.join("MirrorProjects");
+        let sub_dir = mirror_dir.join("SubApp");
+        fs::create_dir_all(&sub_dir).unwrap();
+        fs::write(sub_dir.join("launch.bat"), b"echo hi").unwrap();
+
+        let ws = WorkspaceData {
+            schema_version: 1,
+            active_space_id: "common".to_string(),
+            spaces: vec![],
+            cards: vec![CardInstance {
+                id: "c1".to_string(),
+                space_id: "common".to_string(),
+                plugin_id: "core.folder-mirror".to_string(),
+                title: "我的映射项目".to_string(),
+                view_mode: "grid".to_string(),
+                collapsed: false,
+                config: serde_json::json!({ "targetPath": mirror_dir.to_string_lossy().into_owned() }),
+            }],
+        };
+
+        let found = collect_searchable_files("", &ws);
+        assert!(found.iter().any(|f| f.name == "我的映射项目" && f.is_dir));
+        assert!(found.iter().any(|f| f.name == "SubApp" && f.is_dir));
+        assert!(found.iter().any(|f| f.name.contains("launch") && !f.is_dir));
 
         let _ = fs::remove_dir_all(root);
     }

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
-import { ArrowLeftRight, FolderOpen, Power, Search, Settings } from 'lucide-vue-next'
+import { ArrowLeftRight, FolderOpen, Monitor, Power, Search, Settings } from 'lucide-vue-next'
 import SidePocketMark from '@/components/common/SidePocketMark.vue'
 import SpContextMenu from '@/components/ui/SpContextMenu.vue'
 import { ipc } from '@/services/ipc'
@@ -27,6 +27,7 @@ const isRight = computed(() => store.state.dockSide === 'right')
 const menuItems = computed<ContextMenuItem[]>(() => [
   { id: 'open', label: '打开侧栏', icon: FolderOpen },
   { id: 'launcher', label: '打开快捷搜索', icon: Search },
+  { id: 'desktop', label: '显示桌面', icon: Monitor },
   { id: 'settings', label: '打开设置', icon: Settings },
   {
     id: 'flip',
@@ -141,6 +142,7 @@ function onContextMenu(e: MouseEvent) {
 function onMenuSelect(id: string) {
   if (id === 'open') void store.openDrawer(true)
   else if (id === 'launcher') void store.openLauncher()
+  else if (id === 'desktop') void store.showDesktop()
   else if (id === 'settings') void store.openSettings()
   else if (id === 'flip') void store.setDockSide(isRight.value ? 'left' : 'right')
   else if (id === 'exit') void store.exitApp()
