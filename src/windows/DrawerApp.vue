@@ -443,20 +443,24 @@ async function refreshInstalledPlugins() {
   }
 }
 
-async function refreshAllVisibleCards() {
-  const cards = activeSpaceCards.value
-  await Promise.all([
-    ...cards.map((c) => refreshCardListing(c)),
-    refreshRecent(),
-  ])
+function syncWatchedDirsFromListings() {
   const watchDirs: string[] = []
-  for (const c of cards) {
+  for (const c of activeSpaceCards.value) {
     const listing = listings.value[c.id]
     if (listing?.exists && listing.dirPath) {
       watchDirs.push(listing.dirPath)
     }
   }
   void ipc.syncWatchedDirs(watchDirs)
+}
+
+async function refreshAllVisibleCards() {
+  const cards = activeSpaceCards.value
+  await Promise.all([
+    ...cards.map((c) => refreshCardListing(c)),
+    refreshRecent(),
+  ])
+  syncWatchedDirsFromListings()
 }
 
 const shortcutKeys = computed(() =>
@@ -796,12 +800,19 @@ function onRecentMouseEnter(item: RecentEntry, e: MouseEvent) {
   }, 300)
 }
 
-function resetCardRoot(card: CardInstance) {
+async function resetCardRoot(card: CardInstance) {
   if (!cardSubPaths.value[card.id]) return
-  const next = { ...cardSubPaths.value }
-  delete next[card.id]
-  cardSubPaths.value = next
-  void refreshCardListing(card)
+  try {
+    const listing = await ipc.listCardEntries(card.id)
+    const next = { ...cardSubPaths.value }
+    delete next[card.id]
+    cardSubPaths.value = next
+    listings.value = { ...listings.value, [card.id]: listing }
+    void ensureIcons(listing.entries.slice(0, 60).map((e) => e.path))
+    syncWatchedDirsFromListings()
+  } catch {
+    // ignore missing folder errors
+  }
 }
 
 function hideRecentTooltip() {
@@ -811,9 +822,18 @@ function hideRecentTooltip() {
 
 async function handleOpenEntry(cardId: string, entry: FileEntry, event?: MouseEvent) {
   if (entry.isDir) {
-    cardSubPaths.value = { ...cardSubPaths.value, [cardId]: entry.path }
     const card = activeSpaceCards.value.find((c) => c.id === cardId)
-    if (card) await refreshCardListing(card)
+    if (card) {
+      try {
+        const listing = await ipc.listCardEntries(card.id, entry.path)
+        cardSubPaths.value = { ...cardSubPaths.value, [cardId]: entry.path }
+        listings.value = { ...listings.value, [cardId]: listing }
+        void ensureIcons(listing.entries.slice(0, 60).map((e) => e.path))
+        syncWatchedDirsFromListings()
+      } catch {
+        // ignore inaccessible folder
+      }
+    }
     return
   }
 
@@ -841,26 +861,33 @@ async function handleOpenRecent(item: RecentEntry, event?: MouseEvent) {
 
 async function navigateUp(card: CardInstance) {
   const cur = cardSubPaths.value[card.id]
-  const base = await ipc.listCardEntries(card.id)
   if (!cur) return
-  const normCur = cur.replace(/[/\\]+$/, '')
-  const normBase = base.dirPath.replace(/[/\\]+$/, '')
-  if (normCur.toLowerCase() === normBase.toLowerCase()) {
-    const next = { ...cardSubPaths.value }
-    delete next[card.id]
-    cardSubPaths.value = next
-  } else {
-    const idx = Math.max(normCur.lastIndexOf('\\'), normCur.lastIndexOf('/'))
-    const parent = idx > 0 ? normCur.slice(0, idx) : ''
-    if (!parent || parent.toLowerCase() === normBase.toLowerCase()) {
-      const next = { ...cardSubPaths.value }
-      delete next[card.id]
-      cardSubPaths.value = next
-    } else {
-      cardSubPaths.value = { ...cardSubPaths.value, [card.id]: parent }
+  try {
+    const base = await ipc.listCardEntries(card.id)
+    const normCur = cur.replace(/[/\\]+$/, '')
+    const normBase = base.dirPath.replace(/[/\\]+$/, '')
+    let nextSub: string | undefined
+    if (normCur.toLowerCase() !== normBase.toLowerCase()) {
+      const idx = Math.max(normCur.lastIndexOf('\\'), normCur.lastIndexOf('/'))
+      const parent = idx > 0 ? normCur.slice(0, idx) : ''
+      if (parent && parent.toLowerCase() !== normBase.toLowerCase()) {
+        nextSub = parent
+      }
     }
+    const listing = nextSub ? await ipc.listCardEntries(card.id, nextSub) : base
+    const next = { ...cardSubPaths.value }
+    if (nextSub) {
+      next[card.id] = nextSub
+    } else {
+      delete next[card.id]
+    }
+    cardSubPaths.value = next
+    listings.value = { ...listings.value, [card.id]: listing }
+    void ensureIcons(listing.entries.slice(0, 60).map((e) => e.path))
+    syncWatchedDirsFromListings()
+  } catch {
+    // ignore missing folder errors
   }
-  await refreshCardListing(card)
 }
 
 async function changeMirrorDirectory(card: CardInstance) {
@@ -1400,7 +1427,8 @@ onBeforeUnmount(() => {
       <SpScrollArea>
         <TransitionGroup
           :key="activeSpaceId"
-          :name="draggingCardId ? 'sp-sort' : ''"
+          :css="Boolean(draggingCardId)"
+          :name="draggingCardId ? 'sp-sort' : undefined"
           tag="div"
           class="space-y-2.5 px-3.5 pb-3.5"
           :class="{ 'sp-sort-active': Boolean(draggingCardId) }"
@@ -1512,7 +1540,7 @@ onBeforeUnmount(() => {
                 <!-- 真实文件网格 / 列表（支持内部拖拽排序 + 长文件名悬浮气泡） -->
                 <FileEntryList
                   v-else-if="cardVisibleEntries(card).length > 0"
-                  :key="`${card.id}|${cardSubPaths[card.id] || 'root'}|${card.viewMode}`"
+                  :key="`${card.id}|${listings[card.id]?.dirPath || 'root'}|${card.viewMode}`"
                   :entries="cardVisibleEntries(card)"
                   :view-mode="card.viewMode"
                   :get-icon="getIcon"

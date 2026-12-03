@@ -18,7 +18,38 @@ impl IconCache {
             .join("cache")
             .join("icons");
         let _ = fs::create_dir_all(&cache_dir);
-        Self { cache_dir }
+        let cache = Self { cache_dir };
+        cache.prune_cache(300);
+        cache
+    }
+
+    pub fn prune_cache(&self, max_files: usize) {
+        let Ok(entries) = fs::read_dir(&self.cache_dir) else {
+            return;
+        };
+        let mut files: Vec<(PathBuf, std::time::SystemTime)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if p.extension().and_then(|s| s.to_str()) != Some("png") {
+                    return None;
+                }
+                let modified = e
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .unwrap_or(UNIX_EPOCH);
+                Some((p, modified))
+            })
+            .collect();
+
+        if files.len() <= max_files {
+            return;
+        }
+        files.sort_by(|a, b| b.1.cmp(&a.1));
+        for (stale_path, _) in files.into_iter().skip(max_files) {
+            let _ = fs::remove_file(stale_path);
+        }
     }
 
     pub fn get_icons_batch(&self, paths: &[String]) -> HashMap<String, String> {
@@ -181,4 +212,40 @@ fn extract_shell_icon_png(path: &Path) -> Option<Vec<u8>> {
 #[cfg(not(target_os = "windows"))]
 fn extract_shell_icon_png(_path: &Path) -> Option<Vec<u8>> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn test_icon_cache_pruning() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("sidepocket-icon-prune-{nanos}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        for i in 0..6 {
+            let p = dir.join(format!("icon-{i}.png"));
+            fs::write(&p, b"png").unwrap();
+            std::thread::sleep(Duration::from_millis(8));
+        }
+
+        let cache = IconCache {
+            cache_dir: dir.clone(),
+        };
+        cache.prune_cache(3);
+
+        let remaining: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(remaining.len(), 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

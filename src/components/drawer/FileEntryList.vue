@@ -311,10 +311,11 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <!-- 网格视图（仅在拖动过程中启用 FLIP 动画，切目录零动画抖动） -->
+  <!-- 网格视图（仅在拖动过程中启用 FLIP 动画，切目录零延迟零残留） -->
   <TransitionGroup
     v-if="viewMode === 'grid'"
-    :name="draggingPath ? 'sp-sort' : ''"
+    :css="Boolean(draggingPath)"
+    :name="draggingPath ? 'sp-sort' : undefined"
     tag="div"
     class="grid grid-cols-4 gap-1.5"
     :class="{ 'sp-sort-active': Boolean(draggingPath) }"
@@ -361,7 +362,8 @@ onBeforeUnmount(() => {
   <!-- 列表视图 -->
   <TransitionGroup
     v-else
-    :name="draggingPath ? 'sp-sort' : ''"
+    :css="Boolean(draggingPath)"
+    :name="draggingPath ? 'sp-sort' : undefined"
     tag="div"
     class="space-y-1"
     :class="{ 'sp-sort-active': Boolean(draggingPath) }"

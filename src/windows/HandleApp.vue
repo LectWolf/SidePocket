@@ -36,6 +36,14 @@ const menuItems = computed<ContextMenuItem[]>(() => [
 
 function onMouseEnter() {
   hovered.value = true
+}
+
+function onMouseLeave() {
+  hovered.value = false
+  window.clearTimeout(hoverOpenTimer)
+}
+
+function onOpenZoneEnter() {
   if (store.state.hoverToOpen && !dragging.value && !menuState.value.visible) {
     window.clearTimeout(hoverOpenTimer)
     hoverOpenTimer = window.setTimeout(() => {
@@ -44,14 +52,14 @@ function onMouseEnter() {
   }
 }
 
-function onMouseLeave() {
-  hovered.value = false
+function cancelHoverOpen() {
   window.clearTimeout(hoverOpenTimer)
 }
 
 function onGripPointerDown(e: PointerEvent) {
   if (e.button !== 0) return
   e.preventDefault()
+  cancelHoverOpen()
   dragging.value = true
   dragMoved = false
   dragStartX = e.screenX
@@ -152,6 +160,8 @@ onBeforeUnmount(() => {
         type="button"
         aria-label="打开 SidePocket 侧栏"
         class="flex h-7 w-7 items-center justify-center rounded-lg transition-transform duration-150 hover:scale-105 active:scale-95 cursor-pointer"
+        @mouseenter="onOpenZoneEnter"
+        @mouseleave="cancelHoverOpen"
         @click="onPillClick"
       >
         <SidePocketMark :size="18" />
@@ -160,7 +170,9 @@ onBeforeUnmount(() => {
       <div
         role="slider"
         aria-label="拖动调整胶囊位置"
-        class="flex h-7 w-full items-center justify-center cursor-ns-resize touch-none"
+        class="flex h-7 w-full items-center justify-center touch-none"
+        :class="dragging ? 'cursor-grabbing' : 'cursor-grab'"
+        @mouseenter="cancelHoverOpen"
         @pointerdown="onGripPointerDown"
         @pointermove="onGripPointerMove"
         @pointerup="onGripPointerUp"
