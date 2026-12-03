@@ -198,6 +198,10 @@ mod imp {
         }
     }
 
+    pub fn is_left_mouse_down() -> bool {
+        (unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000) != 0
+    }
+
     pub fn get_monitor_at_point(x: i32, y: i32) -> MonitorInfo {
         let hmon = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
         extract_monitor_info(hmon).unwrap_or_else(|| list_monitors().into_iter().next().unwrap())
@@ -558,6 +562,10 @@ mod imp {
         None
     }
 
+    pub fn is_left_mouse_down() -> bool {
+        false
+    }
+
     pub fn get_monitor_at_point(_x: i32, _y: i32) -> MonitorInfo {
         list_monitors().into_iter().next().unwrap()
     }
@@ -619,6 +627,10 @@ pub fn resolve_monitor(preferred: Option<&str>) -> MonitorInfo {
 
 pub fn get_cursor_pos() -> Option<(i32, i32)> {
     imp::get_cursor_pos()
+}
+
+pub fn is_left_mouse_down() -> bool {
+    imp::is_left_mouse_down()
 }
 
 pub fn get_monitor_at_point(x: i32, y: i32) -> MonitorInfo {

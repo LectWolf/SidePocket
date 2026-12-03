@@ -582,34 +582,54 @@ pub fn sync_dwm_theme(app: &AppHandle, is_dark: bool) {
     }
 }
 
-pub fn drag_handle_to(app: &AppHandle) {
+pub fn drag_handle_to(app: &AppHandle, persist: bool) {
     let Some(handle_win) = app.get_webview_window("handle") else {
         return;
     };
-    let Some((cx, cy)) = win32::get_cursor_pos() else {
-        return;
-    };
-    // 使用 Win32 全局物理坐标定位鼠标所在显示器，彻底兼容混屏 DPI
-    let mon = win32::get_monitor_at_point(cx, cy);
-    let h = (HANDLE_LOGICAL_HEIGHT * mon.scale).round() as i32;
-    let pad_y = (16.0 * mon.scale).round() as i32;
-    let min_y = mon.work_top + pad_y;
-    let max_y = (mon.work_bottom - h - pad_y).max(min_y);
-    let span = (max_y - min_y).max(1) as f64;
 
-    let ratio = ((cy - h / 2 - min_y) as f64 / span).clamp(0.0, 1.0);
-    let mid_x = mon.work_left + mon.work_width() / 2;
+    if !persist {
+        if !win32::is_left_mouse_down() {
+            return;
+        }
+        let Some((cx, cy)) = win32::get_cursor_pos() else {
+            return;
+        };
+        // 使用 Win32 全局物理坐标定位鼠标所在显示器，彻底兼容混屏 DPI
+        let mon = win32::get_monitor_at_point(cx, cy);
+        let h = (HANDLE_LOGICAL_HEIGHT * mon.scale).round() as i32;
+        let pad_y = (16.0 * mon.scale).round() as i32;
+        let min_y = mon.work_top + pad_y;
+        let max_y = (mon.work_bottom - h - pad_y).max(min_y);
+        let span = (max_y - min_y).max(1) as f64;
 
-    {
-        let state = app.state::<ManagedAppState>();
-        let mut guard = state.0.lock().expect("app state lock poisoned");
-        guard.settings.dock_monitor = Some(mon.name.clone());
-        guard.settings.handle_y_ratio = ratio;
-        guard.settings.dock_side = if cx < mid_x {
+        let ratio = ((cy - h / 2 - min_y) as f64 / span).clamp(0.0, 1.0);
+        let mid_x = mon.work_left + mon.work_width() / 2;
+        let next_side = if cx < mid_x {
             DockSide::Left
         } else {
             DockSide::Right
         };
+
+        let side_changed = {
+            let state = app.state::<ManagedAppState>();
+            let mut guard = state.0.lock().expect("app state lock poisoned");
+            let changed = guard.settings.dock_side != next_side;
+            guard.settings.dock_monitor = Some(mon.name.clone());
+            guard.settings.handle_y_ratio = ratio;
+            guard.settings.dock_side = next_side;
+            changed
+        };
+
+        position_handle_window(app, &handle_win);
+        if side_changed {
+            emit_state(app);
+        }
+        return;
+    }
+
+    {
+        let state = app.state::<ManagedAppState>();
+        let mut guard = state.0.lock().expect("app state lock poisoned");
         let s = guard.settings.clone();
         let w = guard.workspace.clone();
         let _ = guard.storage.save_settings(&s, &w);

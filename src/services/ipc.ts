@@ -47,7 +47,7 @@ export const ipc = {
     invoke<void>('set_launch_on_startup', { enabled }),
   setThemeMode: (mode: ThemeMode) => invoke<void>('set_theme_mode', { mode }),
   reportSystemTheme: (isDark: boolean) => invoke<void>('report_system_theme', { isDark }),
-  dragHandleTo: () => invoke<void>('drag_handle_to'),
+  dragHandleTo: (persist = false) => invoke<void>('drag_handle_to', { persist }),
   openSettings: () => invoke<void>('open_settings'),
   exitApp: () => invoke<void>('exit_app'),
 
@@ -129,6 +129,8 @@ export const ipc = {
   addSpace: (name: string) => invoke<SpaceTab>('add_space', { name }),
   renameSpace: (spaceId: string, name: string) =>
     invoke<void>('rename_space', { spaceId, name }),
+  reorderSpaces: (orderedSpaceIds: string[]) =>
+    invoke<void>('reorder_spaces', { orderedSpaceIds }),
   deleteSpace: (spaceId: string) =>
     invoke<[SpaceTab, number, CardInstance[]] | null>('delete_space', { spaceId }),
   restoreSpace: (space: SpaceTab, index: number | undefined, cards: CardInstance[]) =>

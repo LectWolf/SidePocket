@@ -14,10 +14,13 @@ const dragging = ref(false)
 const menuState = ref({ visible: false, x: 0, y: 0 })
 
 let hoverOpenTimer: number | undefined
-let rafPending = false
+let rafId: number | undefined
+let dragInFlight = false
 let dragStartY = 0
 let dragStartX = 0
 let dragMoved = false
+let activePointerId: number | null = null
+let activeCaptureEl: HTMLElement | null = null
 
 const isRight = computed(() => store.state.dockSide === 'right')
 
@@ -48,7 +51,7 @@ function onOpenZoneEnter() {
     window.clearTimeout(hoverOpenTimer)
     hoverOpenTimer = window.setTimeout(() => {
       void store.openDrawer(true)
-    }, 120)
+    }, 100)
   }
 }
 
@@ -64,30 +67,56 @@ function onGripPointerDown(e: PointerEvent) {
   dragMoved = false
   dragStartX = e.screenX
   dragStartY = e.screenY
-  ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
+  activePointerId = e.pointerId
+  activeCaptureEl = e.currentTarget as HTMLElement
+  try {
+    activeCaptureEl.setPointerCapture(e.pointerId)
+  } catch {
+    // ignore
+  }
+}
+
+function stopDrag() {
+  if (!dragging.value) return
+  dragging.value = false
+  if (rafId !== undefined) {
+    window.cancelAnimationFrame(rafId)
+    rafId = undefined
+  }
+  if (activeCaptureEl && activePointerId !== null) {
+    try {
+      if (activeCaptureEl.hasPointerCapture(activePointerId)) {
+        activeCaptureEl.releasePointerCapture(activePointerId)
+      }
+    } catch {
+      // ignore release errors
+    }
+  }
+  activePointerId = null
+  activeCaptureEl = null
+  if (dragMoved) {
+    void ipc.dragHandleTo(true)
+  }
 }
 
 function onGripPointerMove(e: PointerEvent) {
   if (!dragging.value) return
+  if ((e.buttons & 1) === 0) {
+    stopDrag()
+    return
+  }
   if (Math.abs(e.screenX - dragStartX) > 3 || Math.abs(e.screenY - dragStartY) > 3) {
     dragMoved = true
   }
-  if (!rafPending) {
-    rafPending = true
-    window.requestAnimationFrame(() => {
-      rafPending = false
-      void ipc.dragHandleTo()
+  if (rafId === undefined && !dragInFlight) {
+    rafId = window.requestAnimationFrame(() => {
+      rafId = undefined
+      if (!dragging.value) return
+      dragInFlight = true
+      void ipc.dragHandleTo(false).finally(() => {
+        dragInFlight = false
+      })
     })
-  }
-}
-
-function onGripPointerUp(e: PointerEvent) {
-  if (!dragging.value) return
-  dragging.value = false
-  try {
-    ;(e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId)
-  } catch {
-    // ignore release errors
   }
 }
 
@@ -101,6 +130,7 @@ function onPillClick() {
 
 function onContextMenu(e: MouseEvent) {
   e.preventDefault()
+  cancelHoverOpen()
   menuState.value = {
     visible: true,
     x: e.clientX,
@@ -120,6 +150,9 @@ let unlistenDrop: (() => void) | null = null
 
 onMounted(async () => {
   void store.init()
+  window.addEventListener('pointerup', stopDrag)
+  window.addEventListener('pointercancel', stopDrag)
+  window.addEventListener('blur', stopDrag)
   unlistenDrop = await getCurrentWebview().onDragDropEvent((event) => {
     if (event.payload.type === 'enter' || event.payload.type === 'over') {
       void store.openDrawer(true)
@@ -128,7 +161,11 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  stopDrag()
   window.clearTimeout(hoverOpenTimer)
+  window.removeEventListener('pointerup', stopDrag)
+  window.removeEventListener('pointercancel', stopDrag)
+  window.removeEventListener('blur', stopDrag)
   unlistenDrop?.()
   store.dispose()
 })
@@ -136,19 +173,20 @@ onBeforeUnmount(() => {
 
 <template>
   <div
-    class="flex h-full w-full items-center"
+    class="flex h-full w-full items-stretch"
     :class="isRight ? 'justify-end' : 'justify-start'"
     @mouseenter="onMouseEnter"
     @mouseleave="onMouseLeave"
     @contextmenu="onContextMenu"
   >
+    <!-- 贴死显示器边缘零留白：上部大面积展开热区 + 底部紧凑抓手条 -->
     <div
-      class="flex h-[90px] w-[30px] flex-col items-center justify-between py-2.5 backdrop-blur-xl transition-all duration-180 ease-[cubic-bezier(0.16,1,0.3,1)]"
+      class="flex h-full w-[30px] flex-col overflow-hidden backdrop-blur-xl transition-all duration-180 ease-[cubic-bezier(0.16,1,0.3,1)]"
       :class="[
         isRight
           ? 'rounded-l-[13px] border-y border-l'
           : 'rounded-r-[13px] border-y border-r',
-        hovered || dragging ? 'w-[33px] opacity-98' : 'opacity-58',
+        hovered || dragging ? 'w-[34px] opacity-98' : 'opacity-65',
       ]"
       :style="{
         background: 'var(--sp-handle-bg)',
@@ -159,7 +197,7 @@ onBeforeUnmount(() => {
       <button
         type="button"
         aria-label="打开 SidePocket 侧栏"
-        class="flex h-7 w-7 items-center justify-center rounded-lg transition-transform duration-150 hover:scale-105 active:scale-95 cursor-pointer"
+        class="flex flex-1 w-full items-center justify-center transition-transform duration-150 hover:scale-105 active:scale-95 cursor-pointer"
         @mouseenter="onOpenZoneEnter"
         @mouseleave="cancelHoverOpen"
         @click="onPillClick"
@@ -170,17 +208,18 @@ onBeforeUnmount(() => {
       <div
         role="slider"
         aria-label="拖动调整胶囊位置"
-        class="flex h-7 w-full items-center justify-center touch-none"
+        class="flex h-[20px] w-full shrink-0 items-center justify-center border-t border-[var(--sp-handle-border)]/45 touch-none transition-colors hover:bg-[var(--sp-surface-subtle-hover)]"
         :class="dragging ? 'cursor-grabbing' : 'cursor-grab'"
         @mouseenter="cancelHoverOpen"
         @pointerdown="onGripPointerDown"
         @pointermove="onGripPointerMove"
-        @pointerup="onGripPointerUp"
-        @pointercancel="onGripPointerUp"
+        @pointerup="stopDrag"
+        @pointercancel="stopDrag"
+        @lostpointercapture="stopDrag"
       >
-        <div class="grid grid-cols-3 gap-[3px] opacity-55">
+        <div class="grid grid-cols-3 gap-[3px] opacity-60">
           <span
-            v-for="i in 6"
+            v-for="i in 3"
             :key="i"
             class="h-[2.5px] w-[2.5px] rounded-full bg-[var(--sp-text-secondary)]"
           />

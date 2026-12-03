@@ -101,6 +101,7 @@ export const useAppStore = defineStore('app', () => {
   const setActiveSpace = (spaceId: string) => ipc.setActiveSpace(spaceId)
   const addSpace = (name: string) => ipc.addSpace(name)
   const renameSpace = (spaceId: string, name: string) => ipc.renameSpace(spaceId, name)
+  const reorderSpaces = (orderedSpaceIds: string[]) => ipc.reorderSpaces(orderedSpaceIds)
   const deleteSpace = (spaceId: string) => ipc.deleteSpace(spaceId)
   const restoreSpace = (space: SpaceTab, index: number | undefined, cards: CardInstance[]) =>
     ipc.restoreSpace(space, index, cards)
@@ -159,6 +160,7 @@ export const useAppStore = defineStore('app', () => {
     setActiveSpace,
     addSpace,
     renameSpace,
+    reorderSpaces,
     deleteSpace,
     restoreSpace,
     addCard,

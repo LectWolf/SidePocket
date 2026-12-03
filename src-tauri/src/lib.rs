@@ -125,6 +125,7 @@ pub fn run() {
             commands::list_searchable_files,
             commands::add_space,
             commands::rename_space,
+            commands::reorder_spaces,
             commands::delete_space,
             commands::restore_space,
             commands::list_installed_plugins,

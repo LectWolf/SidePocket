@@ -174,8 +174,8 @@ pub fn report_system_theme(app: AppHandle, is_dark: bool) {
 }
 
 #[tauri::command]
-pub fn drag_handle_to(app: AppHandle) {
-    manager::drag_handle_to(&app);
+pub fn drag_handle_to(app: AppHandle, persist: Option<bool>) {
+    manager::drag_handle_to(&app, persist.unwrap_or(false));
 }
 
 #[tauri::command]
@@ -824,6 +824,28 @@ pub fn rename_space(app: AppHandle, space_id: String, name: String) -> Result<()
             let w = guard.workspace.clone();
             guard.storage.save_workspace(&s, &w)?;
         }
+    }
+    manager::emit_state(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn reorder_spaces(app: AppHandle, ordered_space_ids: Vec<String>) -> Result<(), String> {
+    {
+        let state = app.state::<ManagedAppState>();
+        let mut guard = state.0.lock().expect("app state lock poisoned");
+        let mut remaining = std::mem::take(&mut guard.workspace.spaces);
+        let mut reordered = Vec::with_capacity(remaining.len());
+        for id in ordered_space_ids {
+            if let Some(pos) = remaining.iter().position(|s| s.id == id) {
+                reordered.push(remaining.remove(pos));
+            }
+        }
+        reordered.extend(remaining);
+        guard.workspace.spaces = reordered;
+        let s = guard.settings.clone();
+        let w = guard.workspace.clone();
+        guard.storage.save_workspace(&s, &w)?;
     }
     manager::emit_state(&app);
     Ok(())

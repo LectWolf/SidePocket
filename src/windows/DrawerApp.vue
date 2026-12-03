@@ -52,6 +52,7 @@ import type {
   IngestSummary,
   InstalledPluginInfo,
   RecentEntry,
+  SpaceTab,
 } from '@/types/app'
 import { matchPinyin } from '@/utils/search'
 
@@ -248,6 +249,55 @@ function setCardRef(cardId: string, el: unknown) {
   }
 }
 
+// 长按拖动空间标签页排序状态 + 浮动幽灵标签
+const draggingSpaceId = ref<string | null>(null)
+const previewSpaceOrderIds = ref<string[] | null>(null)
+const spaceGhost = ref<{
+  name: string
+  x: number
+  y: number
+  width: number
+  height: number
+} | null>(null)
+
+const spaceElMap = new Map<string, HTMLElement>()
+let spaceDragArmTimer: number | undefined
+let pendingSpace: SpaceTab | null = null
+let spaceDragStartX = 0
+let spaceDragStartY = 0
+let spaceGhostOffsetX = 0
+let didSpaceDragMove = false
+
+function setSpaceRef(spaceId: string, el: unknown) {
+  if (el instanceof HTMLElement) {
+    spaceElMap.set(spaceId, el)
+  } else {
+    spaceElMap.delete(spaceId)
+  }
+}
+
+const orderedSpaces = computed(() => {
+  const base = store.state.workspace.spaces
+  if (!previewSpaceOrderIds.value) return base
+  const map = new Map(base.map((s) => [s.id, s]))
+  const ordered = previewSpaceOrderIds.value
+    .map((id) => map.get(id))
+    .filter((s): s is SpaceTab => Boolean(s))
+  for (const s of base) {
+    if (!ordered.some((o) => o.id === s.id)) ordered.push(s)
+  }
+  return ordered
+})
+
+watch(
+  () => store.state.workspace.spaces,
+  () => {
+    if (!draggingSpaceId.value) {
+      previewSpaceOrderIds.value = null
+    }
+  },
+)
+
 watch(
   [
     pickerOpen,
@@ -263,6 +313,7 @@ watch(
     () => conflictDialog.value.visible,
     () => store.state.recovery.hasIssues,
     () => draggingCardId.value !== null,
+    () => draggingSpaceId.value !== null,
   ],
   (flags) => {
     void store.setDrawerInteractionLocked(flags.some(Boolean))
@@ -1008,6 +1059,38 @@ function hitTestDropCard(physX: number, physY: number): string | null {
   return fallback?.id ?? null
 }
 
+// 长按或拖动空间标签页调整前后顺序
+function onSpacePointerDown(e: PointerEvent, space: SpaceTab) {
+  if (e.button !== 0) return
+  pendingSpace = space
+  spaceDragStartX = e.clientX
+  spaceDragStartY = e.clientY
+  didSpaceDragMove = false
+  if (store.state.workspace.spaces.length < 2) return
+  window.clearTimeout(spaceDragArmTimer)
+  spaceDragArmTimer = window.setTimeout(() => {
+    if (!pendingSpace || pendingSpace.id !== space.id) return
+    activateSpaceDrag(pendingSpace, spaceDragStartX)
+  }, 180)
+}
+
+function activateSpaceDrag(space: SpaceTab, clientX: number) {
+  const el = spaceElMap.get(space.id)
+  draggingSpaceId.value = space.id
+  previewSpaceOrderIds.value = store.state.workspace.spaces.map((s) => s.id)
+  if (el) {
+    const rect = el.getBoundingClientRect()
+    spaceGhostOffsetX = clientX - rect.left
+    spaceGhost.value = {
+      name: space.name,
+      x: clientX - spaceGhostOffsetX,
+      y: rect.top,
+      width: rect.width,
+      height: rect.height,
+    }
+  }
+}
+
 // 长按或拖动卡片标题排序（带物理跟随浮层）
 function onCardHeaderPointerDown(e: PointerEvent, card: CardInstance) {
   if (e.button !== 0 || searchQuery.value.trim().length > 0) return
@@ -1040,6 +1123,43 @@ function activateCardDrag(card: CardInstance, clientY: number) {
 }
 
 function onGlobalPointerMove(e: PointerEvent) {
+  if (pendingSpace || draggingSpaceId.value) {
+    if (!draggingSpaceId.value && pendingSpace) {
+      const dist = Math.hypot(e.clientX - spaceDragStartX, e.clientY - spaceDragStartY)
+      if (dist > 6 && store.state.workspace.spaces.length >= 2) {
+        window.clearTimeout(spaceDragArmTimer)
+        activateSpaceDrag(pendingSpace, e.clientX)
+      }
+      return
+    }
+    const activeSpaceDragId = draggingSpaceId.value
+    const currentSpaceIds = previewSpaceOrderIds.value
+    if (!activeSpaceDragId || !currentSpaceIds) return
+    didSpaceDragMove = true
+    if (spaceGhost.value) {
+      spaceGhost.value = {
+        ...spaceGhost.value,
+        x: e.clientX - spaceGhostOffsetX,
+      }
+    }
+    const withoutActive = currentSpaceIds.filter((id) => id !== activeSpaceDragId)
+    let insertIdx = withoutActive.length
+    for (let i = 0; i < withoutActive.length; i++) {
+      const el = spaceElMap.get(withoutActive[i])
+      if (!el) continue
+      const rect = el.getBoundingClientRect()
+      if (e.clientX < rect.left + rect.width / 2) {
+        insertIdx = i
+        break
+      }
+    }
+    withoutActive.splice(insertIdx, 0, activeSpaceDragId)
+    if (withoutActive.join(',') !== currentSpaceIds.join(',')) {
+      previewSpaceOrderIds.value = withoutActive
+    }
+    return
+  }
+
   if (!pendingCard && !draggingCardId.value) return
 
   if (!draggingCardId.value && pendingCard) {
@@ -1081,6 +1201,36 @@ function onGlobalPointerMove(e: PointerEvent) {
 }
 
 async function onGlobalPointerUp() {
+  if (pendingSpace || draggingSpaceId.value) {
+    window.clearTimeout(spaceDragArmTimer)
+    const clickedSpace = pendingSpace
+    const draggedSpaceId = draggingSpaceId.value
+    const finalSpaceOrder = previewSpaceOrderIds.value
+
+    pendingSpace = null
+    draggingSpaceId.value = null
+    spaceGhost.value = null
+
+    if (draggedSpaceId && finalSpaceOrder) {
+      const originalSpaceOrder = store.state.workspace.spaces.map((s) => s.id)
+      if (finalSpaceOrder.join(',') !== originalSpaceOrder.join(',')) {
+        await store.reorderSpaces(finalSpaceOrder)
+        window.setTimeout(() => {
+          if (!draggingSpaceId.value) previewSpaceOrderIds.value = null
+        }, 450)
+        return
+      }
+      previewSpaceOrderIds.value = null
+      return
+    }
+
+    previewSpaceOrderIds.value = null
+    if (clickedSpace && !didSpaceDragMove) {
+      await store.setActiveSpace(clickedSpace.id)
+    }
+    return
+  }
+
   window.clearTimeout(dragArmTimer)
   const clickedCard = pendingCard
   const draggedId = draggingCardId.value
@@ -1258,6 +1408,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   window.clearTimeout(dragArmTimer)
+  window.clearTimeout(spaceDragArmTimer)
   window.clearTimeout(recentTooltipTimer)
   unlistenDir?.()
   unlistenRecent?.()
@@ -1317,21 +1468,32 @@ onBeforeUnmount(() => {
       <div class="shrink-0 space-y-2.5 px-3.5 pb-2.5">
         <div class="flex items-center justify-between gap-2">
           <div class="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto rounded-[var(--sp-radius-control)] bg-[var(--sp-surface-subtle)] p-[3px] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-            <button
-              v-for="space in store.state.workspace.spaces"
-              :key="space.id"
-              type="button"
-              class="shrink-0 rounded-[6px] px-2.5 py-1 text-xs font-medium transition-all cursor-pointer"
-              :class="
-                activeSpaceId === space.id
-                  ? 'bg-[var(--sp-surface-elevated)] text-[var(--sp-text-primary)] shadow-sm'
-                  : 'text-[var(--sp-text-secondary)] hover:text-[var(--sp-text-primary)]'
-              "
-              @click="store.setActiveSpace(space.id)"
-              @contextmenu.prevent="openSpaceContextMenu(space.id, $event)"
+            <TransitionGroup
+              :css="Boolean(draggingSpaceId)"
+              :name="draggingSpaceId ? 'sp-sort' : undefined"
+              tag="div"
+              class="flex items-center gap-1"
+              :class="{ 'sp-sort-active': Boolean(draggingSpaceId) }"
             >
-              {{ space.name }}
-            </button>
+              <button
+                v-for="space in orderedSpaces"
+                :key="space.id"
+                :ref="(el) => setSpaceRef(space.id, el)"
+                type="button"
+                class="shrink-0 rounded-[6px] px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer touch-none"
+                :class="[
+                  draggingSpaceId === space.id
+                    ? 'border border-dashed border-[var(--sp-accent)] bg-[var(--sp-accent-soft)] text-[var(--sp-accent-text)] opacity-45'
+                    : activeSpaceId === space.id
+                      ? 'bg-[var(--sp-surface-elevated)] text-[var(--sp-text-primary)] shadow-sm'
+                      : 'text-[var(--sp-text-secondary)] hover:text-[var(--sp-text-primary)]',
+                ]"
+                @pointerdown="onSpacePointerDown($event, space)"
+                @contextmenu.prevent="openSpaceContextMenu(space.id, $event)"
+              >
+                {{ space.name }}
+              </button>
+            </TransitionGroup>
             <button
               type="button"
               aria-label="新建空间"
@@ -1693,6 +1855,21 @@ onBeforeUnmount(() => {
         </div>
       </footer>
     </aside>
+
+    <!-- 空间标签拖动跟随浮层 -->
+    <Teleport to="body">
+      <div
+        v-if="spaceGhost"
+        class="sp-popover-surface pointer-events-none fixed left-0 top-0 z-[72] flex items-center justify-center rounded-[6px] border border-[var(--sp-accent)] px-2.5 text-xs font-medium text-[var(--sp-text-primary)] shadow-lg"
+        :style="{
+          width: `${spaceGhost.width}px`,
+          height: `${spaceGhost.height}px`,
+          transform: `translate3d(${spaceGhost.x}px, ${spaceGhost.y}px, 0) scale(1.04)`,
+        }"
+      >
+        {{ spaceGhost.name }}
+      </div>
+    </Teleport>
 
     <!-- 卡片拖动跟随浮层（营造抬升手感） -->
     <Teleport to="body">
