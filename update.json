@@ -26,28 +26,28 @@
     }
   },
   "preview": {
-    "version": "0.1.1",
-    "tag": "v0.1.1",
-    "commit": "509b945",
-    "publishedAt": "2026-12-03T12:30:17Z",
-    "publishedTs": 1796301017,
-    "notes": "## SidePocket v0.1.1（当前尚未发布预览版构建）",
-    "releaseUrl": "https://github.com/LectWolf/SidePocket/releases/tag/v0.1.1",
+    "version": "0.1.2-preview",
+    "tag": "preview",
+    "commit": "042e4b7",
+    "publishedAt": "2026-12-03T14:36:12Z",
+    "publishedTs": 1796308572,
+    "notes": "开发预览版构建 (042e4b7)",
+    "releaseUrl": "https://github.com/LectWolf/SidePocket/releases/tag/preview",
     "installer": {
-      "name": "SidePocket-Setup-0.1.1-x64.exe",
-      "size": 7872512,
-      "sha256": "7a70db642ff62eec5cf2e2417a09539c5dc813eebdb321abd41f78018844d911",
-      "url": "https://github.com/LectWolf/SidePocket/releases/download/v0.1.1/SidePocket-Setup-0.1.1-x64.exe",
+      "name": "SidePocket-Setup-0.1.2-preview-x64.exe",
+      "size": 8024576,
+      "sha256": "9eccc1efdca5da4037db164aaa51baecf9af8a023f8d80d1557b84c4bf854ec4",
+      "url": "https://github.com/LectWolf/SidePocket/releases/download/preview/SidePocket-Setup-0.1.2-preview-x64.exe",
       "mirrors": [
-        "https://ghfast.top/https://github.com/LectWolf/SidePocket/releases/download/v0.1.1/SidePocket-Setup-0.1.1-x64.exe",
-        "https://gh-proxy.com/https://github.com/LectWolf/SidePocket/releases/download/v0.1.1/SidePocket-Setup-0.1.1-x64.exe"
+        "https://ghfast.top/https://github.com/LectWolf/SidePocket/releases/download/preview/SidePocket-Setup-0.1.2-preview-x64.exe",
+        "https://gh-proxy.com/https://github.com/LectWolf/SidePocket/releases/download/preview/SidePocket-Setup-0.1.2-preview-x64.exe"
       ]
     },
     "portable": {
-      "name": "SidePocket-0.1.1-win-x64-portable.zip",
-      "size": 2142623,
-      "sha256": "d270088a17e132dd42a998ecb06dbbf4a31c7951aa129f1838aa794ee6354c33",
-      "url": "https://github.com/LectWolf/SidePocket/releases/download/v0.1.1/SidePocket-0.1.1-win-x64-portable.zip"
+      "name": "SidePocket-0.1.2-preview-win-x64-portable.zip",
+      "size": 2238056,
+      "sha256": "199d77a7694296ca470c338fc0077774d5241cf0cec38cdfdd7f89a1d5678cb5",
+      "url": "https://github.com/LectWolf/SidePocket/releases/download/preview/SidePocket-0.1.2-preview-win-x64-portable.zip"
     }
   }
 }
