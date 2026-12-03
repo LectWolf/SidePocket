@@ -1,13 +1,14 @@
 use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::{mpsc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
 pub struct DirWatcherManager {
     inner: Mutex<WatcherState>,
+    app_handle: Arc<OnceLock<AppHandle>>,
 }
 
 struct WatcherState {
@@ -16,8 +17,10 @@ struct WatcherState {
 }
 
 impl DirWatcherManager {
-    pub fn start(app: AppHandle) -> Self {
+    pub fn new() -> Self {
         let (tx, rx) = mpsc::channel::<()>();
+        let app_handle = Arc::new(OnceLock::<AppHandle>::new());
+        let app_ref = Arc::clone(&app_handle);
 
         let watcher = RecommendedWatcher::new(
             move |res: Result<notify::Event, notify::Error>| {
@@ -44,7 +47,9 @@ impl DirWatcherManager {
                 while let Ok(()) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                     deadline = Instant::now() + debounce;
                 }
-                let _ = app.emit("space:dir-changed", ());
+                if let Some(app) = app_ref.get() {
+                    let _ = app.emit("space:dir-changed", ());
+                }
             }
         });
 
@@ -53,7 +58,12 @@ impl DirWatcherManager {
                 watcher,
                 watched: HashSet::new(),
             }),
+            app_handle,
         }
+    }
+
+    pub fn attach_app(&self, app: AppHandle) {
+        let _ = self.app_handle.set(app);
     }
 
     pub fn sync_dirs(&self, dirs: Vec<PathBuf>) {

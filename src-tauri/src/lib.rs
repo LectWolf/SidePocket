@@ -29,8 +29,12 @@ pub fn run() {
         let _ = initial_state.storage.save_settings(&s, &w);
     }
     let initial_shortcut = initial_state.settings.global_shortcut.clone();
+    let initial_launch_on_startup = initial_state.settings.launch_on_startup;
 
     tauri::Builder::default()
+        .manage(ManagedAppState(Mutex::new(initial_state)))
+        .manage(Arc::new(IconCache::default_root()))
+        .manage(DirWatcherManager::new())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             windows::manager::open_drawer(app, false);
         }))
@@ -49,22 +53,31 @@ pub fn run() {
         ))
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
-            if initial_state.settings.launch_on_startup {
+            app.state::<DirWatcherManager>()
+                .attach_app(app.handle().clone());
+
+            let detected_autostart = if initial_launch_on_startup {
                 let _ = autostart::sync_autostart(app.handle(), true);
+                None
             } else {
-                initial_state.settings.launch_on_startup =
-                    autostart::is_autostart_enabled(app.handle());
-            }
+                Some(autostart::is_autostart_enabled(app.handle()))
+            };
 
-            if let Err(err) = hotkey::register_global_shortcut(app.handle(), &initial_shortcut) {
-                initial_state.shortcut_error = Some(err);
-            }
+            let shortcut_err = hotkey::register_global_shortcut(app.handle(), &initial_shortcut).err();
 
-            app.manage(ManagedAppState(Mutex::new(initial_state)));
-            app.manage(Arc::new(IconCache::default_root()));
-            app.manage(DirWatcherManager::start(app.handle().clone()));
+            {
+                let state = app.state::<ManagedAppState>();
+                let mut guard = state.0.lock().expect("app state lock poisoned");
+                if let Some(enabled) = detected_autostart {
+                    guard.settings.launch_on_startup = enabled;
+                }
+                if let Some(err) = shortcut_err {
+                    guard.shortcut_error = Some(err);
+                }
+            }
 
             windows::manager::init_windows(app.handle());
+            windows::manager::emit_state(app.handle());
             windows::visibility::start_visibility_watcher(app.handle().clone());
             Ok(())
         })

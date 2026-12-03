@@ -11,7 +11,7 @@ use std::thread;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
-use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
+use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
 use winreg::RegKey;
 
 const APP_VERSION: &str = "0.1.0";
@@ -409,7 +409,11 @@ async fn run_uninstall(app: AppHandle, remove_user_data: bool) -> Result<String,
 
 #[tauri::command]
 fn launch_installed_and_exit(app: AppHandle, exe_path: String) {
-    let _ = Command::new(&exe_path).spawn();
+    let mut cmd = Command::new(&exe_path);
+    if let Some(parent) = Path::new(&exe_path).parent() {
+        cmd.current_dir(parent);
+    }
+    let _ = cmd.spawn();
     app.exit(0);
 }
 
