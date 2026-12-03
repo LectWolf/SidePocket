@@ -7,9 +7,12 @@ import type {
   DirectoryListing,
   DockSide,
   IngestSummary,
+  InstalledPluginInfo,
+  PluginBundle,
   RecentEntry,
   RunningWindowInfo,
   SearchableFile,
+  SpaceTab,
   ThemeMode,
   VisibilityPolicy,
 } from '@/types/app'
@@ -122,6 +125,37 @@ export const ipc = {
     invoke<void>('restore_recent_items', { items }),
   listSearchableFiles: () => invoke<SearchableFile[]>('list_searchable_files'),
 
+  // Phase 4: 空间标签页与外部插件引擎
+  addSpace: (name: string) => invoke<SpaceTab>('add_space', { name }),
+  renameSpace: (spaceId: string, name: string) =>
+    invoke<void>('rename_space', { spaceId, name }),
+  deleteSpace: (spaceId: string) =>
+    invoke<[SpaceTab, number, CardInstance[]] | null>('delete_space', { spaceId }),
+  restoreSpace: (space: SpaceTab, index: number | undefined, cards: CardInstance[]) =>
+    invoke<void>('restore_space', { space, index, cards }),
+
+  listInstalledPlugins: () => invoke<InstalledPluginInfo[]>('list_installed_plugins'),
+  loadPluginBundle: (pluginId: string) =>
+    invoke<PluginBundle>('load_plugin_bundle', { pluginId }),
+  setPluginEnabled: (pluginId: string, enabled: boolean) =>
+    invoke<void>('set_plugin_enabled', { pluginId, enabled }),
+  importPluginDialog: () => invoke<InstalledPluginInfo | null>('import_plugin_dialog'),
+  uninstallPlugin: (pluginId: string) =>
+    invoke<void>('uninstall_plugin', { pluginId }),
+  openPluginsDir: () => invoke<void>('open_plugins_dir'),
+  pluginStorageGet: (pluginId: string, key: string) =>
+    invoke<unknown>('plugin_storage_get', { pluginId, key }),
+  pluginStorageSet: (pluginId: string, key: string, value: unknown) =>
+    invoke<void>('plugin_storage_set', { pluginId, key, value }),
+  pluginStorageDelete: (pluginId: string, key: string) =>
+    invoke<void>('plugin_storage_delete', { pluginId, key }),
+  pluginVaultWriteBase64: (pluginId: string, fileName: string, base64Data: string) =>
+    invoke<string>('plugin_vault_write_base64', { pluginId, fileName, base64Data }),
+  pluginVaultReadBase64: (pluginId: string, fileName: string) =>
+    invoke<string>('plugin_vault_read_base64', { pluginId, fileName }),
+  pluginVaultDelete: (pluginId: string, fileName: string) =>
+    invoke<void>('plugin_vault_delete', { pluginId, fileName }),
+
   onStateChanged: (handler: (snapshot: AppStateSnapshot) => void): Promise<UnlistenFn> =>
     listen<AppStateSnapshot>('app:state-changed', (event) => handler(event.payload)),
   onLauncherOpened: (handler: () => void): Promise<UnlistenFn> =>
@@ -130,4 +164,6 @@ export const ipc = {
     listen<void>('space:dir-changed', () => handler()),
   onRecentChanged: (handler: () => void): Promise<UnlistenFn> =>
     listen<void>('app:recent-changed', () => handler()),
+  onPluginsChanged: (handler: () => void): Promise<UnlistenFn> =>
+    listen<void>('plugins:changed', () => handler()),
 }

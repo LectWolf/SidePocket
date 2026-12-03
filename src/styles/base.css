@@ -65,6 +65,6 @@ textarea::placeholder {
   backdrop-filter: blur(20px) saturate(150%);
 }
 
-.sp-sort-move {
-  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+.sp-sort-active .sp-sort-move {
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
 }

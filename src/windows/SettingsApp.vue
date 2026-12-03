@@ -10,6 +10,7 @@ import {
   Download,
   Eye,
   FolderCog,
+  FolderOpen,
   Palette,
   Plus,
   Power,
@@ -19,6 +20,7 @@ import {
   Search,
   ShieldCheck,
   Sliders,
+  Trash2,
   Upload,
   X,
 } from 'lucide-vue-next'
@@ -41,6 +43,7 @@ import { useAppStore } from '@/stores/app'
 import type {
   BackupSummary,
   DockSide,
+  InstalledPluginInfo,
   RunningWindowInfo,
   ThemeMode,
   VisibilityPolicy,
@@ -61,6 +64,11 @@ const capturingWindow = ref(false)
 const backups = ref<BackupSummary[]>([])
 const backupBusy = ref(false)
 const restoreTarget = ref<BackupSummary | null>(null)
+const installedPlugins = ref<InstalledPluginInfo[]>([])
+const pluginsBusy = ref(false)
+const armedUninstallId = ref<string | null>(null)
+let armUninstallTimer: number | undefined
+let unlistenPlugins: (() => void) | null = null
 
 const navItems: { id: SectionId; label: string; icon: unknown }[] = [
   { id: 'general', label: '常规与启动', icon: Sliders },
@@ -338,18 +346,87 @@ async function handleOpenVaultDir() {
   }
 }
 
+async function refreshInstalledPlugins() {
+  try {
+    installedPlugins.value = await ipc.listInstalledPlugins()
+  } catch {
+    // ignore
+  }
+}
+
+async function handleTogglePlugin(pluginId: string, enabled: boolean) {
+  try {
+    await ipc.setPluginEnabled(pluginId, enabled)
+    await refreshInstalledPlugins()
+    toast.show(enabled ? '已启用插件' : '已停用插件')
+  } catch (err) {
+    toast.show(String(err), 'danger')
+  }
+}
+
+async function handleImportPlugin() {
+  pluginsBusy.value = true
+  try {
+    const info = await ipc.importPluginDialog()
+    if (info) {
+      await refreshInstalledPlugins()
+      toast.show(`已导入插件「${info.manifest.name}」v${info.manifest.version}`, 'success')
+    }
+  } catch (err) {
+    toast.show(String(err), 'danger')
+  } finally {
+    pluginsBusy.value = false
+  }
+}
+
+async function handleOpenPluginsDir() {
+  try {
+    await ipc.openPluginsDir()
+  } catch (err) {
+    toast.show(String(err), 'danger')
+  }
+}
+
+async function handleUninstallPlugin(plugin: InstalledPluginInfo) {
+  const id = plugin.manifest.id
+  if (armedUninstallId.value !== id) {
+    armedUninstallId.value = id
+    window.clearTimeout(armUninstallTimer)
+    armUninstallTimer = window.setTimeout(() => {
+      armedUninstallId.value = null
+    }, 3000)
+    return
+  }
+  window.clearTimeout(armUninstallTimer)
+  armedUninstallId.value = null
+  try {
+    await ipc.uninstallPlugin(id)
+    await refreshInstalledPlugins()
+    toast.show(`已卸载插件「${plugin.manifest.name}」`, 'danger')
+  } catch (err) {
+    toast.show(String(err), 'danger')
+  }
+}
+
 watch(activeSection, (sec) => {
   if (sec === 'storage') {
     void refreshBackups()
+  } else if (sec === 'plugins') {
+    void refreshInstalledPlugins()
   }
 })
 
 onMounted(async () => {
   await store.init()
-  await refreshBackups()
+  await Promise.all([refreshBackups(), refreshInstalledPlugins()])
+  unlistenPlugins = await ipc.onPluginsChanged(() => {
+    void refreshInstalledPlugins()
+  })
 })
 
 onBeforeUnmount(() => {
+  window.clearTimeout(armUninstallTimer)
+  unlistenPlugins?.()
   store.dispose()
 })
 </script>
@@ -815,25 +892,135 @@ onBeforeUnmount(() => {
           <!-- 插件管理 -->
           <template v-else-if="activeSection === 'plugins'">
             <div class="sp-glass-card space-y-3 rounded-[var(--sp-radius-card)] p-4">
-              <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
-                统一卡片插件引擎
+              <div class="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
+                    统一卡片插件引擎
+                  </div>
+                  <p class="mt-0.5 text-xs text-[var(--sp-text-secondary)]">
+                    外部 JS/CSS 插件运行于 Shadow DOM 沙箱与权限校验通道中，随系统主题自动切换
+                  </p>
+                </div>
+
+                <div class="flex shrink-0 items-center gap-2">
+                  <SpButton
+                    size="sm"
+                    variant="secondary"
+                    :disabled="pluginsBusy"
+                    @click="handleImportPlugin"
+                  >
+                    <Upload class="h-3.5 w-3.5" />
+                    <span>导入插件文件夹</span>
+                  </SpButton>
+                  <SpButton size="sm" variant="secondary" @click="handleOpenPluginsDir">
+                    <FolderOpen class="h-3.5 w-3.5" />
+                    <span>打开插件目录</span>
+                  </SpButton>
+                  <SpIconButton label="刷新插件列表" @click="refreshInstalledPlugins">
+                    <RefreshCw class="h-3.5 w-3.5" />
+                  </SpIconButton>
+                </div>
               </div>
-              <p class="text-xs leading-relaxed text-[var(--sp-text-secondary)]">
-                内置核心卡片与外部 plugins 目录插件共用同一套生命周期与主题感知 SDK。在侧栏点击「添加卡片」即可直接实例化任意已注册卡片；Phase 4 将开放导入外部 JS/CSS 插件及「倒计时」「语音备忘」示例插件。
-              </p>
+
               <div class="grid grid-cols-3 gap-2 pt-1">
                 <div class="rounded-[var(--sp-radius-control)] bg-[var(--sp-surface-subtle)] p-2.5">
                   <div class="text-xs font-medium text-[var(--sp-text-primary)]">core.pocket-group</div>
-                  <div class="mt-0.5 text-[11px] text-[var(--sp-text-muted)]">托管空间分组</div>
+                  <div class="mt-0.5 text-[11px] text-[var(--sp-text-muted)]">托管空间分组（内置）</div>
                 </div>
                 <div class="rounded-[var(--sp-radius-control)] bg-[var(--sp-surface-subtle)] p-2.5">
                   <div class="text-xs font-medium text-[var(--sp-text-primary)]">core.folder-mirror</div>
-                  <div class="mt-0.5 text-[11px] text-[var(--sp-text-muted)]">外部文件夹映射</div>
+                  <div class="mt-0.5 text-[11px] text-[var(--sp-text-muted)]">外部文件夹映射（内置）</div>
                 </div>
                 <div class="rounded-[var(--sp-radius-control)] bg-[var(--sp-surface-subtle)] p-2.5">
                   <div class="text-xs font-medium text-[var(--sp-text-primary)]">core.recent</div>
-                  <div class="mt-0.5 text-[11px] text-[var(--sp-text-muted)]">最近使用记录</div>
+                  <div class="mt-0.5 text-[11px] text-[var(--sp-text-muted)]">最近使用记录（内置）</div>
                 </div>
+              </div>
+            </div>
+
+            <div class="sp-glass-card space-y-2.5 rounded-[var(--sp-radius-card)] p-4">
+              <div class="flex items-center justify-between">
+                <span class="text-[13px] font-medium text-[var(--sp-text-primary)]">
+                  已安装外部插件（{{ installedPlugins.length }}）
+                </span>
+                <span class="text-[11px] text-[var(--sp-text-muted)]">
+                  启用后可在侧栏「添加卡片」中实例化
+                </span>
+              </div>
+
+              <div v-if="installedPlugins.length > 0" class="space-y-2">
+                <div
+                  v-for="plugin in installedPlugins"
+                  :key="plugin.manifest.id"
+                  class="flex items-start justify-between gap-3 rounded-[var(--sp-radius-control)] border border-[var(--sp-card-border)] bg-[var(--sp-surface-subtle)] p-3"
+                >
+                  <div class="min-w-0 flex-1 space-y-1">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <span class="text-xs font-semibold text-[var(--sp-text-primary)]">
+                        {{ plugin.manifest.name }}
+                      </span>
+                      <span class="rounded bg-[var(--sp-surface-elevated)] px-1.5 py-[1px] font-mono text-[10px] text-[var(--sp-text-secondary)]">
+                        v{{ plugin.manifest.version }}
+                      </span>
+                      <span
+                        v-if="plugin.isSample"
+                        class="rounded bg-[var(--sp-accent-soft)] px-1.5 py-[1px] text-[10px] font-medium text-[var(--sp-accent-text)]"
+                      >
+                        内置样例
+                      </span>
+                      <span
+                        v-if="plugin.error"
+                        class="rounded bg-[var(--sp-danger-soft)] px-1.5 py-[1px] text-[10px] font-medium text-[var(--sp-danger)]"
+                      >
+                        异常：{{ plugin.error }}
+                      </span>
+                    </div>
+
+                    <div class="font-mono text-[10.5px] text-[var(--sp-text-muted)]">
+                      {{ plugin.manifest.id }}
+                      <template v-if="plugin.manifest.author"> · {{ plugin.manifest.author }}</template>
+                    </div>
+
+                    <p v-if="plugin.manifest.description" class="text-[11.5px] text-[var(--sp-text-secondary)]">
+                      {{ plugin.manifest.description }}
+                    </p>
+
+                    <div v-if="plugin.manifest.permissions.length > 0" class="flex flex-wrap gap-1 pt-0.5">
+                      <span
+                        v-for="perm in plugin.manifest.permissions"
+                        :key="perm"
+                        class="rounded border border-[var(--sp-card-border)] px-1.5 py-[1px] font-mono text-[10px] text-[var(--sp-text-muted)]"
+                      >
+                        {{ perm }}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div class="flex shrink-0 items-center gap-2.5">
+                    <SpSwitch
+                      :model-value="plugin.enabled"
+                      :disabled="Boolean(plugin.error)"
+                      @update:model-value="handleTogglePlugin(plugin.manifest.id, $event)"
+                    />
+                    <SpButton
+                      size="sm"
+                      :variant="armedUninstallId === plugin.manifest.id ? 'danger' : 'ghost'"
+                      @click="handleUninstallPlugin(plugin)"
+                    >
+                      <Trash2 class="h-3.5 w-3.5" />
+                      <span>
+                        {{ armedUninstallId === plugin.manifest.id ? '确认卸载' : '卸载' }}
+                      </span>
+                    </SpButton>
+                  </div>
+                </div>
+              </div>
+
+              <div
+                v-else
+                class="rounded-[var(--sp-radius-control)] border border-dashed border-[var(--sp-card-border)] py-6 text-center text-xs text-[var(--sp-text-muted)]"
+              >
+                暂无外部插件，点击上方「导入插件文件夹」添加自定义卡片插件
               </div>
             </div>
           </template>

@@ -123,9 +123,36 @@ export interface AppStateSnapshot {
   launchOnStartup: boolean
   defaultCopyOnDrop: boolean
   vaultPath: string
+  disabledPlugins: string[]
   handleSuppressed: boolean
   workspace: WorkspaceData
   recovery: RecoveryReport
+}
+
+export interface PluginManifest {
+  id: string
+  name: string
+  version: string
+  author: string
+  description: string
+  icon: string
+  entry: string
+  style: string | null
+  permissions: string[]
+}
+
+export interface InstalledPluginInfo {
+  manifest: PluginManifest
+  enabled: boolean
+  dirPath: string
+  isSample: boolean
+  error: string | null
+}
+
+export interface PluginBundle {
+  manifest: PluginManifest
+  jsCode: string
+  cssCode: string
 }
 
 export interface ContextMenuItem {

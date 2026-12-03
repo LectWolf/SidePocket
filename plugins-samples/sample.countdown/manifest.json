@@ -1,0 +1,11 @@
+{
+  "id": "sample.countdown",
+  "name": "倒计时",
+  "version": "1.0.0",
+  "author": "SidePocket",
+  "description": "自定义日程与番茄专注倒计时，数据按卡片独立持久化存储",
+  "icon": "timer",
+  "entry": "index.js",
+  "style": "style.css",
+  "permissions": ["storage", "toast"]
+}

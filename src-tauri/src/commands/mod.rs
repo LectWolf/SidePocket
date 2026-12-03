@@ -8,11 +8,12 @@ use tauri_plugin_dialog::DialogExt;
 use crate::autostart;
 use crate::hotkey;
 use crate::icons::IconCache;
+use crate::plugins::{self, InstalledPluginInfo, PluginBundle};
 use crate::space::{ops, watcher::DirWatcherManager};
 use crate::state::{AppStateSnapshot, ManagedAppState};
 use crate::storage::models::{
     BackupSummary, CardInstance, DirectoryListing, DockSide, IngestSummary, RecentEntry,
-    RecoveryReport, RunningWindowInfo, SearchableFile, ThemeMode, VisibilityPolicy,
+    RecoveryReport, RunningWindowInfo, SearchableFile, SpaceTab, ThemeMode, VisibilityPolicy,
 };
 use crate::windows::{manager, win32};
 
@@ -779,4 +780,321 @@ pub fn list_searchable_files(app: AppHandle) -> Vec<SearchableFile> {
         (guard.settings.vault_path.clone(), guard.workspace.clone())
     };
     ops::collect_searchable_files(&vault_path, &workspace)
+}
+
+// ============================================================================
+// 空间标签页管理（新建 / 重命名 / 删除与撤回）
+// ============================================================================
+
+#[tauri::command]
+pub fn add_space(app: AppHandle, name: String) -> Result<SpaceTab, String> {
+    let trimmed = name.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("空间名称不能为空".to_string());
+    }
+    let space = SpaceTab {
+        id: format!("space-{}", now_ms()),
+        name: trimmed,
+    };
+    {
+        let state = app.state::<ManagedAppState>();
+        let mut guard = state.0.lock().expect("app state lock poisoned");
+        guard.workspace.spaces.push(space.clone());
+        guard.workspace.active_space_id = space.id.clone();
+        let s = guard.settings.clone();
+        let w = guard.workspace.clone();
+        guard.storage.save_workspace(&s, &w)?;
+    }
+    manager::emit_state(&app);
+    Ok(space)
+}
+
+#[tauri::command]
+pub fn rename_space(app: AppHandle, space_id: String, name: String) -> Result<(), String> {
+    let trimmed = name.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("空间名称不能为空".to_string());
+    }
+    {
+        let state = app.state::<ManagedAppState>();
+        let mut guard = state.0.lock().expect("app state lock poisoned");
+        if let Some(space) = guard.workspace.spaces.iter_mut().find(|s| s.id == space_id) {
+            space.name = trimmed;
+            let s = guard.settings.clone();
+            let w = guard.workspace.clone();
+            guard.storage.save_workspace(&s, &w)?;
+        }
+    }
+    manager::emit_state(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn delete_space(
+    app: AppHandle,
+    space_id: String,
+) -> Result<Option<(SpaceTab, usize, Vec<CardInstance>)>, String> {
+    let removed = {
+        let state = app.state::<ManagedAppState>();
+        let mut guard = state.0.lock().expect("app state lock poisoned");
+        if guard.workspace.spaces.len() <= 1 {
+            return Err("至少保留一个空间标签页".to_string());
+        }
+        if let Some(idx) = guard.workspace.spaces.iter().position(|s| s.id == space_id) {
+            let space = guard.workspace.spaces.remove(idx);
+            let mut removed_cards = Vec::new();
+            let mut remaining_cards = Vec::new();
+            for card in guard.workspace.cards.drain(..) {
+                if card.space_id == space_id {
+                    removed_cards.push(card);
+                } else {
+                    remaining_cards.push(card);
+                }
+            }
+            guard.workspace.cards = remaining_cards;
+            if guard.workspace.active_space_id == space_id {
+                guard.workspace.active_space_id = guard
+                    .workspace
+                    .spaces
+                    .first()
+                    .map(|s| s.id.clone())
+                    .unwrap_or_default();
+            }
+            let s = guard.settings.clone();
+            let w = guard.workspace.clone();
+            guard.storage.save_workspace(&s, &w)?;
+            Some((space, idx, removed_cards))
+        } else {
+            None
+        }
+    };
+    if removed.is_some() {
+        manager::emit_state(&app);
+    }
+    Ok(removed)
+}
+
+#[tauri::command]
+pub fn restore_space(
+    app: AppHandle,
+    space: SpaceTab,
+    index: Option<usize>,
+    cards: Vec<CardInstance>,
+) -> Result<(), String> {
+    {
+        let state = app.state::<ManagedAppState>();
+        let mut guard = state.0.lock().expect("app state lock poisoned");
+        if !guard.workspace.spaces.iter().any(|s| s.id == space.id) {
+            let insert_idx = index
+                .unwrap_or(guard.workspace.spaces.len())
+                .min(guard.workspace.spaces.len());
+            guard.workspace.spaces.insert(insert_idx, space.clone());
+        }
+        for c in cards {
+            if !guard.workspace.cards.iter().any(|existing| existing.id == c.id) {
+                guard.workspace.cards.push(c);
+            }
+        }
+        guard.workspace.active_space_id = space.id;
+        let s = guard.settings.clone();
+        let w = guard.workspace.clone();
+        guard.storage.save_workspace(&s, &w)?;
+    }
+    manager::emit_state(&app);
+    Ok(())
+}
+
+// ============================================================================
+// Phase 4: 统一外部插件引擎与权限校验 SDK 接口
+// ============================================================================
+
+#[tauri::command]
+pub fn list_installed_plugins(app: AppHandle) -> Vec<InstalledPluginInfo> {
+    let state = app.state::<ManagedAppState>();
+    let guard = state.0.lock().expect("app state lock poisoned");
+    plugins::list_installed_plugins(&guard.storage.plugins_dir(), &guard.settings.disabled_plugins)
+}
+
+#[tauri::command]
+pub fn load_plugin_bundle(app: AppHandle, plugin_id: String) -> Result<PluginBundle, String> {
+    let (plugins_dir, disabled) = {
+        let state = app.state::<ManagedAppState>();
+        let guard = state.0.lock().expect("app state lock poisoned");
+        (
+            guard.storage.plugins_dir(),
+            guard.settings.disabled_plugins.clone(),
+        )
+    };
+    plugins::load_plugin_bundle(&plugins_dir, &disabled, &plugin_id)
+}
+
+#[tauri::command]
+pub fn set_plugin_enabled(
+    app: AppHandle,
+    plugin_id: String,
+    enabled: bool,
+) -> Result<(), String> {
+    plugins::validate_plugin_id(&plugin_id)?;
+    {
+        let state = app.state::<ManagedAppState>();
+        let mut guard = state.0.lock().expect("app state lock poisoned");
+        if enabled {
+            guard
+                .settings
+                .disabled_plugins
+                .retain(|id| id != &plugin_id);
+        } else if !guard
+            .settings
+            .disabled_plugins
+            .iter()
+            .any(|id| id == &plugin_id)
+        {
+            guard.settings.disabled_plugins.push(plugin_id);
+        }
+        let s = guard.settings.clone();
+        let w = guard.workspace.clone();
+        guard.storage.save_settings(&s, &w)?;
+    }
+    manager::emit_state(&app);
+    let _ = app.emit("plugins:changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub fn import_plugin_dialog(app: AppHandle) -> Result<Option<InstalledPluginInfo>, String> {
+    let picked = app.dialog().file().blocking_pick_folder();
+    let Some(folder) = picked else {
+        return Ok(None);
+    };
+    let src_path = folder
+        .into_path()
+        .map_err(|e| format!("无法解析目录路径: {e}"))?;
+
+    let (plugins_dir, disabled) = {
+        let state = app.state::<ManagedAppState>();
+        let guard = state.0.lock().expect("app state lock poisoned");
+        (
+            guard.storage.plugins_dir(),
+            guard.settings.disabled_plugins.clone(),
+        )
+    };
+    let info = plugins::import_plugin_from_dir(&plugins_dir, &src_path, &disabled)?;
+    let _ = app.emit("plugins:changed", ());
+    Ok(Some(info))
+}
+
+#[tauri::command]
+pub fn uninstall_plugin(app: AppHandle, plugin_id: String) -> Result<(), String> {
+    {
+        let state = app.state::<ManagedAppState>();
+        let mut guard = state.0.lock().expect("app state lock poisoned");
+        plugins::uninstall_plugin(&guard.storage.plugins_dir(), &plugin_id)?;
+        guard
+            .settings
+            .disabled_plugins
+            .retain(|id| id != &plugin_id);
+        let s = guard.settings.clone();
+        let w = guard.workspace.clone();
+        guard.storage.save_settings(&s, &w)?;
+    }
+    manager::emit_state(&app);
+    let _ = app.emit("plugins:changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub fn open_plugins_dir(app: AppHandle) -> Result<(), String> {
+    let dir = {
+        let state = app.state::<ManagedAppState>();
+        let guard = state.0.lock().expect("app state lock poisoned");
+        guard.storage.plugins_dir()
+    };
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    ops::open_path(&dir, false)
+}
+
+#[tauri::command]
+pub fn plugin_storage_get(
+    app: AppHandle,
+    plugin_id: String,
+    key: String,
+) -> Result<Option<serde_json::Value>, String> {
+    let state = app.state::<ManagedAppState>();
+    let guard = state.0.lock().expect("app state lock poisoned");
+    plugins::plugin_storage_get(&guard.storage, &plugin_id, &key)
+}
+
+#[tauri::command]
+pub fn plugin_storage_set(
+    app: AppHandle,
+    plugin_id: String,
+    key: String,
+    value: serde_json::Value,
+) -> Result<(), String> {
+    let state = app.state::<ManagedAppState>();
+    let guard = state.0.lock().expect("app state lock poisoned");
+    plugins::plugin_storage_set(&guard.storage, &plugin_id, &key, value)
+}
+
+#[tauri::command]
+pub fn plugin_storage_delete(
+    app: AppHandle,
+    plugin_id: String,
+    key: String,
+) -> Result<(), String> {
+    let state = app.state::<ManagedAppState>();
+    let guard = state.0.lock().expect("app state lock poisoned");
+    plugins::plugin_storage_delete(&guard.storage, &plugin_id, &key)
+}
+
+#[tauri::command]
+pub fn plugin_vault_write_base64(
+    app: AppHandle,
+    plugin_id: String,
+    file_name: String,
+    base64_data: String,
+) -> Result<String, String> {
+    let (plugins_dir, vault_path) = {
+        let state = app.state::<ManagedAppState>();
+        let guard = state.0.lock().expect("app state lock poisoned");
+        (
+            guard.storage.plugins_dir(),
+            guard.settings.vault_path.clone(),
+        )
+    };
+    plugins::plugin_vault_write_base64(&plugins_dir, &vault_path, &plugin_id, &file_name, &base64_data)
+}
+
+#[tauri::command]
+pub fn plugin_vault_read_base64(
+    app: AppHandle,
+    plugin_id: String,
+    file_name: String,
+) -> Result<String, String> {
+    let (plugins_dir, vault_path) = {
+        let state = app.state::<ManagedAppState>();
+        let guard = state.0.lock().expect("app state lock poisoned");
+        (
+            guard.storage.plugins_dir(),
+            guard.settings.vault_path.clone(),
+        )
+    };
+    plugins::plugin_vault_read_base64(&plugins_dir, &vault_path, &plugin_id, &file_name)
+}
+
+#[tauri::command]
+pub fn plugin_vault_delete(
+    app: AppHandle,
+    plugin_id: String,
+    file_name: String,
+) -> Result<(), String> {
+    let (plugins_dir, vault_path) = {
+        let state = app.state::<ManagedAppState>();
+        let guard = state.0.lock().expect("app state lock poisoned");
+        (
+            guard.storage.plugins_dir(),
+            guard.settings.vault_path.clone(),
+        )
+    };
+    plugins::plugin_vault_delete(&plugins_dir, &vault_path, &plugin_id, &file_name)
 }

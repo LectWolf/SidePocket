@@ -78,6 +78,14 @@ impl StorageEngine {
         self.base_dir.join("corrupted")
     }
 
+    pub fn plugins_dir(&self) -> PathBuf {
+        self.base_dir.join("plugins")
+    }
+
+    pub fn plugin_data_dir(&self) -> PathBuf {
+        self.base_dir.join("plugin_data")
+    }
+
     fn settings_path(&self) -> PathBuf {
         self.meta_dir().join("settings.json")
     }
@@ -166,6 +174,8 @@ impl StorageEngine {
         fs::create_dir_all(self.meta_dir()).map_err(|e| e.to_string())?;
         fs::create_dir_all(self.backups_dir()).map_err(|e| e.to_string())?;
         fs::create_dir_all(self.corrupted_dir()).map_err(|e| e.to_string())?;
+        fs::create_dir_all(self.plugins_dir()).map_err(|e| e.to_string())?;
+        fs::create_dir_all(self.plugin_data_dir()).map_err(|e| e.to_string())?;
         Ok(())
     }
 

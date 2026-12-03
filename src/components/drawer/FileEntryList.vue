@@ -317,6 +317,7 @@ onBeforeUnmount(() => {
     :name="draggingPath ? 'sp-sort' : ''"
     tag="div"
     class="grid grid-cols-4 gap-1.5"
+    :class="{ 'sp-sort-active': Boolean(draggingPath) }"
   >
     <button
       v-for="entry in displayEntries"
@@ -363,6 +364,7 @@ onBeforeUnmount(() => {
     :name="draggingPath ? 'sp-sort' : ''"
     tag="div"
     class="space-y-1"
+    :class="{ 'sp-sort-active': Boolean(draggingPath) }"
   >
     <button
       v-for="entry in displayEntries"

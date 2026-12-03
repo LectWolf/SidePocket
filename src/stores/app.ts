@@ -5,6 +5,7 @@ import type {
   AppStateSnapshot,
   CardInstance,
   DockSide,
+  SpaceTab,
   ThemeMode,
   VisibilityPolicy,
 } from '@/types/app'
@@ -28,6 +29,7 @@ const DEFAULT_SNAPSHOT: AppStateSnapshot = {
   launchOnStartup: false,
   defaultCopyOnDrop: false,
   vaultPath: '',
+  disabledPlugins: [],
   handleSuppressed: false,
   workspace: {
     schemaVersion: 1,
@@ -97,6 +99,11 @@ export const useAppStore = defineStore('app', () => {
   const exitApp = () => ipc.exitApp()
 
   const setActiveSpace = (spaceId: string) => ipc.setActiveSpace(spaceId)
+  const addSpace = (name: string) => ipc.addSpace(name)
+  const renameSpace = (spaceId: string, name: string) => ipc.renameSpace(spaceId, name)
+  const deleteSpace = (spaceId: string) => ipc.deleteSpace(spaceId)
+  const restoreSpace = (space: SpaceTab, index: number | undefined, cards: CardInstance[]) =>
+    ipc.restoreSpace(space, index, cards)
   const addCard = (
     spaceId: string,
     pluginId: string,
@@ -150,6 +157,10 @@ export const useAppStore = defineStore('app', () => {
     openSettings,
     exitApp,
     setActiveSpace,
+    addSpace,
+    renameSpace,
+    deleteSpace,
+    restoreSpace,
     addCard,
     updateCard,
     reorderCards,

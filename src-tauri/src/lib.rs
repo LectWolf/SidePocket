@@ -2,6 +2,7 @@ mod autostart;
 mod commands;
 mod hotkey;
 mod icons;
+mod plugins;
 mod space;
 mod state;
 mod storage;
@@ -18,6 +19,15 @@ use tauri_plugin_global_shortcut::ShortcutState;
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let mut initial_state = AppRuntimeState::load_initial();
+    if plugins::seed_sample_plugins_if_needed(
+        &initial_state.storage.plugins_dir(),
+        initial_state.settings.sample_plugins_seeded,
+    ) {
+        initial_state.settings.sample_plugins_seeded = true;
+        let s = initial_state.settings.clone();
+        let w = initial_state.workspace.clone();
+        let _ = initial_state.storage.save_settings(&s, &w);
+    }
     let initial_shortcut = initial_state.settings.global_shortcut.clone();
 
     tauri::Builder::default()
@@ -113,6 +123,22 @@ pub fn run() {
             commands::clear_recent_items,
             commands::restore_recent_items,
             commands::list_searchable_files,
+            commands::add_space,
+            commands::rename_space,
+            commands::delete_space,
+            commands::restore_space,
+            commands::list_installed_plugins,
+            commands::load_plugin_bundle,
+            commands::set_plugin_enabled,
+            commands::import_plugin_dialog,
+            commands::uninstall_plugin,
+            commands::open_plugins_dir,
+            commands::plugin_storage_get,
+            commands::plugin_storage_set,
+            commands::plugin_storage_delete,
+            commands::plugin_vault_write_base64,
+            commands::plugin_vault_read_base64,
+            commands::plugin_vault_delete,
         ])
         .run(tauri::generate_context!())
         .expect("error while running SidePocket");

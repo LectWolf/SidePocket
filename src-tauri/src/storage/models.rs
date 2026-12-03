@@ -70,6 +70,10 @@ pub struct SettingsData {
     #[serde(default)]
     pub default_copy_on_drop: bool,
     pub vault_path: String,
+    #[serde(default)]
+    pub disabled_plugins: Vec<String>,
+    #[serde(default)]
+    pub sample_plugins_seeded: bool,
 }
 
 impl Default for SettingsData {
@@ -95,6 +99,8 @@ impl Default for SettingsData {
             launch_on_startup: false,
             default_copy_on_drop: false,
             vault_path,
+            disabled_plugins: Vec::new(),
+            sample_plugins_seeded: false,
         }
     }
 }

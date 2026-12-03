@@ -1,0 +1,167 @@
+<script setup lang="ts">
+import { AlertTriangle, Ban, RefreshCw } from 'lucide-vue-next'
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import SpButton from '@/components/ui/SpButton.vue'
+import { useToast } from '@/composables/useToast'
+import { createCardSdk, importPluginModule, type PluginModule } from '@/plugins/sdk'
+import { ipc } from '@/services/ipc'
+import type { CardInstance, EffectiveTheme } from '@/types/app'
+
+const props = defineProps<{
+  card: CardInstance
+  theme: EffectiveTheme
+  disabled?: boolean
+}>()
+
+const toast = useToast()
+const hostEl = ref<HTMLElement | null>(null)
+const errorMessage = ref<string | null>(null)
+const loading = ref(true)
+
+let shadowRoot: ShadowRoot | null = null
+let activeMod: PluginModule | null = null
+let themeListeners = new Set<(t: EffectiveTheme) => void>()
+
+async function cleanupActiveModule() {
+  themeListeners.clear()
+  if (activeMod?.unmount) {
+    try {
+      await activeMod.unmount()
+    } catch {
+      // ignore unmount error from external code
+    }
+  }
+  activeMod = null
+  if (shadowRoot) {
+    shadowRoot.innerHTML = ''
+  }
+}
+
+async function mountPlugin() {
+  await cleanupActiveModule()
+  errorMessage.value = null
+
+  if (props.disabled) {
+    loading.value = false
+    return
+  }
+  const host = hostEl.value
+  if (!host) return
+
+  loading.value = true
+  try {
+    const bundle = await ipc.loadPluginBundle(props.card.pluginId)
+    const mod = await importPluginModule(bundle.jsCode)
+
+    if (!shadowRoot) {
+      shadowRoot = host.attachShadow({ mode: 'open' })
+    }
+    shadowRoot.innerHTML = ''
+
+    const styleEl = document.createElement('style')
+    styleEl.textContent = `
+      *, *::before, *::after { box-sizing: border-box; }
+      :host { display: block; }
+      ${bundle.cssCode}
+    `
+    const mountContainer = document.createElement('div')
+    mountContainer.setAttribute('data-theme', props.theme)
+
+    shadowRoot.appendChild(styleEl)
+    shadowRoot.appendChild(mountContainer)
+
+    const sdk = createCardSdk({
+      cardId: props.card.id,
+      pluginId: props.card.pluginId,
+      permissions: bundle.manifest.permissions,
+      getTheme: () => props.theme,
+      subscribeTheme: (cb) => {
+        themeListeners.add(cb)
+        return () => themeListeners.delete(cb)
+      },
+      showToast: (msg, tone) => toast.show(msg, tone),
+    })
+
+    activeMod = mod
+    await mod.mount(mountContainer, sdk)
+  } catch (err) {
+    await cleanupActiveModule()
+    errorMessage.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    loading.value = false
+  }
+}
+
+watch(
+  () => props.theme,
+  (nextTheme) => {
+    const mountRoot = shadowRoot?.querySelector('div[data-theme]')
+    if (mountRoot) {
+      mountRoot.setAttribute('data-theme', nextTheme)
+    }
+    for (const cb of themeListeners) {
+      try {
+        cb(nextTheme)
+      } catch {
+        // ignore listener failure
+      }
+    }
+  },
+)
+
+watch(
+  () => [props.card.pluginId, props.disabled],
+  () => {
+    void mountPlugin()
+  },
+)
+
+onMounted(() => {
+  void mountPlugin()
+})
+
+onBeforeUnmount(() => {
+  void cleanupActiveModule()
+})
+</script>
+
+<template>
+  <!-- 禁用态提示 -->
+  <div
+    v-if="disabled"
+    class="flex items-center gap-2 rounded-[var(--sp-radius-control)] bg-[var(--sp-surface-subtle)] px-2.5 py-2.5 text-xs text-[var(--sp-text-muted)]"
+  >
+    <Ban class="h-3.5 w-3.5 shrink-0" />
+    <span>插件「{{ card.pluginId }}」已停用，可在设置 → 插件管理中启用</span>
+  </div>
+
+  <!-- 错误边界降级卡片 -->
+  <div
+    v-else-if="errorMessage"
+    class="space-y-2 rounded-[var(--sp-radius-control)] border border-[var(--sp-danger)]/30 bg-[var(--sp-danger-soft)] p-2.5 text-xs"
+  >
+    <div class="flex items-start gap-1.5 text-[var(--sp-danger)]">
+      <AlertTriangle class="mt-0.5 h-3.5 w-3.5 shrink-0" />
+      <span class="min-w-0 flex-1 [overflow-wrap:anywhere] leading-relaxed">
+        插件运行异常：{{ errorMessage }}
+      </span>
+    </div>
+    <div class="flex justify-end">
+      <SpButton size="sm" variant="secondary" @click="mountPlugin">
+        <RefreshCw class="h-3 w-3" />
+        <span>重新加载</span>
+      </SpButton>
+    </div>
+  </div>
+
+  <!-- Shadow DOM 隔离挂载容器 -->
+  <div v-show="!disabled && !errorMessage" class="relative min-h-[36px]">
+    <div
+      v-if="loading"
+      class="py-2 text-center text-[11px] text-[var(--sp-text-muted)]"
+    >
+      正在加载插件...
+    </div>
+    <div ref="hostEl" class="w-full" />
+  </div>
+</template>

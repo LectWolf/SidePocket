@@ -30,6 +30,7 @@ import {
   XCircle,
 } from 'lucide-vue-next'
 import SidePocketMark from '@/components/common/SidePocketMark.vue'
+import ExternalPluginCard from '@/components/drawer/ExternalPluginCard.vue'
 import FileEntryList from '@/components/drawer/FileEntryList.vue'
 import SpButton from '@/components/ui/SpButton.vue'
 import SpContextMenu from '@/components/ui/SpContextMenu.vue'
@@ -49,6 +50,7 @@ import type {
   DirectoryListing,
   FileEntry,
   IngestSummary,
+  InstalledPluginInfo,
   RecentEntry,
 } from '@/types/app'
 import { matchPinyin } from '@/utils/search'
@@ -116,10 +118,10 @@ const conflictDialog = ref<{
   conflicts: [],
 })
 
-// 重命名与新建子文件夹弹窗
+// 重命名、新建子文件夹与新建空间弹窗
 const renameDialog = ref<{
   visible: boolean
-  mode: 'card' | 'file'
+  mode: 'card' | 'file' | 'space'
   targetIdOrPath: string
   title: string
 }>({
@@ -137,6 +139,28 @@ const newFolderDialog = ref<{
   visible: false,
   cardId: '',
   name: '',
+})
+
+const newSpaceDialog = ref<{
+  visible: boolean
+  name: string
+}>({
+  visible: false,
+  name: '',
+})
+
+const installedPlugins = ref<InstalledPluginInfo[]>([])
+
+const spaceMenu = ref<{
+  visible: boolean
+  x: number
+  y: number
+  spaceId: string | null
+}>({
+  visible: false,
+  x: 0,
+  y: 0,
+  spaceId: null,
 })
 
 const cardMenu = ref<{
@@ -232,8 +256,10 @@ watch(
     () => cardMenu.value.visible,
     () => fileMenu.value.visible,
     () => recentMenu.value.visible,
+    () => spaceMenu.value.visible,
     () => renameDialog.value.visible,
     () => newFolderDialog.value.visible,
+    () => newSpaceDialog.value.visible,
     () => conflictDialog.value.visible,
     () => store.state.recovery.hasIssues,
     () => draggingCardId.value !== null,
@@ -243,48 +269,53 @@ watch(
   },
 )
 
-const addablePlugins: AddablePlugin[] = [
-  {
-    pluginId: 'core.pocket-group',
-    name: '托管空间分组',
-    desc: '可自由拖入软件、文件与文件夹的本地托管卡片',
-    defaultTitle: '新收纳分组',
-    icon: FolderPlus,
-    available: true,
-  },
-  {
-    pluginId: 'core.folder-mirror',
-    name: '外部文件夹映射',
-    desc: '选择本机下载、桌面或项目目录，实时同步更新',
-    defaultTitle: '目录映射',
-    icon: Folder,
-    available: true,
-  },
-  {
-    pluginId: 'core.recent',
-    name: '最近使用',
-    desc: '自动汇总近期频繁打开的应用与文档',
-    defaultTitle: '最近使用',
-    icon: Clock,
-    available: true,
-  },
-  {
-    pluginId: 'sample.countdown',
-    name: '倒计时插件',
-    desc: 'Phase 4 开放外部插件目录后可用',
-    defaultTitle: '倒计时',
-    icon: Timer,
-    available: false,
-  },
-  {
-    pluginId: 'sample.voice-memo',
-    name: '语音备忘插件',
-    desc: 'Phase 4 开放外部插件目录后可用',
-    defaultTitle: '语音备忘',
-    icon: Mic,
-    available: false,
-  },
-]
+function resolvePluginIcon(iconKey: string) {
+  if (iconKey === 'timer') return Timer
+  if (iconKey === 'mic') return Mic
+  return Puzzle
+}
+
+const addablePlugins = computed<AddablePlugin[]>(() => {
+  const core: AddablePlugin[] = [
+    {
+      pluginId: 'core.pocket-group',
+      name: '托管空间分组',
+      desc: '可自由拖入软件、文件与文件夹的本地托管卡片',
+      defaultTitle: '新收纳分组',
+      icon: FolderPlus,
+      available: true,
+    },
+    {
+      pluginId: 'core.folder-mirror',
+      name: '外部文件夹映射',
+      desc: '选择本机下载、桌面或项目目录，实时同步更新',
+      defaultTitle: '目录映射',
+      icon: Folder,
+      available: true,
+    },
+    {
+      pluginId: 'core.recent',
+      name: '最近使用',
+      desc: '自动汇总近期频繁打开的应用与文档',
+      defaultTitle: '最近使用',
+      icon: Clock,
+      available: true,
+    },
+  ]
+
+  const externals: AddablePlugin[] = installedPlugins.value
+    .filter((p) => p.enabled && !p.error)
+    .map((p) => ({
+      pluginId: p.manifest.id,
+      name: p.manifest.name,
+      desc: p.manifest.description || `外部插件 v${p.manifest.version}`,
+      defaultTitle: p.manifest.name,
+      icon: resolvePluginIcon(p.manifest.icon),
+      available: true,
+    }))
+
+  return [...core, ...externals]
+})
 
 const pluginBadgeMap: Record<string, string> = {
   'core.pocket-group': '托管空间',
@@ -404,6 +435,14 @@ async function refreshRecent() {
   void ensureIcons(recentItems.value.slice(0, 12).map((i) => i.path))
 }
 
+async function refreshInstalledPlugins() {
+  try {
+    installedPlugins.value = await ipc.listInstalledPlugins()
+  } catch {
+    // ignore
+  }
+}
+
 async function refreshAllVisibleCards() {
   const cards = activeSpaceCards.value
   await Promise.all([
@@ -443,11 +482,18 @@ watch(
   },
 )
 
+watch(activeSpaceId, () => {
+  previewOrderIds.value = null
+  draggingCardId.value = null
+  cardGhost.value = null
+})
+
 // 卡片右键菜单（类型展示 + 视图切换 + 重命名/目录操作 + 原地二次确认移除）
 const cardMenuItems = computed<ContextMenuItem[]>(() => {
   const card = activeSpaceCards.value.find((c) => c.id === cardMenu.value.cardId)
   if (!card) return []
-  const typeLabel = pluginBadgeMap[card.pluginId] ?? card.pluginId
+  const extPlugin = installedPlugins.value.find((p) => p.manifest.id === card.pluginId)
+  const typeLabel = pluginBadgeMap[card.pluginId] ?? extPlugin?.manifest.name ?? card.pluginId
   const items: ContextMenuItem[] = [
     { id: 'type-meta', label: `类型：${typeLabel}`, header: true },
   ]
@@ -467,6 +513,13 @@ const cardMenuItems = computed<ContextMenuItem[]>(() => {
       items.push({ id: 'reset-order', label: '恢复默认文件排序', icon: RotateCcw })
     }
   } else {
+    if (card.pluginId === 'core.recent') {
+      items.push({
+        id: 'toggle-view',
+        label: card.viewMode === 'grid' ? '切换为列表视图' : '切换为网格视图',
+        icon: card.viewMode === 'grid' ? List : LayoutGrid,
+      })
+    }
     items.push({ id: 'rename', label: '重命名卡片', icon: Pencil })
     if (card.pluginId === 'core.recent') {
       items.push({
@@ -543,6 +596,69 @@ function openRecentContextMenu(item: RecentEntry, e: MouseEvent) {
   e.preventDefault()
   hideRecentTooltip()
   recentMenu.value = { visible: true, x: e.clientX, y: e.clientY, item }
+}
+
+const spaceMenuItems = computed<ContextMenuItem[]>(() => [
+  { id: 'rename-space', label: '重命名空间', icon: Pencil },
+  {
+    id: 'delete-space',
+    label: '删除空间',
+    confirmLabel: '再次点击确认删除',
+    icon: Trash2,
+    danger: true,
+    disabled: store.state.workspace.spaces.length <= 1,
+  },
+])
+
+function openSpaceContextMenu(spaceId: string, e: MouseEvent) {
+  e.preventDefault()
+  spaceMenu.value = { visible: true, x: e.clientX, y: e.clientY, spaceId }
+}
+
+async function onSpaceMenuSelect(actionId: string) {
+  const spaceId = spaceMenu.value.spaceId
+  const space = store.state.workspace.spaces.find((s) => s.id === spaceId)
+  if (!space || !spaceId) return
+  if (actionId === 'rename-space') {
+    renameDialog.value = {
+      visible: true,
+      mode: 'space',
+      targetIdOrPath: space.id,
+      title: space.name,
+    }
+  } else if (actionId === 'delete-space') {
+    try {
+      const removed = await store.deleteSpace(space.id)
+      if (removed) {
+        const [removedSpace, idx, removedCards] = removed
+        toast.show(`已删除空间「${removedSpace.name}」`, 'danger', 5000, {
+          label: '撤回',
+          onClick: async () => {
+            await store.restoreSpace(removedSpace, idx, removedCards)
+            toast.show(`已恢复空间「${removedSpace.name}」`, 'success')
+          },
+        })
+      }
+    } catch (err) {
+      toast.show(String(err), 'danger')
+    }
+  }
+}
+
+async function submitNewSpace() {
+  const name = newSpaceDialog.value.name.trim()
+  if (!name) {
+    toast.show('空间名称不能为空', 'warning')
+    return
+  }
+  try {
+    await store.addSpace(name)
+    newSpaceDialog.value.visible = false
+    newSpaceDialog.value.name = ''
+    toast.show(`已新建空间「${name}」`, 'success')
+  } catch (err) {
+    toast.show(String(err), 'danger')
+  }
 }
 
 async function onCardMenuSelect(actionId: string) {
@@ -784,6 +900,9 @@ async function submitRename() {
     if (renameDialog.value.mode === 'card') {
       await store.updateCard(renameDialog.value.targetIdOrPath, { title: trimmed })
       toast.show('卡片已重命名')
+    } else if (renameDialog.value.mode === 'space') {
+      await store.renameSpace(renameDialog.value.targetIdOrPath, trimmed)
+      toast.show('空间已重命名')
     } else {
       await ipc.renameFileEntry(renameDialog.value.targetIdOrPath, trimmed)
       toast.show('文件已重命名')
@@ -997,6 +1116,10 @@ function handleKeydown(e: KeyboardEvent) {
       conflictDialog.value.visible = false
       return
     }
+    if (newSpaceDialog.value.visible) {
+      newSpaceDialog.value.visible = false
+      return
+    }
     if (newFolderDialog.value.visible) {
       newFolderDialog.value.visible = false
       return
@@ -1005,7 +1128,12 @@ function handleKeydown(e: KeyboardEvent) {
       renameDialog.value.visible = false
       return
     }
-    if (!store.state.drawerPinned && !cardMenu.value.visible && !fileMenu.value.visible) {
+    if (
+      !store.state.drawerPinned &&
+      !cardMenu.value.visible &&
+      !fileMenu.value.visible &&
+      !spaceMenu.value.visible
+    ) {
       void store.closeDrawer()
     }
   }
@@ -1039,17 +1167,21 @@ async function handleDismissRecovery() {
 
 let unlistenDir: (() => void) | null = null
 let unlistenRecent: (() => void) | null = null
+let unlistenPlugins: (() => void) | null = null
 let unlistenDrop: (() => void) | null = null
 
 onMounted(async () => {
   await store.init()
-  await refreshAllVisibleCards()
+  await Promise.all([refreshAllVisibleCards(), refreshInstalledPlugins()])
 
   unlistenDir = await ipc.onDirChanged(() => {
     void refreshAllVisibleCards()
   })
   unlistenRecent = await ipc.onRecentChanged(() => {
     void refreshRecent()
+  })
+  unlistenPlugins = await ipc.onPluginsChanged(() => {
+    void refreshInstalledPlugins()
   })
   unlistenDrop = await getCurrentWebview().onDragDropEvent(async (event) => {
     const payload = event.payload
@@ -1102,6 +1234,7 @@ onBeforeUnmount(() => {
   window.clearTimeout(recentTooltipTimer)
   unlistenDir?.()
   unlistenRecent?.()
+  unlistenPlugins?.()
   unlistenDrop?.()
   window.removeEventListener('keydown', handleKeydown)
   window.removeEventListener('keyup', handleKeyup)
@@ -1136,11 +1269,6 @@ onBeforeUnmount(() => {
           <span class="text-[14px] font-semibold tracking-tight text-[var(--sp-text-primary)]">
             SidePocket
           </span>
-          <span
-            class="rounded-md bg-[var(--sp-surface-subtle)] px-1.5 py-[1px] text-[10px] font-semibold text-[var(--sp-text-muted)]"
-          >
-            Lite
-          </span>
         </div>
 
         <div class="flex items-center gap-1">
@@ -1161,24 +1289,33 @@ onBeforeUnmount(() => {
       <!-- 空间标签 + 添加卡片选择器 + 搜索 -->
       <div class="shrink-0 space-y-2.5 px-3.5 pb-2.5">
         <div class="flex items-center justify-between gap-2">
-          <div class="flex items-center gap-1 rounded-[var(--sp-radius-control)] bg-[var(--sp-surface-subtle)] p-[3px]">
+          <div class="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto rounded-[var(--sp-radius-control)] bg-[var(--sp-surface-subtle)] p-[3px] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
             <button
               v-for="space in store.state.workspace.spaces"
               :key="space.id"
               type="button"
-              class="rounded-[6px] px-2.5 py-1 text-xs font-medium transition-all cursor-pointer"
+              class="shrink-0 rounded-[6px] px-2.5 py-1 text-xs font-medium transition-all cursor-pointer"
               :class="
                 activeSpaceId === space.id
                   ? 'bg-[var(--sp-surface-elevated)] text-[var(--sp-text-primary)] shadow-sm'
                   : 'text-[var(--sp-text-secondary)] hover:text-[var(--sp-text-primary)]'
               "
               @click="store.setActiveSpace(space.id)"
+              @contextmenu.prevent="openSpaceContextMenu(space.id, $event)"
             >
               {{ space.name }}
             </button>
+            <button
+              type="button"
+              aria-label="新建空间"
+              class="flex h-6 w-6 shrink-0 items-center justify-center rounded-[5px] text-[var(--sp-text-muted)] transition-colors hover:bg-[var(--sp-surface-subtle-hover)] hover:text-[var(--sp-text-primary)] cursor-pointer"
+              @click="newSpaceDialog = { visible: true, name: '' }"
+            >
+              <Plus class="h-3 w-3" />
+            </button>
           </div>
 
-          <div ref="pickerEl" class="relative">
+          <div ref="pickerEl" class="relative shrink-0">
             <button
               type="button"
               class="inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-[var(--sp-radius-control)] border border-[var(--sp-card-border)] bg-[var(--sp-surface-subtle)] px-2.5 text-[11px] font-medium text-[var(--sp-text-secondary)] transition-colors hover:bg-[var(--sp-surface-subtle-hover)] hover:text-[var(--sp-text-primary)] cursor-pointer"
@@ -1262,9 +1399,11 @@ onBeforeUnmount(() => {
       <!-- 卡片列表区域（仅在拖拽卡片时启用 FLIP 动画，切空间标签瞬间切换） -->
       <SpScrollArea>
         <TransitionGroup
+          :key="activeSpaceId"
           :name="draggingCardId ? 'sp-sort' : ''"
           tag="div"
           class="space-y-2.5 px-3.5 pb-3.5"
+          :class="{ 'sp-sort-active': Boolean(draggingCardId) }"
         >
           <section
             v-for="card in filteredCards"
@@ -1373,6 +1512,7 @@ onBeforeUnmount(() => {
                 <!-- 真实文件网格 / 列表（支持内部拖拽排序 + 长文件名悬浮气泡） -->
                 <FileEntryList
                   v-else-if="cardVisibleEntries(card).length > 0"
+                  :key="`${card.id}|${cardSubPaths[card.id] || 'root'}|${card.viewMode}`"
                   :entries="cardVisibleEntries(card)"
                   :view-mode="card.viewMode"
                   :get-icon="getIcon"
@@ -1399,44 +1539,84 @@ onBeforeUnmount(() => {
                 </div>
               </template>
 
-              <!-- 真实最近使用卡片 -->
+              <!-- 真实最近使用卡片（支持网格 / 列表视图切换 + 长文件名悬浮气泡） -->
               <template v-else-if="card.pluginId === 'core.recent'">
-                <div v-if="filteredRecentItems.length > 0" class="space-y-1">
-                  <button
-                    v-for="item in filteredRecentItems"
-                    :key="item.path"
-                    type="button"
-                    class="flex w-full items-center justify-between gap-2.5 rounded-[var(--sp-radius-control)] px-2 py-1.5 text-left transition-colors hover:bg-[var(--sp-surface-subtle-hover)] cursor-pointer"
-                    @mouseenter="onRecentMouseEnter(item, $event)"
-                    @mouseleave="hideRecentTooltip"
-                    @click="handleOpenRecent(item, $event)"
-                    @contextmenu.stop.prevent="openRecentContextMenu(item, $event)"
+                <template v-if="filteredRecentItems.length > 0">
+                  <div
+                    v-if="card.viewMode === 'grid'"
+                    :key="`${card.id}|grid`"
+                    class="grid grid-cols-4 gap-1.5"
                   >
-                    <div class="flex min-w-0 items-center gap-2">
-                      <img
-                        v-if="getIcon(item.path)"
-                        :src="getIcon(item.path)"
-                        alt=""
-                        class="h-4 w-4 shrink-0 object-contain"
-                        draggable="false"
-                      />
-                      <Folder
-                        v-else-if="item.isDir"
-                        class="h-4 w-4 shrink-0 text-[var(--sp-accent)]"
-                      />
-                      <FileText
-                        v-else
-                        class="h-4 w-4 shrink-0 text-[var(--sp-text-secondary)]"
-                      />
-                      <span class="truncate text-xs font-medium text-[var(--sp-text-primary)]">
+                    <button
+                      v-for="item in filteredRecentItems"
+                      :key="item.path"
+                      type="button"
+                      class="group flex flex-col items-center gap-1 rounded-[var(--sp-radius-control)] px-1 py-2 text-center transition-colors duration-120 hover:bg-[var(--sp-surface-subtle-hover)] active:scale-95 cursor-pointer"
+                      @mouseenter="onRecentMouseEnter(item, $event)"
+                      @mouseleave="hideRecentTooltip"
+                      @click="handleOpenRecent(item, $event)"
+                      @contextmenu.stop.prevent="openRecentContextMenu(item, $event)"
+                    >
+                      <div class="flex h-8 w-8 items-center justify-center">
+                        <img
+                          v-if="getIcon(item.path)"
+                          :src="getIcon(item.path)"
+                          alt=""
+                          class="h-8 w-8 object-contain transition-transform duration-150 group-hover:scale-105"
+                          draggable="false"
+                        />
+                        <Folder
+                          v-else-if="item.isDir"
+                          class="h-6 w-6 text-[var(--sp-accent)]"
+                        />
+                        <FileText
+                          v-else
+                          class="h-6 w-6 text-[var(--sp-text-secondary)]"
+                        />
+                      </div>
+                      <span class="line-clamp-2 min-h-[26px] w-full [overflow-wrap:anywhere] text-[10.5px] leading-[1.28] text-[var(--sp-text-primary)]">
                         {{ item.name }}
                       </span>
-                    </div>
-                    <span class="shrink-0 text-[10px] text-[var(--sp-text-muted)]">
-                      {{ item.openCount }} 次
-                    </span>
-                  </button>
-                </div>
+                    </button>
+                  </div>
+
+                  <div v-else :key="`${card.id}|list`" class="space-y-1">
+                    <button
+                      v-for="item in filteredRecentItems"
+                      :key="item.path"
+                      type="button"
+                      class="flex w-full items-center justify-between gap-2.5 rounded-[var(--sp-radius-control)] px-2 py-1.5 text-left transition-colors hover:bg-[var(--sp-surface-subtle-hover)] cursor-pointer"
+                      @mouseenter="onRecentMouseEnter(item, $event)"
+                      @mouseleave="hideRecentTooltip"
+                      @click="handleOpenRecent(item, $event)"
+                      @contextmenu.stop.prevent="openRecentContextMenu(item, $event)"
+                    >
+                      <div class="flex min-w-0 items-center gap-2">
+                        <img
+                          v-if="getIcon(item.path)"
+                          :src="getIcon(item.path)"
+                          alt=""
+                          class="h-4 w-4 shrink-0 object-contain"
+                          draggable="false"
+                        />
+                        <Folder
+                          v-else-if="item.isDir"
+                          class="h-4 w-4 shrink-0 text-[var(--sp-accent)]"
+                        />
+                        <FileText
+                          v-else
+                          class="h-4 w-4 shrink-0 text-[var(--sp-text-secondary)]"
+                        />
+                        <span class="truncate text-xs font-medium text-[var(--sp-text-primary)]">
+                          {{ item.name }}
+                        </span>
+                      </div>
+                      <span class="shrink-0 text-[10px] text-[var(--sp-text-muted)]">
+                        {{ item.openCount }} 次
+                      </span>
+                    </button>
+                  </div>
+                </template>
                 <div
                   v-else
                   class="flex items-center gap-2.5 rounded-[var(--sp-radius-control)] bg-[var(--sp-surface-subtle)] px-2.5 py-2.5 text-xs text-[var(--sp-text-secondary)]"
@@ -1444,6 +1624,15 @@ onBeforeUnmount(() => {
                   <Clock class="h-4 w-4 shrink-0 text-[var(--sp-text-muted)]" />
                   <span>打开过的应用和文档会自动出现在这里</span>
                 </div>
+              </template>
+
+              <!-- 外部 JS/CSS 插件卡片（Shadow DOM 隔离 + 异常边界） -->
+              <template v-else>
+                <ExternalPluginCard
+                  :card="card"
+                  :theme="store.state.effectiveTheme"
+                  :disabled="store.state.disabledPlugins.includes(card.pluginId)"
+                />
               </template>
             </div>
           </section>
@@ -1461,12 +1650,8 @@ onBeforeUnmount(() => {
         </TransitionGroup>
       </SpScrollArea>
 
-      <!-- 底部操作引导与描边快捷键徽章 -->
-      <footer class="flex h-8 shrink-0 items-center justify-between border-t border-[var(--sp-card-border)] px-3.5 text-[11px] text-[var(--sp-text-muted)]">
-        <span class="flex items-center gap-1.5 truncate">
-          <Puzzle class="h-3 w-3 shrink-0" />
-          <span class="truncate">拖入文件即可收纳 · 长按可调序</span>
-        </span>
+      <!-- 底部搜索快捷键提示（靠左对齐 + 描边键盘徽章） -->
+      <footer class="flex h-8 shrink-0 items-center border-t border-[var(--sp-card-border)] px-3.5 text-[11px] text-[var(--sp-text-muted)]">
         <div class="flex shrink-0 items-center gap-1">
           <span class="mr-0.5 text-[10.5px]">搜索</span>
           <template v-for="(key, idx) in shortcutKeys" :key="key + idx">
@@ -1564,10 +1749,26 @@ onBeforeUnmount(() => {
       @select="onRecentMenuSelect"
     />
 
+    <!-- 空间标签右键菜单（重命名 + 原地二次确认删除 + 撤回） -->
+    <SpContextMenu
+      :visible="spaceMenu.visible"
+      :x="spaceMenu.x"
+      :y="spaceMenu.y"
+      :items="spaceMenuItems"
+      @close="spaceMenu.visible = false"
+      @select="onSpaceMenuSelect"
+    />
+
     <!-- 重命名弹窗 -->
     <SpModal
       :visible="renameDialog.visible"
-      :title="renameDialog.mode === 'card' ? '重命名卡片' : '重命名文件'"
+      :title="
+        renameDialog.mode === 'card'
+          ? '重命名卡片'
+          : renameDialog.mode === 'space'
+            ? '重命名空间'
+            : '重命名文件'
+      "
       @close="renameDialog.visible = false"
     >
       <SpInput
@@ -1578,6 +1779,23 @@ onBeforeUnmount(() => {
       <template #footer>
         <SpButton variant="ghost" @click="renameDialog.visible = false">取消</SpButton>
         <SpButton variant="primary" @click="submitRename">保存</SpButton>
+      </template>
+    </SpModal>
+
+    <!-- 新建空间弹窗 -->
+    <SpModal
+      :visible="newSpaceDialog.visible"
+      title="新建空间标签页"
+      @close="newSpaceDialog.visible = false"
+    >
+      <SpInput
+        v-model="newSpaceDialog.name"
+        placeholder="输入空间名称，如：娱乐、学习、开发..."
+        @keydown.enter="submitNewSpace"
+      />
+      <template #footer>
+        <SpButton variant="ghost" @click="newSpaceDialog.visible = false">取消</SpButton>
+        <SpButton variant="primary" @click="submitNewSpace">创建</SpButton>
       </template>
     </SpModal>
 
