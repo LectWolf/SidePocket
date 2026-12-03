@@ -113,9 +113,13 @@ export const ipc = {
   renameFileEntry: (path: string, newName: string) =>
     invoke<string>('rename_file_entry', { path, newName }),
   trashFileEntry: (path: string) => invoke<void>('trash_file_entry', { path }),
+  restoreTrashedEntry: (path: string) =>
+    invoke<void>('restore_trashed_entry', { path }),
   getRecentItems: () => invoke<RecentEntry[]>('get_recent_items'),
   removeRecentItem: (path: string) => invoke<void>('remove_recent_item', { path }),
   clearRecentItems: () => invoke<void>('clear_recent_items'),
+  restoreRecentItems: (items: RecentEntry[]) =>
+    invoke<void>('restore_recent_items', { items }),
   listSearchableFiles: () => invoke<SearchableFile[]>('list_searchable_files'),
 
   onStateChanged: (handler: (snapshot: AppStateSnapshot) => void): Promise<UnlistenFn> =>

@@ -563,6 +563,30 @@ pub fn trash_entry(path: &Path) -> Result<(), String> {
     trash::delete(path).map_err(|e| format!("移入回收站失败: {}", e))
 }
 
+#[cfg(target_os = "windows")]
+pub fn restore_trashed_entry(original_path: &Path) -> Result<(), String> {
+    let target_norm = original_path.to_string_lossy().to_lowercase();
+    let items = trash::os_limited::list()
+        .map_err(|e| format!("读取系统回收站失败: {}", e))?;
+
+    let matched = items
+        .into_iter()
+        .filter(|item| item.original_path().to_string_lossy().to_lowercase() == target_norm)
+        .max_by_key(|item| item.time_deleted);
+
+    let Some(item) = matched else {
+        return Err("回收站中未找到该文件，可能已被清空或手动还原".to_string());
+    };
+
+    trash::os_limited::restore_all([item])
+        .map_err(|e| format!("从回收站还原失败: {}", e))
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn restore_trashed_entry(_original_path: &Path) -> Result<(), String> {
+    Err("当前平台暂不支持自动从回收站还原".to_string())
+}
+
 pub fn collect_searchable_files(
     vault_path: &str,
     workspace: &WorkspaceData,

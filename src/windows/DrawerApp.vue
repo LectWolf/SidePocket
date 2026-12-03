@@ -12,12 +12,15 @@ import {
   FolderInput,
   FolderOpen,
   FolderPlus,
+  LayoutGrid,
+  List,
   Mic,
   Pencil,
   Pin,
   PinOff,
   Plus,
   Puzzle,
+  RotateCcw,
   Search,
   Settings,
   Shield,
@@ -73,6 +76,25 @@ const recoveryBusy = ref(false)
 const listings = ref<Record<string, DirectoryListing>>({})
 const cardSubPaths = ref<Record<string, string>>({})
 const recentItems = ref<RecentEntry[]>([])
+const fileDragging = ref(false)
+
+// 最近使用长文件名悬浮气泡
+const recentTooltip = ref<{
+  visible: boolean
+  name: string
+  path: string
+  x: number
+  y: number
+  below: boolean
+}>({
+  visible: false,
+  name: '',
+  path: '',
+  x: 0,
+  y: 0,
+  below: false,
+})
+let recentTooltipTimer: number | undefined
 
 // 拖放状态
 const dragActive = ref(false)
@@ -93,7 +115,7 @@ const conflictDialog = ref<{
   conflicts: [],
 })
 
-// 弹窗状态
+// 重命名与新建子文件夹弹窗
 const renameDialog = ref<{
   visible: boolean
   mode: 'card' | 'file'
@@ -115,8 +137,6 @@ const newFolderDialog = ref<{
   cardId: '',
   name: '',
 })
-
-const deleteTarget = ref<CardInstance | null>(null)
 
 const cardMenu = ref<{
   visible: boolean
@@ -176,14 +196,23 @@ watch(
   { immediate: true },
 )
 
-// 长按拖动排序状态
+// 长按拖动卡片排序状态 + 浮动跟随幽灵卡片
 const draggingCardId = ref<string | null>(null)
 const previewOrderIds = ref<string[] | null>(null)
+const cardGhost = ref<{
+  title: string
+  x: number
+  y: number
+  width: number
+  height: number
+} | null>(null)
+
 const cardElMap = new Map<string, HTMLElement>()
 let dragArmTimer: number | undefined
 let pendingCard: CardInstance | null = null
 let dragStartX = 0
 let dragStartY = 0
+let cardGhostOffsetY = 0
 let didDragMove = false
 
 function setCardRef(cardId: string, el: unknown) {
@@ -198,13 +227,13 @@ watch(
   [
     pickerOpen,
     dragActive,
+    fileDragging,
     () => cardMenu.value.visible,
     () => fileMenu.value.visible,
     () => recentMenu.value.visible,
     () => renameDialog.value.visible,
     () => newFolderDialog.value.visible,
     () => conflictDialog.value.visible,
-    () => deleteTarget.value !== null,
     () => store.state.recovery.hasIssues,
     () => draggingCardId.value !== null,
   ],
@@ -277,13 +306,64 @@ const activeSpaceCards = computed(() => {
   return ordered
 })
 
+function dirOrderKey(cardId: string): string {
+  return (cardSubPaths.value[cardId] || 'root').toLowerCase()
+}
+
+function getCardCustomOrder(card: CardInstance): string[] | undefined {
+  const orders = card.config?.customOrders as Record<string, string[]> | undefined
+  return orders?.[dirOrderKey(card.id)]
+}
+
+function applyCustomFileOrder(card: CardInstance, entries: FileEntry[]): FileEntry[] {
+  const saved = getCardCustomOrder(card)
+  if (!saved || saved.length === 0) return entries
+  const rankMap = new Map(saved.map((name, idx) => [name.toLowerCase(), idx]))
+  return [...entries].sort((a, b) => {
+    const ra = rankMap.get(a.fileName.toLowerCase())
+    const rb = rankMap.get(b.fileName.toLowerCase())
+    if (ra !== undefined && rb !== undefined) return ra - rb
+    if (ra !== undefined) return -1
+    if (rb !== undefined) return 1
+    return 0
+  })
+}
+
 function cardVisibleEntries(card: CardInstance): FileEntry[] {
   const listing = listings.value[card.id]
   if (!listing) return []
+  const ordered = applyCustomFileOrder(card, listing.entries)
   const q = searchQuery.value.trim()
-  if (!q) return listing.entries
-  if (matchPinyin(card.title, q)) return listing.entries
-  return listing.entries.filter((e) => matchPinyin(e.name, q))
+  if (!q) return ordered
+  if (matchPinyin(card.title, q)) return ordered
+  return ordered.filter((e) => matchPinyin(e.name, q))
+}
+
+async function saveCardFileOrder(card: CardInstance, orderedFileNames: string[]) {
+  const key = dirOrderKey(card.id)
+  const prevOrders = (card.config?.customOrders as Record<string, string[]> | undefined) ?? {}
+  const nextConfig = {
+    ...(card.config ?? {}),
+    customOrders: {
+      ...prevOrders,
+      [key]: orderedFileNames,
+    },
+  }
+  await store.updateCard(card.id, { config: nextConfig })
+}
+
+async function resetCardFileOrder(card: CardInstance) {
+  const key = dirOrderKey(card.id)
+  const prevOrders = {
+    ...((card.config?.customOrders as Record<string, string[]> | undefined) ?? {}),
+  }
+  delete prevOrders[key]
+  const nextConfig = {
+    ...(card.config ?? {}),
+    customOrders: prevOrders,
+  }
+  await store.updateCard(card.id, { config: nextConfig })
+  toast.show('已恢复默认文件排序')
 }
 
 const filteredRecentItems = computed(() => {
@@ -346,29 +426,53 @@ watch(
   },
 )
 
-// 卡片右键菜单
+// 卡片右键菜单（类型展示 + 视图切换 + 重命名/目录操作 + 原地二次确认移除）
 const cardMenuItems = computed<ContextMenuItem[]>(() => {
   const card = activeSpaceCards.value.find((c) => c.id === cardMenu.value.cardId)
   if (!card) return []
+  const typeLabel = pluginBadgeMap[card.pluginId] ?? card.pluginId
   const items: ContextMenuItem[] = [
-    { id: 'rename', label: '重命名卡片', icon: Pencil },
+    { id: 'type-meta', label: `类型：${typeLabel}`, header: true },
   ]
   if (card.pluginId === 'core.pocket-group' || card.pluginId === 'core.folder-mirror') {
+    items.push({
+      id: 'toggle-view',
+      label: card.viewMode === 'grid' ? '切换为列表视图' : '切换为网格视图',
+      icon: card.viewMode === 'grid' ? List : LayoutGrid,
+    })
+    items.push({ id: 'rename', label: '重命名卡片', icon: Pencil })
     items.push({ id: 'new-folder', label: '新建子文件夹', icon: FolderPlus })
     items.push({ id: 'open-dir', label: '在资源管理器中打开', icon: ExternalLink })
-  }
-  if (card.pluginId === 'core.folder-mirror') {
-    items.push({ id: 'change-dir', label: '更改映射目录', icon: FolderInput })
-  }
-  if (card.pluginId === 'core.recent') {
-    items.push({ id: 'clear-recent', label: '清空最近使用记录', icon: XCircle })
+    if (card.pluginId === 'core.folder-mirror') {
+      items.push({ id: 'change-dir', label: '更改映射目录', icon: FolderInput })
+    }
+    if (getCardCustomOrder(card)?.length) {
+      items.push({ id: 'reset-order', label: '恢复默认文件排序', icon: RotateCcw })
+    }
+  } else {
+    items.push({ id: 'rename', label: '重命名卡片', icon: Pencil })
+    if (card.pluginId === 'core.recent') {
+      items.push({
+        id: 'clear-recent',
+        label: '清空最近使用记录',
+        confirmLabel: '再次点击确认清空',
+        icon: XCircle,
+        danger: true,
+      })
+    }
   }
   items.push({ id: 'div-1', label: '', divider: true })
-  items.push({ id: 'delete', label: '移除卡片', icon: Trash2, danger: true })
+  items.push({
+    id: 'delete',
+    label: '移除卡片',
+    confirmLabel: '再次点击确认移除',
+    icon: Trash2,
+    danger: true,
+  })
   return items
 })
 
-// 文件右键菜单
+// 文件右键菜单（原地二次确认移入回收站 + 撤回）
 const fileMenuItems = computed<ContextMenuItem[]>(() => {
   const entry = fileMenu.value.entry
   if (!entry) return []
@@ -383,17 +487,29 @@ const fileMenuItems = computed<ContextMenuItem[]>(() => {
     { id: 'reveal', label: '打开所在位置', icon: ExternalLink },
     { id: 'rename', label: '重命名', icon: Pencil },
     { id: 'div-1', label: '', divider: true },
-    { id: 'trash', label: '移入回收站', icon: Trash2, danger: true },
+    {
+      id: 'trash',
+      label: '移入回收站',
+      confirmLabel: '再次点击确认移入回收站',
+      icon: Trash2,
+      danger: true,
+    },
   )
   return items
 })
 
-// 最近使用右键菜单
+// 最近使用右键菜单（原地二次确认移除 + 撤回）
 const recentMenuItems: ContextMenuItem[] = [
   { id: 'open', label: '打开', icon: FolderOpen },
   { id: 'reveal', label: '打开所在位置', icon: ExternalLink },
   { id: 'div-1', label: '', divider: true },
-  { id: 'remove', label: '从最近列表中移除', icon: Trash2, danger: true },
+  {
+    id: 'remove',
+    label: '从最近列表中移除',
+    confirmLabel: '再次点击确认移除',
+    icon: Trash2,
+    danger: true,
+  },
 ]
 
 function openCardContextMenu(e: MouseEvent, cardId: string) {
@@ -408,13 +524,17 @@ function openFileContextMenu(entry: FileEntry, e: MouseEvent, cardId: string) {
 
 function openRecentContextMenu(item: RecentEntry, e: MouseEvent) {
   e.preventDefault()
+  hideRecentTooltip()
   recentMenu.value = { visible: true, x: e.clientX, y: e.clientY, item }
 }
 
 async function onCardMenuSelect(actionId: string) {
   const card = activeSpaceCards.value.find((c) => c.id === cardMenu.value.cardId)
   if (!card) return
-  if (actionId === 'rename') {
+  if (actionId === 'toggle-view') {
+    const next = card.viewMode === 'grid' ? 'list' : 'grid'
+    await store.updateCard(card.id, { viewMode: next })
+  } else if (actionId === 'rename') {
     renameDialog.value = {
       visible: true,
       mode: 'card',
@@ -428,11 +548,30 @@ async function onCardMenuSelect(actionId: string) {
     if (dir) await ipc.openFileEntry(dir, false, false)
   } else if (actionId === 'change-dir') {
     await changeMirrorDirectory(card)
+  } else if (actionId === 'reset-order') {
+    await resetCardFileOrder(card)
   } else if (actionId === 'clear-recent') {
+    const prevSnapshot = [...recentItems.value]
     await ipc.clearRecentItems()
-    toast.show('已清空最近使用记录')
+    toast.show('已清空最近使用记录', 'danger', 5000, {
+      label: '撤回',
+      onClick: async () => {
+        await ipc.restoreRecentItems(prevSnapshot)
+        toast.show('已恢复最近使用记录', 'success')
+      },
+    })
   } else if (actionId === 'delete') {
-    deleteTarget.value = card
+    const result = await store.deleteCard(card.id)
+    if (result) {
+      const [removedCard, originalIdx] = result
+      toast.show(`已移除「${removedCard.title}」`, 'danger', 5000, {
+        label: '撤回',
+        onClick: async () => {
+          await store.restoreCard(removedCard, originalIdx)
+          toast.show(`已撤回移除「${removedCard.title}」`, 'success')
+        },
+      })
+    }
   }
 }
 
@@ -461,7 +600,17 @@ async function onFileMenuSelect(actionId: string) {
   } else if (actionId === 'trash') {
     try {
       await ipc.trashFileEntry(entry.path)
-      toast.show(`已移入回收站：${entry.name}`)
+      toast.show(`已移入回收站：${entry.name}`, 'danger', 5000, {
+        label: '撤回',
+        onClick: async () => {
+          try {
+            await ipc.restoreTrashedEntry(entry.path)
+            toast.show(`已从回收站还原：${entry.name}`, 'success')
+          } catch (err) {
+            toast.show(String(err), 'danger')
+          }
+        },
+      })
     } catch (err) {
       toast.show(String(err), 'danger')
     }
@@ -476,8 +625,41 @@ async function onRecentMenuSelect(actionId: string) {
   } else if (actionId === 'reveal') {
     await ipc.revealInExplorer(item.path)
   } else if (actionId === 'remove') {
+    const prevSnapshot = [...recentItems.value]
     await ipc.removeRecentItem(item.path)
+    toast.show(`已移除记录：${item.name}`, 'danger', 5000, {
+      label: '撤回',
+      onClick: async () => {
+        await ipc.restoreRecentItems(prevSnapshot)
+        toast.show('已撤回移除', 'success')
+      },
+    })
   }
+}
+
+function onRecentMouseEnter(item: RecentEntry, e: MouseEvent) {
+  const target = e.currentTarget as HTMLElement
+  window.clearTimeout(recentTooltipTimer)
+  recentTooltipTimer = window.setTimeout(() => {
+    const rect = target.getBoundingClientRect()
+    const below = rect.top < 72
+    const maxX = Math.max(10, window.innerWidth - 250)
+    const x = Math.min(Math.max(10, rect.left + 8), maxX)
+    const y = below ? rect.bottom + 6 : rect.top - 6
+    recentTooltip.value = {
+      visible: true,
+      name: item.name,
+      path: item.path,
+      x,
+      y,
+      below,
+    }
+  }, 320)
+}
+
+function hideRecentTooltip() {
+  window.clearTimeout(recentTooltipTimer)
+  recentTooltip.value.visible = false
 }
 
 async function handleOpenEntry(cardId: string, entry: FileEntry, event?: MouseEvent) {
@@ -499,6 +681,7 @@ async function handleOpenEntry(cardId: string, entry: FileEntry, event?: MouseEv
 }
 
 async function handleOpenRecent(item: RecentEntry, event?: MouseEvent) {
+  hideRecentTooltip()
   try {
     await ipc.openFileEntry(item.path, false, true)
     if (!event?.ctrlKey && !store.state.drawerPinned) {
@@ -580,23 +763,6 @@ async function submitRename() {
   }
 }
 
-async function confirmDeleteCard() {
-  const target = deleteTarget.value
-  if (!target) return
-  deleteTarget.value = null
-  const result = await store.deleteCard(target.id)
-  if (result) {
-    const [removedCard, originalIdx] = result
-    toast.show(`已移除「${removedCard.title}」`, 'danger', 5000, {
-      label: '撤回',
-      onClick: async () => {
-        await store.restoreCard(removedCard, originalIdx)
-        toast.show(`已撤回移除「${removedCard.title}」`, 'success')
-      },
-    })
-  }
-}
-
 async function handlePickPlugin(plugin: AddablePlugin) {
   if (!plugin.available) {
     toast.show(`${plugin.name}将在 Phase 4 插件引擎上线后开放`)
@@ -619,11 +785,6 @@ async function handlePickPlugin(plugin: AddablePlugin) {
   const title = sameCount > 0 ? `${plugin.defaultTitle} ${sameCount + 1}` : plugin.defaultTitle
   await store.addCard(activeSpaceId.value, plugin.pluginId, title, {})
   toast.show(`已添加卡片「${title}」`, 'success')
-}
-
-async function toggleCardViewMode(card: CardInstance) {
-  const next = card.viewMode === 'grid' ? 'list' : 'grid'
-  await store.updateCard(card.id, { viewMode: next })
 }
 
 // 拖入文件归档与智能护栏反馈
@@ -670,7 +831,7 @@ function hitTestDropCard(physX: number, physY: number): string | null {
   return fallback?.id ?? null
 }
 
-// 长按或拖动卡片标题排序
+// 长按或拖动卡片标题排序（带物理跟随浮层）
 function onCardHeaderPointerDown(e: PointerEvent, card: CardInstance) {
   if (e.button !== 0 || searchQuery.value.trim().length > 0) return
   pendingCard = card
@@ -680,13 +841,25 @@ function onCardHeaderPointerDown(e: PointerEvent, card: CardInstance) {
   window.clearTimeout(dragArmTimer)
   dragArmTimer = window.setTimeout(() => {
     if (!pendingCard) return
-    activateCardDrag(pendingCard.id)
+    activateCardDrag(pendingCard, dragStartY)
   }, 190)
 }
 
-function activateCardDrag(cardId: string) {
-  draggingCardId.value = cardId
+function activateCardDrag(card: CardInstance, clientY: number) {
+  const el = cardElMap.get(card.id)
+  draggingCardId.value = card.id
   previewOrderIds.value = activeSpaceCards.value.map((c) => c.id)
+  if (el) {
+    const rect = el.getBoundingClientRect()
+    cardGhostOffsetY = clientY - rect.top
+    cardGhost.value = {
+      title: card.title,
+      x: rect.left,
+      y: rect.top,
+      width: rect.width,
+      height: Math.min(rect.height, 92),
+    }
+  }
 }
 
 function onGlobalPointerMove(e: PointerEvent) {
@@ -696,7 +869,7 @@ function onGlobalPointerMove(e: PointerEvent) {
     const dist = Math.hypot(e.clientX - dragStartX, e.clientY - dragStartY)
     if (dist > 6) {
       window.clearTimeout(dragArmTimer)
-      activateCardDrag(pendingCard.id)
+      activateCardDrag(pendingCard, e.clientY)
     }
     return
   }
@@ -705,6 +878,13 @@ function onGlobalPointerMove(e: PointerEvent) {
   const currentIds = previewOrderIds.value
   if (!activeId || !currentIds) return
   didDragMove = true
+
+  if (cardGhost.value) {
+    cardGhost.value = {
+      ...cardGhost.value,
+      y: e.clientY - cardGhostOffsetY,
+    }
+  }
 
   const withoutActive = currentIds.filter((id) => id !== activeId)
   let insertIdx = withoutActive.length
@@ -731,6 +911,7 @@ async function onGlobalPointerUp() {
 
   pendingCard = null
   draggingCardId.value = null
+  cardGhost.value = null
 
   if (draggedId && finalOrder) {
     const originalOrder = store.state.workspace.cards
@@ -783,10 +964,6 @@ function handleKeydown(e: KeyboardEvent) {
     }
     if (newFolderDialog.value.visible) {
       newFolderDialog.value.visible = false
-      return
-    }
-    if (deleteTarget.value) {
-      deleteTarget.value = null
       return
     }
     if (renameDialog.value.visible) {
@@ -887,6 +1064,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   window.clearTimeout(dragArmTimer)
+  window.clearTimeout(recentTooltipTimer)
   unlistenDir?.()
   unlistenRecent?.()
   unlistenDrop?.()
@@ -1046,9 +1224,9 @@ onBeforeUnmount(() => {
         </SpInput>
       </div>
 
-      <!-- 卡片列表区域 -->
+      <!-- 卡片列表区域（极简卡片头 + FLIP 动画 + 物理浮动拖动） -->
       <SpScrollArea>
-        <div class="space-y-2.5 px-3.5 pb-3.5">
+        <TransitionGroup name="sp-sort" tag="div" class="space-y-2.5 px-3.5 pb-3.5">
           <section
             v-for="card in filteredCards"
             :key="card.id"
@@ -1058,10 +1236,10 @@ onBeforeUnmount(() => {
                 ? card.id
                 : undefined
             "
-            class="sp-glass-card relative rounded-[var(--sp-radius-card)] p-3 transition-all duration-150"
+            class="sp-glass-card relative rounded-[var(--sp-radius-card)] p-3"
             :class="[
               draggingCardId === card.id
-                ? 'scale-[1.015] border-[var(--sp-accent)] shadow-lg opacity-95'
+                ? 'border-dashed border-[var(--sp-accent)] bg-[var(--sp-accent-soft)] opacity-35'
                 : '',
               dragActive && dragTargetCardId === card.id
                 ? 'border-[var(--sp-accent)] bg-[var(--sp-accent-soft)] ring-1 ring-[var(--sp-accent)]'
@@ -1081,7 +1259,7 @@ onBeforeUnmount(() => {
               }}
             </div>
 
-            <!-- 卡片头部 -->
+            <!-- 极简卡片头部：仅保留折叠箭头 + 标题（类型与视图切换移入右键菜单） -->
             <div
               class="flex items-center justify-between gap-2 touch-none"
               :class="draggingCardId === card.id ? 'cursor-grabbing' : 'cursor-grab'"
@@ -1095,47 +1273,6 @@ onBeforeUnmount(() => {
                 <span class="truncate text-[12.5px] font-semibold text-[var(--sp-text-primary)]">
                   {{ card.title }}
                 </span>
-                <span
-                  class="shrink-0 rounded-md bg-[var(--sp-surface-subtle)] px-1.5 py-[1px] text-[10px] font-medium text-[var(--sp-text-muted)]"
-                >
-                  {{ pluginBadgeMap[card.pluginId] ?? card.pluginId }}
-                </span>
-              </div>
-
-              <div @pointerdown.stop>
-                <SpIconButton
-                  v-if="card.pluginId !== 'core.recent'"
-                  size="sm"
-                  :label="card.viewMode === 'grid' ? '切换为列表视图' : '切换为网格视图'"
-                  @click="toggleCardViewMode(card)"
-                >
-                  <svg
-                    v-if="card.viewMode === 'grid'"
-                    width="13"
-                    height="13"
-                    viewBox="0 0 14 14"
-                    fill="none"
-                  >
-                    <circle cx="2.5" cy="3.5" r="1" fill="currentColor" />
-                    <rect x="4.8" y="2.8" width="7.2" height="1.4" rx="0.7" fill="currentColor" />
-                    <circle cx="2.5" cy="7" r="1" fill="currentColor" />
-                    <rect x="4.8" y="6.3" width="7.2" height="1.4" rx="0.7" fill="currentColor" />
-                    <circle cx="2.5" cy="10.5" r="1" fill="currentColor" />
-                    <rect x="4.8" y="9.8" width="7.2" height="1.4" rx="0.7" fill="currentColor" />
-                  </svg>
-                  <svg
-                    v-else
-                    width="13"
-                    height="13"
-                    viewBox="0 0 14 14"
-                    fill="none"
-                  >
-                    <rect x="1.8" y="1.8" width="4.4" height="4.4" rx="1.2" fill="currentColor" />
-                    <rect x="7.8" y="1.8" width="4.4" height="4.4" rx="1.2" fill="currentColor" />
-                    <rect x="1.8" y="7.8" width="4.4" height="4.4" rx="1.2" fill="currentColor" />
-                    <rect x="7.8" y="7.8" width="4.4" height="4.4" rx="1.2" fill="currentColor" />
-                  </svg>
-                </SpIconButton>
               </div>
             </div>
 
@@ -1184,14 +1321,17 @@ onBeforeUnmount(() => {
                   </SpButton>
                 </div>
 
-                <!-- 真实文件网格 / 列表 -->
+                <!-- 真实文件网格 / 列表（支持内部拖拽排序 + 长文件名悬浮气泡） -->
                 <FileEntryList
                   v-else-if="cardVisibleEntries(card).length > 0"
                   :entries="cardVisibleEntries(card)"
                   :view-mode="card.viewMode"
                   :get-icon="getIcon"
+                  :allow-reorder="searchQuery.trim().length === 0"
                   @open="(entry, ev) => handleOpenEntry(card.id, entry, ev)"
                   @contextmenu="(entry, ev) => openFileContextMenu(entry, ev, card.id)"
+                  @reorder="(ordered) => saveCardFileOrder(card, ordered)"
+                  @dragging-change="(v) => (fileDragging = v)"
                 />
 
                 <!-- 空状态引导拖入 -->
@@ -1218,6 +1358,8 @@ onBeforeUnmount(() => {
                     :key="item.path"
                     type="button"
                     class="flex w-full items-center justify-between gap-2.5 rounded-[var(--sp-radius-control)] px-2 py-1.5 text-left transition-colors hover:bg-[var(--sp-surface-subtle-hover)] cursor-pointer"
+                    @mouseenter="onRecentMouseEnter(item, $event)"
+                    @mouseleave="hideRecentTooltip"
                     @click="handleOpenRecent(item, $event)"
                     @contextmenu.stop.prevent="openRecentContextMenu(item, $event)"
                   >
@@ -1259,6 +1401,7 @@ onBeforeUnmount(() => {
 
           <div
             v-if="filteredCards.length === 0"
+            key="__empty__"
             class="flex flex-col items-center justify-center rounded-[var(--sp-radius-card)] border border-dashed border-[var(--sp-card-border)] py-10 text-center"
           >
             <Sparkles class="h-5 w-5 text-[var(--sp-text-muted)]" />
@@ -1266,20 +1409,72 @@ onBeforeUnmount(() => {
               {{ searchQuery ? '没有匹配的卡片或文件' : '当前空间还没有卡片，点击上方「添加卡片」创建' }}
             </p>
           </div>
-        </div>
+        </TransitionGroup>
       </SpScrollArea>
 
       <!-- 底部极简状态条 -->
       <footer class="flex h-8 shrink-0 items-center justify-between border-t border-[var(--sp-card-border)] px-3.5 text-[11px] text-[var(--sp-text-muted)]">
         <span class="flex items-center gap-1.5">
           <Puzzle class="h-3 w-3" />
-          <span>支持拖入归档 · {{ store.state.globalShortcut }} 搜文件</span>
+          <span>长按标题或文件拖动排序 · {{ store.state.globalShortcut }}</span>
         </span>
         <span>{{ store.state.dockSide === 'right' ? '右侧停靠' : '左侧停靠' }}</span>
       </footer>
     </aside>
 
-    <!-- 卡片右键菜单 -->
+    <!-- 卡片拖动跟随浮层（营造抬升手感） -->
+    <Teleport to="body">
+      <div
+        v-if="cardGhost"
+        class="sp-popover-surface pointer-events-none fixed left-0 top-0 z-[70] flex flex-col justify-between rounded-[var(--sp-radius-card)] border border-[var(--sp-accent)] p-3 shadow-2xl"
+        :style="{
+          width: `${cardGhost.width}px`,
+          height: `${cardGhost.height}px`,
+          transform: `translate3d(${cardGhost.x}px, ${cardGhost.y}px, 0) scale(1.025)`,
+        }"
+      >
+        <div class="flex items-center gap-1.5">
+          <ChevronDown class="h-3.5 w-3.5 text-[var(--sp-accent)]" />
+          <span class="truncate text-[12.5px] font-semibold text-[var(--sp-text-primary)]">
+            {{ cardGhost.title }}
+          </span>
+        </div>
+        <div class="text-[10.5px] text-[var(--sp-text-muted)]">
+          拖动调整卡片顺序...
+        </div>
+      </div>
+    </Teleport>
+
+    <!-- 最近使用长文件名悬浮气泡 -->
+    <Teleport to="body">
+      <Transition
+        enter-active-class="transition duration-130 ease-out"
+        enter-from-class="opacity-0 scale-95"
+        enter-to-class="opacity-100 scale-100"
+        leave-active-class="transition duration-90 ease-in"
+        leave-from-class="opacity-100 scale-100"
+        leave-to-class="opacity-0 scale-95"
+      >
+        <div
+          v-if="recentTooltip.visible"
+          class="sp-popover-surface pointer-events-none fixed z-[85] max-w-[240px] rounded-[9px] px-2.5 py-1.5"
+          :style="{
+            left: `${recentTooltip.x}px`,
+            top: `${recentTooltip.y}px`,
+            transform: recentTooltip.below ? 'translateY(0)' : 'translateY(-100%)',
+          }"
+        >
+          <div class="break-all text-[11.5px] font-medium leading-snug text-[var(--sp-text-primary)]">
+            {{ recentTooltip.name }}
+          </div>
+          <div class="mt-0.5 break-all text-[10px] text-[var(--sp-text-muted)]">
+            {{ recentTooltip.path }}
+          </div>
+        </div>
+      </Transition>
+    </Teleport>
+
+    <!-- 卡片右键菜单（含原地二次确认移除） -->
     <SpContextMenu
       :visible="cardMenu.visible"
       :x="cardMenu.x"
@@ -1289,7 +1484,7 @@ onBeforeUnmount(() => {
       @select="onCardMenuSelect"
     />
 
-    <!-- 文件右键菜单 -->
+    <!-- 文件右键菜单（含原地二次确认移入回收站） -->
     <SpContextMenu
       :visible="fileMenu.visible"
       :x="fileMenu.x"
@@ -1299,7 +1494,7 @@ onBeforeUnmount(() => {
       @select="onFileMenuSelect"
     />
 
-    <!-- 最近使用右键菜单 -->
+    <!-- 最近使用右键菜单（含原地二次确认移除） -->
     <SpContextMenu
       :visible="recentMenu.visible"
       :x="recentMenu.x"
@@ -1364,23 +1559,6 @@ onBeforeUnmount(() => {
         <SpButton variant="primary" @click="resolveConflict('rename')">
           保留两者（自动编号）
         </SpButton>
-      </template>
-    </SpModal>
-
-    <!-- 红色移除二次确认弹窗 -->
-    <SpModal
-      :visible="deleteTarget !== null"
-      title="移除卡片？"
-      :description="
-        deleteTarget
-          ? `确定要移除「${deleteTarget.title}」吗？磁盘中的真实文件不会被删除，且可在 5 秒内撤回。`
-          : ''
-      "
-      @close="deleteTarget = null"
-    >
-      <template #footer>
-        <SpButton variant="ghost" @click="deleteTarget = null">取消</SpButton>
-        <SpButton variant="danger" @click="confirmDeleteCard">确认移除</SpButton>
       </template>
     </SpModal>
 

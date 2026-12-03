@@ -107,9 +107,11 @@ pub fn run() {
             commands::create_folder_in_card,
             commands::rename_file_entry,
             commands::trash_file_entry,
+            commands::restore_trashed_entry,
             commands::get_recent_items,
             commands::remove_recent_item,
             commands::clear_recent_items,
+            commands::restore_recent_items,
             commands::list_searchable_files,
         ])
         .run(tauri::generate_context!())

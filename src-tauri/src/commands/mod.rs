@@ -725,6 +725,13 @@ pub fn trash_file_entry(app: AppHandle, path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub fn restore_trashed_entry(app: AppHandle, path: String) -> Result<(), String> {
+    ops::restore_trashed_entry(Path::new(&path))?;
+    let _ = app.emit("space:dir-changed", ());
+    Ok(())
+}
+
+#[tauri::command]
 pub fn get_recent_items(app: AppHandle) -> Vec<RecentEntry> {
     let state = app.state::<ManagedAppState>();
     let guard = state.0.lock().expect("app state lock poisoned");
@@ -748,6 +755,17 @@ pub fn clear_recent_items(app: AppHandle) -> Result<(), String> {
         let state = app.state::<ManagedAppState>();
         let guard = state.0.lock().expect("app state lock poisoned");
         guard.storage.clear_recent()?;
+    }
+    let _ = app.emit("app:recent-changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub fn restore_recent_items(app: AppHandle, items: Vec<RecentEntry>) -> Result<(), String> {
+    {
+        let state = app.state::<ManagedAppState>();
+        let guard = state.0.lock().expect("app state lock poisoned");
+        guard.storage.replace_recent(items)?;
     }
     let _ = app.emit("app:recent-changed", ());
     Ok(())

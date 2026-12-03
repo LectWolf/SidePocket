@@ -153,6 +153,15 @@ impl StorageEngine {
         Ok(data)
     }
 
+    pub fn replace_recent(&self, items: Vec<RecentEntry>) -> Result<RecentData, String> {
+        let data = RecentData {
+            schema_version: SCHEMA_VERSION,
+            items,
+        };
+        self.atomic_write_json(&self.recent_path(), &data)?;
+        Ok(data)
+    }
+
     fn ensure_dirs(&self) -> Result<(), String> {
         fs::create_dir_all(self.meta_dir()).map_err(|e| e.to_string())?;
         fs::create_dir_all(self.backups_dir()).map_err(|e| e.to_string())?;

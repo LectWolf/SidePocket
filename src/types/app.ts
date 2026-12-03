@@ -136,4 +136,6 @@ export interface ContextMenuItem {
   danger?: boolean
   disabled?: boolean
   divider?: boolean
+  header?: boolean
+  confirmLabel?: string
 }

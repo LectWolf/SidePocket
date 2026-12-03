@@ -1,17 +1,93 @@
 <script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { FileText, Folder } from 'lucide-vue-next'
 import type { FileEntry } from '@/types/app'
 
-defineProps<{
-  entries: FileEntry[]
-  viewMode: 'grid' | 'list'
-  getIcon: (path: string) => string | undefined
-}>()
+const props = withDefaults(
+  defineProps<{
+    entries: FileEntry[]
+    viewMode: 'grid' | 'list'
+    getIcon: (path: string) => string | undefined
+    allowReorder?: boolean
+  }>(),
+  {
+    allowReorder: true,
+  },
+)
 
 const emit = defineEmits<{
   open: [entry: FileEntry, event: MouseEvent]
   contextmenu: [entry: FileEntry, event: MouseEvent]
+  reorder: [orderedFileNames: string[]]
+  'dragging-change': [dragging: boolean]
 }>()
+
+// 悬浮完整文件名气泡（自研非原生）
+const hoverTooltip = ref<{
+  visible: boolean
+  name: string
+  meta: string
+  x: number
+  y: number
+  below: boolean
+}>({
+  visible: false,
+  name: '',
+  meta: '',
+  x: 0,
+  y: 0,
+  below: false,
+})
+let tooltipTimer: number | undefined
+
+// 卡片内文件拖动排序状态
+const draggingPath = ref<string | null>(null)
+const previewPaths = ref<string[] | null>(null)
+const ghostBox = ref<{
+  entry: FileEntry
+  x: number
+  y: number
+  width: number
+  height: number
+} | null>(null)
+
+const itemElMap = new Map<string, HTMLElement>()
+let armTimer: number | undefined
+let pendingEntry: FileEntry | null = null
+let downX = 0
+let downY = 0
+let offsetX = 0
+let offsetY = 0
+let didMove = false
+
+function setItemRef(path: string, el: unknown) {
+  if (el instanceof HTMLElement) {
+    itemElMap.set(path, el)
+  } else {
+    itemElMap.delete(path)
+  }
+}
+
+const displayEntries = computed(() => {
+  if (!previewPaths.value) return props.entries
+  const map = new Map(props.entries.map((e) => [e.path, e]))
+  const ordered = previewPaths.value
+    .map((p) => map.get(p))
+    .filter((e): e is FileEntry => Boolean(e))
+  for (const e of props.entries) {
+    if (!ordered.some((o) => o.path === e.path)) ordered.push(e)
+  }
+  return ordered
+})
+
+watch(
+  () => props.entries,
+  () => {
+    if (!draggingPath.value) {
+      previewPaths.value = null
+    }
+  },
+)
 
 function formatSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`
@@ -29,18 +105,219 @@ function formatDate(ms: number): string {
   const min = String(d.getMinutes()).padStart(2, '0')
   return `${m}/${day} ${h}:${min}`
 }
+
+function onItemMouseEnter(entry: FileEntry, e: MouseEvent) {
+  if (draggingPath.value) return
+  const target = e.currentTarget as HTMLElement
+  window.clearTimeout(tooltipTimer)
+  tooltipTimer = window.setTimeout(() => {
+    if (draggingPath.value) return
+    const rect = target.getBoundingClientRect()
+    const below = rect.top < 72
+    const maxX = Math.max(10, window.innerWidth - 250)
+    const x = Math.min(Math.max(10, rect.left + rect.width / 2 - 110), maxX)
+    const y = below ? rect.bottom + 6 : rect.top - 6
+    const meta = entry.isDir
+      ? `文件夹${entry.modifiedMs ? ' · ' + formatDate(entry.modifiedMs) : ''}`
+      : `${formatSize(entry.sizeBytes)}${entry.modifiedMs ? ' · ' + formatDate(entry.modifiedMs) : ''}`
+    hoverTooltip.value = {
+      visible: true,
+      name: entry.name,
+      meta,
+      x,
+      y,
+      below,
+    }
+  }, 320)
+}
+
+function hideHoverTooltip() {
+  window.clearTimeout(tooltipTimer)
+  hoverTooltip.value.visible = false
+}
+
+function activateDrag(entry: FileEntry, clientX: number, clientY: number) {
+  const el = itemElMap.get(entry.path)
+  if (!el) return
+  const rect = el.getBoundingClientRect()
+  offsetX = clientX - rect.left
+  offsetY = clientY - rect.top
+  draggingPath.value = entry.path
+  previewPaths.value = props.entries.map((e) => e.path)
+  ghostBox.value = {
+    entry,
+    x: clientX - offsetX,
+    y: clientY - offsetY,
+    width: rect.width,
+    height: rect.height,
+  }
+  hideHoverTooltip()
+  emit('dragging-change', true)
+}
+
+function onItemPointerDown(entry: FileEntry, e: PointerEvent) {
+  hideHoverTooltip()
+  if (e.button !== 0) return
+  pendingEntry = entry
+  downX = e.clientX
+  downY = e.clientY
+  didMove = false
+
+  if (!props.allowReorder || props.entries.length < 2) return
+  window.clearTimeout(armTimer)
+  armTimer = window.setTimeout(() => {
+    if (pendingEntry && pendingEntry.path === entry.path) {
+      activateDrag(entry, downX, downY)
+    }
+  }, 180)
+}
+
+function onWindowPointerMove(e: PointerEvent) {
+  if (!pendingEntry && !draggingPath.value) return
+
+  if (!draggingPath.value && pendingEntry) {
+    const dist = Math.hypot(e.clientX - downX, e.clientY - downY)
+    if (dist > 6) {
+      window.clearTimeout(armTimer)
+      if (props.allowReorder && props.entries.length >= 2) {
+        activateDrag(pendingEntry, e.clientX, e.clientY)
+      }
+    }
+    return
+  }
+
+  const activePath = draggingPath.value
+  const current = previewPaths.value
+  if (!activePath || !current || !ghostBox.value) return
+  didMove = true
+
+  ghostBox.value = {
+    ...ghostBox.value,
+    x: e.clientX - offsetX,
+    y: e.clientY - offsetY,
+  }
+
+  // 计算目标插入索引：网格支持 2D 最近格点中心，列表支持垂直中线
+  let bestTargetPath: string | null = null
+  let insertAfter = false
+
+  if (props.viewMode === 'grid') {
+    let minDist = Infinity
+    for (const p of current) {
+      if (p === activePath) continue
+      const el = itemElMap.get(p)
+      if (!el) continue
+      const rect = el.getBoundingClientRect()
+      const cx = rect.left + rect.width / 2
+      const cy = rect.top + rect.height / 2
+      const d = Math.hypot(e.clientX - cx, e.clientY - cy)
+      if (d < minDist) {
+        minDist = d
+        bestTargetPath = p
+        insertAfter = e.clientX > cx
+      }
+    }
+  } else {
+    for (const p of current) {
+      if (p === activePath) continue
+      const el = itemElMap.get(p)
+      if (!el) continue
+      const rect = el.getBoundingClientRect()
+      if (e.clientY < rect.top + rect.height / 2) {
+        bestTargetPath = p
+        insertAfter = false
+        break
+      }
+    }
+  }
+
+  const withoutActive = current.filter((p) => p !== activePath)
+  let insertIdx = withoutActive.length
+  if (bestTargetPath) {
+    const idx = withoutActive.indexOf(bestTargetPath)
+    if (idx !== -1) {
+      insertIdx = insertAfter ? idx + 1 : idx
+    }
+  }
+  withoutActive.splice(insertIdx, 0, activePath)
+
+  if (withoutActive.join('|') !== current.join('|')) {
+    previewPaths.value = withoutActive
+  }
+}
+
+function onWindowPointerUp(e: PointerEvent) {
+  window.clearTimeout(armTimer)
+  const clicked = pendingEntry
+  const activePath = draggingPath.value
+  const finalPaths = previewPaths.value
+
+  pendingEntry = null
+  draggingPath.value = null
+  ghostBox.value = null
+
+  if (activePath) {
+    emit('dragging-change', false)
+    if (finalPaths) {
+      const original = props.entries.map((item) => item.path)
+      if (finalPaths.join('|') !== original.join('|')) {
+        const entryMap = new Map(props.entries.map((item) => [item.path, item.fileName]))
+        const orderedNames = finalPaths
+          .map((p) => entryMap.get(p))
+          .filter((n): n is string => Boolean(n))
+        previewPaths.value = null
+        emit('reorder', orderedNames)
+        return
+      }
+    }
+    previewPaths.value = null
+    return
+  }
+
+  previewPaths.value = null
+  if (clicked && !didMove && e.button === 0) {
+    emit('open', clicked, e)
+  }
+}
+
+onMounted(() => {
+  window.addEventListener('pointermove', onWindowPointerMove)
+  window.addEventListener('pointerup', onWindowPointerUp)
+  window.addEventListener('pointercancel', onWindowPointerUp)
+})
+
+onBeforeUnmount(() => {
+  window.clearTimeout(tooltipTimer)
+  window.clearTimeout(armTimer)
+  window.removeEventListener('pointermove', onWindowPointerMove)
+  window.removeEventListener('pointerup', onWindowPointerUp)
+  window.removeEventListener('pointercancel', onWindowPointerUp)
+})
 </script>
 
 <template>
-  <!-- 网格视图（每行 4 列，高清图标 + 单行省略） -->
-  <div v-if="viewMode === 'grid'" class="grid grid-cols-4 gap-1.5">
+  <!-- 网格视图（每行 4 列，最多 2 行文件名 + FLIP 动画） -->
+  <TransitionGroup
+    v-if="viewMode === 'grid'"
+    name="sp-sort"
+    tag="div"
+    class="grid grid-cols-4 gap-1.5"
+  >
     <button
-      v-for="entry in entries"
+      v-for="entry in displayEntries"
       :key="entry.path"
+      :ref="(el) => setItemRef(entry.path, el)"
       type="button"
-      class="group flex flex-col items-center gap-1 rounded-[var(--sp-radius-control)] px-1.5 py-2 text-center transition-all duration-120 hover:bg-[var(--sp-surface-subtle-hover)] active:scale-95 cursor-pointer"
-      @click="emit('open', entry, $event)"
-      @contextmenu.stop.prevent="emit('contextmenu', entry, $event)"
+      class="group flex flex-col items-center gap-1 rounded-[var(--sp-radius-control)] px-1.5 py-2 text-center transition-colors duration-120 cursor-pointer touch-none"
+      :class="
+        draggingPath === entry.path
+          ? 'border border-dashed border-[var(--sp-accent)] bg-[var(--sp-accent-soft)] opacity-35'
+          : 'hover:bg-[var(--sp-surface-subtle-hover)] active:scale-95'
+      "
+      @mouseenter="onItemMouseEnter(entry, $event)"
+      @mouseleave="hideHoverTooltip"
+      @pointerdown="onItemPointerDown(entry, $event)"
+      @contextmenu.stop.prevent="hideHoverTooltip(); emit('contextmenu', entry, $event)"
     >
       <div class="flex h-8 w-8 items-center justify-center">
         <img
@@ -59,21 +336,34 @@ function formatDate(ms: number): string {
           class="h-6 w-6 text-[var(--sp-text-secondary)]"
         />
       </div>
-      <span class="w-full truncate text-[11px] leading-tight text-[var(--sp-text-primary)]">
+      <span class="line-clamp-2 min-h-[28px] w-full break-all text-[11px] leading-[1.28] text-[var(--sp-text-primary)]">
         {{ entry.name }}
       </span>
     </button>
-  </div>
+  </TransitionGroup>
 
   <!-- 列表视图 -->
-  <div v-else class="space-y-1">
+  <TransitionGroup
+    v-else
+    name="sp-sort"
+    tag="div"
+    class="space-y-1"
+  >
     <button
-      v-for="entry in entries"
+      v-for="entry in displayEntries"
       :key="entry.path"
+      :ref="(el) => setItemRef(entry.path, el)"
       type="button"
-      class="group flex w-full items-center gap-2.5 rounded-[var(--sp-radius-control)] px-2 py-1.5 text-left transition-colors duration-120 hover:bg-[var(--sp-surface-subtle-hover)] cursor-pointer"
-      @click="emit('open', entry, $event)"
-      @contextmenu.stop.prevent="emit('contextmenu', entry, $event)"
+      class="group flex w-full items-center gap-2.5 rounded-[var(--sp-radius-control)] px-2 py-1.5 text-left transition-colors duration-120 cursor-pointer touch-none"
+      :class="
+        draggingPath === entry.path
+          ? 'border border-dashed border-[var(--sp-accent)] bg-[var(--sp-accent-soft)] opacity-35'
+          : 'hover:bg-[var(--sp-surface-subtle-hover)]'
+      "
+      @mouseenter="onItemMouseEnter(entry, $event)"
+      @mouseleave="hideHoverTooltip"
+      @pointerdown="onItemPointerDown(entry, $event)"
+      @contextmenu.stop.prevent="hideHoverTooltip(); emit('contextmenu', entry, $event)"
     >
       <div class="flex h-5 w-5 shrink-0 items-center justify-center">
         <img
@@ -103,5 +393,86 @@ function formatDate(ms: number): string {
         {{ entry.isDir ? formatDate(entry.modifiedMs) : formatSize(entry.sizeBytes) }}
       </span>
     </button>
-  </div>
+  </TransitionGroup>
+
+  <!-- 拖动跟手浮层幽灵 -->
+  <Teleport to="body">
+    <div
+      v-if="ghostBox"
+      class="sp-popover-surface pointer-events-none fixed left-0 top-0 z-[75] rounded-[var(--sp-radius-control)] border border-[var(--sp-accent)] shadow-2xl"
+      :style="{
+        width: `${ghostBox.width}px`,
+        height: `${ghostBox.height}px`,
+        transform: `translate3d(${ghostBox.x}px, ${ghostBox.y}px, 0) scale(1.04)`,
+      }"
+    >
+      <div
+        v-if="viewMode === 'grid'"
+        class="flex h-full w-full flex-col items-center justify-center gap-1 px-1.5 py-2 text-center"
+      >
+        <img
+          v-if="getIcon(ghostBox.entry.path)"
+          :src="getIcon(ghostBox.entry.path)"
+          alt=""
+          class="h-8 w-8 object-contain"
+          draggable="false"
+        />
+        <Folder
+          v-else-if="ghostBox.entry.isDir"
+          class="h-6 w-6 text-[var(--sp-accent)]"
+        />
+        <FileText v-else class="h-6 w-6 text-[var(--sp-text-secondary)]" />
+        <span class="line-clamp-2 w-full break-all text-[11px] leading-[1.28] text-[var(--sp-text-primary)]">
+          {{ ghostBox.entry.name }}
+        </span>
+      </div>
+
+      <div v-else class="flex h-full w-full items-center gap-2.5 px-2">
+        <img
+          v-if="getIcon(ghostBox.entry.path)"
+          :src="getIcon(ghostBox.entry.path)"
+          alt=""
+          class="h-5 w-5 shrink-0 object-contain"
+          draggable="false"
+        />
+        <Folder
+          v-else-if="ghostBox.entry.isDir"
+          class="h-4 w-4 shrink-0 text-[var(--sp-accent)]"
+        />
+        <FileText v-else class="h-4 w-4 shrink-0 text-[var(--sp-text-secondary)]" />
+        <span class="truncate text-xs font-medium text-[var(--sp-text-primary)]">
+          {{ ghostBox.entry.name }}
+        </span>
+      </div>
+    </div>
+  </Teleport>
+
+  <!-- 悬浮完整文件名与信息气泡（防裁切自动定位） -->
+  <Teleport to="body">
+    <Transition
+      enter-active-class="transition duration-130 ease-out"
+      enter-from-class="opacity-0 scale-95"
+      enter-to-class="opacity-100 scale-100"
+      leave-active-class="transition duration-90 ease-in"
+      leave-from-class="opacity-100 scale-100"
+      leave-to-class="opacity-0 scale-95"
+    >
+      <div
+        v-if="hoverTooltip.visible"
+        class="sp-popover-surface pointer-events-none fixed z-[85] max-w-[240px] rounded-[9px] px-2.5 py-1.5"
+        :style="{
+          left: `${hoverTooltip.x}px`,
+          top: `${hoverTooltip.y}px`,
+          transform: hoverTooltip.below ? 'translateY(0)' : 'translateY(-100%)',
+        }"
+      >
+        <div class="break-all text-[11.5px] font-medium leading-snug text-[var(--sp-text-primary)]">
+          {{ hoverTooltip.name }}
+        </div>
+        <div class="mt-0.5 text-[10px] text-[var(--sp-text-muted)]">
+          {{ hoverTooltip.meta }}
+        </div>
+      </div>
+    </Transition>
+  </Teleport>
 </template>

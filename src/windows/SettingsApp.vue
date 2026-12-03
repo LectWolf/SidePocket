@@ -88,8 +88,8 @@ const dockOptions: { value: DockSide; label: string }[] = [
 ]
 
 const dropModeOptions = [
-  { value: 'move', label: '移入空间（按 Ctrl 复制）' },
-  { value: 'copy', label: '复制进空间' },
+  { value: 'move', label: '默认移入' },
+  { value: 'copy', label: '默认复制' },
 ]
 
 const monitorOptions = computed<SelectOption[]>(() => {
@@ -729,7 +729,7 @@ onBeforeUnmount(() => {
                     拖入文件默认行为
                   </div>
                   <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
-                    从程序安装目录拖入 .exe 时将始终自动创建 .lnk 快捷方式以防损坏原软件
+                    拖入时按住 Ctrl 可临时复制；从程序安装目录拖入 .exe 始终自动创建 .lnk 快捷方式
                   </div>
                 </div>
                 <SpSegmented
