@@ -1,0 +1,28 @@
+[package]
+name = "sidepocket"
+version = "0.1.0"
+description = "轻量、美观、可扩展的 Windows 侧栏桌面收纳与快捷空间工具"
+authors = ["LectWolf"]
+edition = "2021"
+
+[lib]
+name = "sidepocket_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+window-vibrancy = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+] }

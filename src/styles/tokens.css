@@ -1,0 +1,80 @@
+:root,
+:root[data-theme='dark'] {
+  color-scheme: dark;
+
+  --sp-drawer-bg: rgba(24, 25, 31, 0.84);
+  --sp-drawer-border: rgba(255, 255, 255, 0.085);
+  --sp-handle-bg: rgba(34, 36, 44, 0.82);
+  --sp-handle-border: rgba(255, 255, 255, 0.14);
+
+  --sp-card-bg: rgba(39, 41, 49, 0.72);
+  --sp-card-bg-hover: rgba(48, 51, 61, 0.84);
+  --sp-card-border: rgba(255, 255, 255, 0.065);
+
+  --sp-surface-elevated: rgba(32, 34, 41, 0.94);
+  --sp-surface-subtle: rgba(255, 255, 255, 0.05);
+  --sp-surface-subtle-hover: rgba(255, 255, 255, 0.095);
+  --sp-surface-active: rgba(255, 255, 255, 0.13);
+
+  --sp-text-primary: rgba(245, 247, 252, 0.96);
+  --sp-text-secondary: rgba(196, 202, 214, 0.78);
+  --sp-text-muted: rgba(154, 162, 178, 0.58);
+
+  --sp-accent: #4f7cff;
+  --sp-accent-hover: #648cff;
+  --sp-accent-soft: rgba(79, 124, 255, 0.16);
+  --sp-accent-text: #95b2ff;
+
+  --sp-success: #34d399;
+  --sp-success-soft: rgba(52, 211, 153, 0.15);
+  --sp-warning: #fbbf24;
+  --sp-warning-soft: rgba(251, 191, 36, 0.15);
+  --sp-danger: #f87171;
+  --sp-danger-soft: rgba(248, 113, 113, 0.15);
+
+  --sp-scrollbar-thumb: rgba(255, 255, 255, 0.22);
+  --sp-scrollbar-thumb-hover: rgba(255, 255, 255, 0.38);
+
+  --sp-shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.25);
+  --sp-shadow-lg: 0 18px 42px rgba(0, 0, 0, 0.45);
+}
+
+:root[data-theme='light'] {
+  color-scheme: light;
+
+  --sp-drawer-bg: rgba(246, 247, 251, 0.86);
+  --sp-drawer-border: rgba(15, 23, 42, 0.09);
+  --sp-handle-bg: rgba(248, 249, 252, 0.88);
+  --sp-handle-border: rgba(15, 23, 42, 0.12);
+
+  --sp-card-bg: rgba(255, 255, 255, 0.78);
+  --sp-card-bg-hover: rgba(255, 255, 255, 0.94);
+  --sp-card-border: rgba(15, 23, 42, 0.075);
+
+  --sp-surface-elevated: rgba(255, 255, 255, 0.96);
+  --sp-surface-subtle: rgba(15, 23, 42, 0.045);
+  --sp-surface-subtle-hover: rgba(15, 23, 42, 0.08);
+  --sp-surface-active: rgba(15, 23, 42, 0.12);
+
+  --sp-text-primary: rgba(15, 23, 42, 0.94);
+  --sp-text-secondary: rgba(51, 65, 85, 0.8);
+  --sp-text-muted: rgba(100, 116, 139, 0.68);
+
+  --sp-accent: #3b6bff;
+  --sp-accent-hover: #2d5cf2;
+  --sp-accent-soft: rgba(59, 107, 255, 0.12);
+  --sp-accent-text: #2753db;
+
+  --sp-success: #059669;
+  --sp-success-soft: rgba(5, 150, 105, 0.12);
+  --sp-warning: #d97706;
+  --sp-warning-soft: rgba(217, 119, 6, 0.12);
+  --sp-danger: #dc2626;
+  --sp-danger-soft: rgba(220, 38, 38, 0.11);
+
+  --sp-scrollbar-thumb: rgba(15, 23, 42, 0.2);
+  --sp-scrollbar-thumb-hover: rgba(15, 23, 42, 0.36);
+
+  --sp-shadow-sm: 0 2px 10px rgba(15, 23, 42, 0.06);
+  --sp-shadow-lg: 0 18px 42px rgba(15, 23, 42, 0.14);
+}
