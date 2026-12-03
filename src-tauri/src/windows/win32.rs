@@ -1,6 +1,6 @@
 use tauri::WebviewWindow;
 
-use crate::storage::models::MonitorDescriptor;
+use crate::storage::models::{MonitorDescriptor, RunningWindowInfo};
 
 #[derive(Debug, Clone)]
 pub struct MonitorInfo {
@@ -57,9 +57,12 @@ impl MonitorInfo {
 
 #[cfg(target_os = "windows")]
 mod imp {
-    use super::MonitorInfo;
+    use super::{MonitorInfo, RunningWindowInfo};
+    use std::collections::HashSet;
     use std::ffi::c_void;
     use std::path::Path;
+    use std::thread;
+    use std::time::{Duration, Instant};
     use tauri::WebviewWindow;
     use windows::core::PWSTR;
     use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, POINT, RECT};
@@ -76,15 +79,20 @@ mod imp {
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON,
+    };
     use windows::Win32::UI::Shell::{
         SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE,
         QUNS_RUNNING_D3D_FULL_SCREEN,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
+        EnumWindows, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow,
+        GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
         GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetWindowLongPtrW, SetWindowPos,
-        ShowWindow, GWL_EXSTYLE, MONITORINFOF_PRIMARY, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+        ShowWindow, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, MONITORINFOF_PRIMARY, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, WS_EX_APPWINDOW,
+        WS_EX_TOOLWINDOW,
     };
 
     fn extract_monitor_info(hmonitor: HMONITOR) -> Option<MonitorInfo> {
@@ -310,8 +318,7 @@ mod imp {
         pid
     }
 
-    pub fn get_foreground_process_name() -> Option<String> {
-        let hwnd = unsafe { GetForegroundWindow() };
+    fn get_process_name_by_hwnd(hwnd: HWND) -> Option<String> {
         if hwnd.0.is_null() {
             return None;
         }
@@ -338,6 +345,138 @@ mod imp {
                     .file_name()
                     .map(|n| n.to_string_lossy().to_lowercase());
             }
+        }
+        None
+    }
+
+    pub fn get_foreground_process_name() -> Option<String> {
+        let hwnd = unsafe { GetForegroundWindow() };
+        get_process_name_by_hwnd(hwnd)
+    }
+
+    fn get_window_title(hwnd: HWND) -> String {
+        let len = unsafe { GetWindowTextLengthW(hwnd) };
+        if len <= 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; (len + 1) as usize];
+        let copied = unsafe { GetWindowTextW(hwnd, &mut buf) };
+        if copied > 0 {
+            String::from_utf16_lossy(&buf[..copied as usize])
+        } else {
+            String::new()
+        }
+    }
+
+    fn is_ignored_shell_process(proc_name: &str) -> bool {
+        matches!(
+            proc_name,
+            "textinputhost.exe"
+                | "shellexperiencehost.exe"
+                | "searchhost.exe"
+                | "startmenuexperiencehost.exe"
+                | "lockapp.exe"
+                | "applicationframehost.exe"
+        )
+    }
+
+    struct EnumWindowsCtx {
+        seen: HashSet<String>,
+        results: Vec<RunningWindowInfo>,
+    }
+
+    unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if (ex_style & WS_EX_TOOLWINDOW.0 as isize) != 0 {
+            return BOOL(1);
+        }
+        let title = get_window_title(hwnd);
+        if title.trim().is_empty() {
+            return BOOL(1);
+        }
+        let cls = get_window_class(hwnd);
+        if is_shell_or_desktop_class(&cls) {
+            return BOOL(1);
+        }
+        let Some(proc_name) = get_process_name_by_hwnd(hwnd) else {
+            return BOOL(1);
+        };
+        if is_ignored_shell_process(&proc_name) {
+            return BOOL(1);
+        }
+        let ctx = &mut *(lparam.0 as *mut EnumWindowsCtx);
+        if ctx.seen.insert(proc_name.clone()) {
+            ctx.results.push(RunningWindowInfo {
+                process_name: proc_name,
+                window_title: title,
+            });
+        }
+        BOOL(1)
+    }
+
+    pub fn list_running_windows() -> Vec<RunningWindowInfo> {
+        let mut ctx = EnumWindowsCtx {
+            seen: HashSet::new(),
+            results: Vec::new(),
+        };
+        unsafe {
+            let _ = EnumWindows(
+                Some(enum_windows_proc),
+                LPARAM((&mut ctx as *mut EnumWindowsCtx) as isize),
+            );
+        }
+        ctx.results
+            .sort_by(|a, b| a.window_title.to_lowercase().cmp(&b.window_title.to_lowercase()));
+        ctx.results
+    }
+
+    fn is_key_down(vk: u16) -> bool {
+        unsafe { (GetAsyncKeyState(i32::from(vk)) as u16 & 0x8000) != 0 }
+    }
+
+    pub fn capture_window_by_click(timeout_ms: u64) -> Option<RunningWindowInfo> {
+        // 先等待触发「点击捕获」按钮时的鼠标左键抬起
+        let release_deadline = Instant::now() + Duration::from_millis(800);
+        while is_key_down(VK_LBUTTON.0) && Instant::now() < release_deadline {
+            thread::sleep(Duration::from_millis(16));
+        }
+        thread::sleep(Duration::from_millis(80));
+
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        while Instant::now() < deadline {
+            if is_key_down(VK_ESCAPE.0) || is_key_down(VK_RBUTTON.0) {
+                return None;
+            }
+            if is_key_down(VK_LBUTTON.0) {
+                let Some((cx, cy)) = get_cursor_pos() else {
+                    return None;
+                };
+                let hit = unsafe { WindowFromPoint(POINT { x: cx, y: cy }) };
+                if hit.0.is_null() {
+                    return None;
+                }
+                let root = unsafe { GetAncestor(hit, GA_ROOT) };
+                let target = if root.0.is_null() { hit } else { root };
+                if let Some(proc_name) = get_process_name_by_hwnd(target) {
+                    let cls = get_window_class(target);
+                    if !is_shell_or_desktop_class(&cls) {
+                        let title = get_window_title(target);
+                        return Some(RunningWindowInfo {
+                            window_title: if title.trim().is_empty() {
+                                proc_name.clone()
+                            } else {
+                                title
+                            },
+                            process_name: proc_name,
+                        });
+                    }
+                }
+                return None;
+            }
+            thread::sleep(Duration::from_millis(20));
         }
         None
     }
@@ -396,7 +535,7 @@ mod imp {
 
 #[cfg(not(target_os = "windows"))]
 mod imp {
-    use super::MonitorInfo;
+    use super::{MonitorInfo, RunningWindowInfo};
     use tauri::WebviewWindow;
 
     pub fn list_monitors() -> Vec<MonitorInfo> {
@@ -440,6 +579,14 @@ mod imp {
     }
 
     pub fn get_foreground_process_name() -> Option<String> {
+        None
+    }
+
+    pub fn list_running_windows() -> Vec<RunningWindowInfo> {
+        Vec::new()
+    }
+
+    pub fn capture_window_by_click(_timeout_ms: u64) -> Option<RunningWindowInfo> {
         None
     }
 
@@ -501,6 +648,14 @@ pub fn apply_dwm_appearance(
 
 pub fn get_foreground_process_name() -> Option<String> {
     imp::get_foreground_process_name()
+}
+
+pub fn list_running_windows() -> Vec<RunningWindowInfo> {
+    imp::list_running_windows()
+}
+
+pub fn capture_window_by_click(timeout_ms: u64) -> Option<RunningWindowInfo> {
+    imp::capture_window_by_click(timeout_ms)
 }
 
 pub fn is_fullscreen_active(target_monitor: &MonitorInfo) -> bool {

@@ -46,6 +46,13 @@ pub struct MonitorDescriptor {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RunningWindowInfo {
+    pub process_name: String,
+    pub window_title: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SettingsData {
     pub schema_version: u32,
     pub dock_side: DockSide,

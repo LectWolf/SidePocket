@@ -2,7 +2,10 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   AlertTriangle,
+  AppWindow,
   Archive,
+  Check,
+  Crosshair,
   Database,
   Download,
   Eye,
@@ -11,6 +14,7 @@ import {
   Plus,
   Power,
   Puzzle,
+  RefreshCw,
   RotateCcw,
   Search,
   ShieldCheck,
@@ -21,6 +25,7 @@ import {
 import SidePocketMark from '@/components/common/SidePocketMark.vue'
 import SpButton from '@/components/ui/SpButton.vue'
 import SpHotkeyRecorder from '@/components/ui/SpHotkeyRecorder.vue'
+import SpIconButton from '@/components/ui/SpIconButton.vue'
 import SpInput from '@/components/ui/SpInput.vue'
 import SpModal from '@/components/ui/SpModal.vue'
 import SpRecoveryModal from '@/components/ui/SpRecoveryModal.vue'
@@ -33,7 +38,13 @@ import SpWindowBar from '@/components/ui/SpWindowBar.vue'
 import { useToast } from '@/composables/useToast'
 import { ipc } from '@/services/ipc'
 import { useAppStore } from '@/stores/app'
-import type { BackupSummary, DockSide, ThemeMode, VisibilityPolicy } from '@/types/app'
+import type {
+  BackupSummary,
+  DockSide,
+  RunningWindowInfo,
+  ThemeMode,
+  VisibilityPolicy,
+} from '@/types/app'
 
 type SectionId = 'general' | 'appearance' | 'display' | 'storage' | 'plugins'
 
@@ -43,6 +54,10 @@ const toast = useToast()
 const activeSection = ref<SectionId>('general')
 const exitConfirmVisible = ref(false)
 const processInput = ref('')
+const windowPickerVisible = ref(false)
+const windowSearch = ref('')
+const runningWindows = ref<RunningWindowInfo[]>([])
+const capturingWindow = ref(false)
 const backups = ref<BackupSummary[]>([])
 const backupBusy = ref(false)
 const restoreTarget = ref<BackupSummary | null>(null)
@@ -175,6 +190,66 @@ async function removeExcludedProcess(proc: string) {
   await store.setExcludedProcesses(
     store.state.excludedProcesses.filter((p) => p !== proc),
   )
+}
+
+const filteredRunningWindows = computed(() => {
+  const q = windowSearch.value.trim().toLowerCase()
+  if (!q) return runningWindows.value
+  return runningWindows.value.filter(
+    (w) =>
+      w.windowTitle.toLowerCase().includes(q) ||
+      w.processName.toLowerCase().includes(q),
+  )
+})
+
+async function refreshRunningWindows() {
+  runningWindows.value = await ipc.listRunningWindows()
+}
+
+async function openWindowPicker() {
+  windowSearch.value = ''
+  await refreshRunningWindows()
+  windowPickerVisible.value = true
+}
+
+async function toggleWindowInBlacklist(win: RunningWindowInfo) {
+  const exists = store.state.excludedProcesses.includes(win.processName)
+  if (exists) {
+    await removeExcludedProcess(win.processName)
+    toast.show(`已从黑名单移除 ${win.processName}`)
+  } else {
+    await store.setExcludedProcesses([...store.state.excludedProcesses, win.processName])
+    toast.show(`已添加避让进程 ${win.processName}`, 'success')
+  }
+}
+
+async function handleCaptureWindow() {
+  if (capturingWindow.value) return
+  capturingWindow.value = true
+  try {
+    const captured = await ipc.captureWindowProcess()
+    if (!captured) {
+      toast.show('已取消窗口捕获')
+      return
+    }
+    if (!store.state.excludedProcesses.includes(captured.processName)) {
+      await store.setExcludedProcesses([
+        ...store.state.excludedProcesses,
+        captured.processName,
+      ])
+      toast.show(
+        `已捕获并添加：${captured.windowTitle} (${captured.processName})`,
+        'success',
+        3200,
+      )
+    } else {
+      toast.show(`${captured.processName} 已在黑名单中`)
+    }
+  } catch (err) {
+    toast.show(String(err), 'danger')
+  } finally {
+    capturingWindow.value = false
+  }
 }
 
 async function handleCreateBackup() {
@@ -503,19 +578,37 @@ onBeforeUnmount(() => {
 
             <!-- 进程避让黑名单 -->
             <div class="sp-glass-card space-y-3 rounded-[var(--sp-radius-card)] p-4">
-              <div>
-                <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
-                  应用避让黑名单
+              <div class="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
+                    应用避让黑名单
+                  </div>
+                  <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
+                    当以下进程位于前台窗口时自动隐藏悬浮胶囊（点击屏幕窗口或直接从列表勾选）
+                  </div>
                 </div>
-                <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
-                  当以下进程位于前台窗口时自动隐藏悬浮胶囊（输入进程名，如 vlc.exe）
+
+                <div class="flex shrink-0 items-center gap-1.5">
+                  <SpButton size="sm" variant="secondary" @click="openWindowPicker">
+                    <AppWindow class="h-3.5 w-3.5" />
+                    <span>选择窗口</span>
+                  </SpButton>
+                  <SpButton
+                    size="sm"
+                    variant="primary"
+                    :disabled="capturingWindow"
+                    @click="handleCaptureWindow"
+                  >
+                    <Crosshair class="h-3.5 w-3.5" />
+                    <span>{{ capturingWindow ? '等待点击...' : '点击捕获' }}</span>
+                  </SpButton>
                 </div>
               </div>
 
               <div class="flex items-center gap-2">
                 <SpInput
                   v-model="processInput"
-                  placeholder="输入进程名（如 obs64.exe 或 game.exe）..."
+                  placeholder="或手动输入进程名（如 obs64.exe、game.exe）..."
                   @keydown.enter="addExcludedProcess"
                 />
                 <SpButton variant="secondary" size="sm" @click="addExcludedProcess">
@@ -730,6 +823,77 @@ onBeforeUnmount(() => {
       <template #footer>
         <SpButton variant="ghost" @click="exitConfirmVisible = false">取消</SpButton>
         <SpButton variant="danger" @click="store.exitApp()">确认退出</SpButton>
+      </template>
+    </SpModal>
+
+    <SpModal
+      :visible="windowPickerVisible"
+      title="选择正在运行的窗口"
+      description="点击窗口条目即可将其进程加入或移出应用避让黑名单。"
+      width-class="max-w-[460px]"
+      @close="windowPickerVisible = false"
+    >
+      <div class="space-y-2.5">
+        <div class="flex items-center gap-2">
+          <SpInput v-model="windowSearch" placeholder="搜索窗口标题或进程名...">
+            <template #prefix>
+              <Search class="h-3.5 w-3.5" />
+            </template>
+          </SpInput>
+          <SpIconButton label="刷新窗口列表" @click="refreshRunningWindows">
+            <RefreshCw class="h-3.5 w-3.5" />
+          </SpIconButton>
+        </div>
+
+        <div class="max-h-64 space-y-1 overflow-y-auto pr-1">
+          <button
+            v-for="win in filteredRunningWindows"
+            :key="win.processName"
+            type="button"
+            class="flex w-full items-center justify-between gap-3 rounded-[var(--sp-radius-control)] border px-2.5 py-2 text-left transition-colors cursor-pointer"
+            :class="
+              store.state.excludedProcesses.includes(win.processName)
+                ? 'border-[var(--sp-accent)] bg-[var(--sp-accent-soft)]'
+                : 'border-[var(--sp-card-border)] bg-[var(--sp-surface-subtle)] hover:bg-[var(--sp-surface-subtle-hover)]'
+            "
+            @click="toggleWindowInBlacklist(win)"
+          >
+            <div class="min-w-0 flex-1">
+              <div class="truncate text-xs font-medium text-[var(--sp-text-primary)]">
+                {{ win.windowTitle }}
+              </div>
+              <div class="mt-0.5 truncate font-mono text-[10.5px] text-[var(--sp-text-muted)]">
+                {{ win.processName }}
+              </div>
+            </div>
+            <span
+              v-if="store.state.excludedProcesses.includes(win.processName)"
+              class="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--sp-accent)] px-2 py-0.5 text-[10.5px] font-medium text-white"
+            >
+              <Check class="h-3 w-3" />
+              <span>已添加</span>
+            </span>
+            <span
+              v-else
+              class="shrink-0 text-[11px] font-medium text-[var(--sp-text-secondary)]"
+            >
+              + 添加
+            </span>
+          </button>
+
+          <p
+            v-if="filteredRunningWindows.length === 0"
+            class="py-8 text-center text-xs text-[var(--sp-text-muted)]"
+          >
+            没有找到匹配的运行窗口
+          </p>
+        </div>
+      </div>
+
+      <template #footer>
+        <SpButton variant="primary" size="sm" @click="windowPickerVisible = false">
+          完成
+        </SpButton>
       </template>
     </SpModal>
 

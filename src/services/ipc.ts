@@ -5,6 +5,7 @@ import type {
   BackupSummary,
   CardInstance,
   DockSide,
+  RunningWindowInfo,
   ThemeMode,
   VisibilityPolicy,
 } from '@/types/app'
@@ -30,6 +31,9 @@ export const ipc = {
     invoke<void>('set_visibility_policy', { policy }),
   setExcludedProcesses: (processes: string[]) =>
     invoke<void>('set_excluded_processes', { processes }),
+  listRunningWindows: () => invoke<RunningWindowInfo[]>('list_running_windows'),
+  captureWindowProcess: () =>
+    invoke<RunningWindowInfo | null>('capture_window_process'),
   setGlobalShortcut: (shortcut: string) =>
     invoke<void>('set_global_shortcut', { shortcut }),
   setLaunchOnStartup: (enabled: boolean) =>

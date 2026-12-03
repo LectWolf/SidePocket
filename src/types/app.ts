@@ -12,6 +12,11 @@ export interface MonitorDescriptor {
   isPrimary: boolean
 }
 
+export interface RunningWindowInfo {
+  processName: string
+  windowTitle: string
+}
+
 export interface SpaceTab {
   id: string
   name: string

@@ -6,9 +6,10 @@ use crate::autostart;
 use crate::hotkey;
 use crate::state::{AppStateSnapshot, ManagedAppState};
 use crate::storage::models::{
-    BackupSummary, CardInstance, DockSide, RecoveryReport, ThemeMode, VisibilityPolicy,
+    BackupSummary, CardInstance, DockSide, RecoveryReport, RunningWindowInfo, ThemeMode,
+    VisibilityPolicy,
 };
-use crate::windows::manager;
+use crate::windows::{manager, win32};
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -90,6 +91,30 @@ pub fn set_visibility_policy(app: AppHandle, policy: VisibilityPolicy) {
 #[tauri::command]
 pub fn set_excluded_processes(app: AppHandle, processes: Vec<String>) {
     manager::set_excluded_processes(&app, processes);
+}
+
+#[tauri::command]
+pub fn list_running_windows() -> Vec<RunningWindowInfo> {
+    win32::list_running_windows()
+}
+
+#[tauri::command]
+pub async fn capture_window_process(app: AppHandle) -> Result<Option<RunningWindowInfo>, String> {
+    if let Some(settings_win) = app.get_webview_window("settings") {
+        let _ = settings_win.hide();
+    }
+
+    let result = tauri::async_runtime::spawn_blocking(|| win32::capture_window_by_click(15_000))
+        .await
+        .map_err(|e| format!("窗口捕获任务异常: {}", e))?;
+
+    if let Some(settings_win) = app.get_webview_window("settings") {
+        let _ = settings_win.unminimize();
+        let _ = settings_win.show();
+        let _ = settings_win.set_focus();
+    }
+
+    Ok(result)
 }
 
 #[tauri::command]

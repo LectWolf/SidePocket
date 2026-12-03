@@ -67,6 +67,8 @@ pub fn run() {
             commands::set_hover_to_open,
             commands::set_visibility_policy,
             commands::set_excluded_processes,
+            commands::list_running_windows,
+            commands::capture_window_process,
             commands::set_global_shortcut,
             commands::set_launch_on_startup,
             commands::set_theme_mode,

@@ -7,8 +7,8 @@ use crate::storage::models::VisibilityPolicy;
 use crate::windows::{manager, win32};
 use crate::windows::win32::MonitorInfo;
 
-const MOUSE_LEAVE_GRACE_MS: u128 = 380;
-const MOUSE_LEAVE_CLOSE_DELAY_MS: u64 = 260;
+const MOUSE_LEAVE_GRACE_MS: u128 = 200;
+const MOUSE_LEAVE_CLOSE_DELAY_MS: u64 = 80;
 
 fn now_ms() -> u128 {
     SystemTime::now()
@@ -83,7 +83,7 @@ pub fn start_visibility_watcher(app: AppHandle) {
                     && now_ms().saturating_sub(last_open_ms) > MOUSE_LEAVE_GRACE_MS
                 {
                     if let Some(drawer_win) = app.get_webview_window("drawer") {
-                        let inside = win32::is_cursor_inside_window(&drawer_win, 14);
+                        let inside = win32::is_cursor_inside_window(&drawer_win, 4);
                         if inside {
                             outside_since = None;
                             if !pointer_entered {
@@ -104,7 +104,7 @@ pub fn start_visibility_watcher(app: AppHandle) {
                     outside_since = None;
                 }
 
-                thread::sleep(Duration::from_millis(100));
+                thread::sleep(Duration::from_millis(40));
                 continue;
             }
 

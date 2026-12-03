@@ -458,7 +458,7 @@ onBeforeUnmount(() => {
   <!-- 严格在当前显示器工作区内裁剪的 GPU 滑出容器，绝不跨屏溢出 -->
   <div class="h-full w-full overflow-hidden">
     <aside
-      class="flex h-full w-full flex-col overflow-hidden rounded-none border-y-0 transition-transform duration-160 ease-[cubic-bezier(0.16,1,0.3,1)]"
+      class="flex h-full w-full flex-col overflow-hidden rounded-none border-y-0 transition-transform duration-140 ease-[cubic-bezier(0.16,1,0.3,1)]"
       :class="[
         store.state.dockSide === 'right'
           ? 'border-l border-r-0 border-[var(--sp-drawer-border)]'
