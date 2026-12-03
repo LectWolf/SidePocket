@@ -134,6 +134,8 @@ export interface CardSDK {
   onCardAction: (cb: (actionId: string) => void | Promise<void>) => () => void
   getTheme: () => EffectiveTheme
   onThemeChange: (cb: (theme: EffectiveTheme) => void) => () => void
+  isVisible: () => boolean
+  onVisibilityChange: (cb: (visible: boolean) => void) => () => void
 }
 
 export interface PluginModule {
@@ -147,6 +149,8 @@ export function createCardSdk(opts: {
   permissions: string[]
   getTheme: () => EffectiveTheme
   subscribeTheme: (cb: (theme: EffectiveTheme) => void) => () => void
+  isVisible: () => boolean
+  subscribeVisibility: (cb: (visible: boolean) => void) => () => void
   getConfig: () => Record<string, unknown>
   subscribeConfig: (cb: (config: Record<string, unknown>) => void) => () => void
   patchConfig: (patch: Record<string, unknown>) => Promise<void>
@@ -465,6 +469,8 @@ export function createCardSdk(opts: {
     onCardAction: opts.registerCardAction,
     getTheme: opts.getTheme,
     onThemeChange: opts.subscribeTheme,
+    isVisible: opts.isVisible,
+    onVisibilityChange: opts.subscribeVisibility,
   }
 }
 

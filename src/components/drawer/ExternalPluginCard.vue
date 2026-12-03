@@ -18,6 +18,7 @@ const props = defineProps<{
   card: CardInstance
   theme: EffectiveTheme
   disabled?: boolean
+  visible?: boolean
   registerDropHandler?: (
     cardId: string,
     handler: ((payload: RichDropPayload) => void | Promise<void>) | null,
@@ -49,10 +50,12 @@ let shadowRoot: ShadowRoot | null = null
 let activeMod: PluginModule | null = null
 let themeListeners = new Set<(t: EffectiveTheme) => void>()
 let configListeners = new Set<(cfg: Record<string, unknown>) => void>()
+let visibilityListeners = new Set<(v: boolean) => void>()
 
 async function cleanupActiveModule() {
   themeListeners.clear()
   configListeners.clear()
+  visibilityListeners.clear()
   props.registerDropHandler?.(props.card.id, null)
   props.registerActionHandler?.(props.card.id, null)
   props.registerContextMenu?.(props.card.id, null)
@@ -110,6 +113,11 @@ async function mountPlugin() {
       subscribeTheme: (cb) => {
         themeListeners.add(cb)
         return () => themeListeners.delete(cb)
+      },
+      isVisible: () => props.visible ?? true,
+      subscribeVisibility: (cb) => {
+        visibilityListeners.add(cb)
+        return () => visibilityListeners.delete(cb)
       },
       getConfig: () => props.card.config ?? {},
       subscribeConfig: (cb) => {
@@ -187,6 +195,19 @@ watch(
     }
   },
   { deep: true },
+)
+
+watch(
+  () => props.visible ?? true,
+  (nextVis) => {
+    for (const cb of visibilityListeners) {
+      try {
+        cb(nextVis)
+      } catch {
+        // ignore listener failure
+      }
+    }
+  },
 )
 
 watch(

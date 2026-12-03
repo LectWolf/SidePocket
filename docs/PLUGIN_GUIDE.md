@@ -55,6 +55,7 @@ my.awesome-plugin/
 ### 卡片状态与通用菜单/弹窗
 - `sdk.cardId` / `sdk.pluginId`
 - `sdk.getTheme()` / `sdk.onThemeChange(cb)`
+- `sdk.isVisible()` / `sdk.onVisibilityChange(cb)` — 侧栏收起或卡片折叠时为 `false`，用于暂停后台轮询与动画
 - `sdk.getConfig()` / `sdk.onConfigChange(cb)` / `sdk.updateConfig(patch)`
 - `sdk.onCardAction(cb)` — 接收卡片右键菜单触发的动作 ID
 - `sdk.contextMenu.setItems(items)` — 动态声明卡片标题栏/右键菜单扩展项（支持 `icon`、`header`、`divider`、`checked`、`danger`、`confirmLabel`）

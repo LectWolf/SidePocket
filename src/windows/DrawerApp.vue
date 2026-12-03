@@ -2632,6 +2632,7 @@ onBeforeUnmount(() => {
                   :card="card"
                   :theme="store.state.effectiveTheme"
                   :disabled="store.state.disabledPlugins.includes(card.pluginId)"
+                  :visible="store.state.drawerOpen && !card.collapsed"
                   :register-drop-handler="registerPluginDropHandler"
                   :register-action-handler="registerPluginActionHandler"
                   :register-context-menu="registerPluginContextMenu"
