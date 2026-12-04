@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Capability for SidePocket handle, drawer, and settings windows",
-  "windows": ["handle", "drawer", "settings", "launcher", "uninstall"],
+  "windows": ["handle", "drawer", "settings", "launcher", "uninstall", "notify"],
   "permissions": [
     "core:default",
     "core:event:default",

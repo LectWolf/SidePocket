@@ -27,6 +27,7 @@ export default defineConfig({
         settings: resolve(__dirname, 'settings.html'),
         launcher: resolve(__dirname, 'launcher.html'),
         uninstall: resolve(__dirname, 'uninstall.html'),
+        notify: resolve(__dirname, 'notify.html'),
       },
     },
   },

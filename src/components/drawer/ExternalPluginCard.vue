@@ -11,6 +11,7 @@ import type {
   PluginContextMenuItem,
   PluginDragStartPayload,
   PluginFormModalOptions,
+  PluginNotifyActionEvent,
   RichDropPayload,
 } from '@/types/app'
 
@@ -35,6 +36,14 @@ const props = defineProps<{
     onSelect: (actionId: string) => void | Promise<void>,
   ) => void
   openFormModal?: (options: PluginFormModalOptions) => Promise<Record<string, string> | null>
+  registerSearchHandler?: (
+    cardId: string,
+    handler: ((itemId: string) => void | Promise<void>) | null,
+  ) => void
+  registerNotifyActionHandler?: (
+    cardId: string,
+    handler: ((ev: PluginNotifyActionEvent) => void | Promise<void>) | null,
+  ) => void
 }>()
 
 const emit = defineEmits<{
@@ -64,6 +73,9 @@ async function cleanupActiveModule() {
   props.registerDropHandler?.(props.card.id, null)
   props.registerActionHandler?.(props.card.id, null)
   props.registerContextMenu?.(props.card.id, null)
+  props.registerSearchHandler?.(props.card.id, null)
+  props.registerNotifyActionHandler?.(props.card.id, null)
+  void ipc.pluginSearchSetItems(props.card.id, props.card.pluginId, []).catch(() => {})
   if (activeMod?.unmount) {
     try {
       await activeMod.unmount()
@@ -162,6 +174,18 @@ async function mountPlugin() {
         props.registerDropHandler?.(props.card.id, handler)
         return () => {
           props.registerDropHandler?.(props.card.id, null)
+        }
+      },
+      registerSearchExecute: (cb) => {
+        props.registerSearchHandler?.(props.card.id, cb)
+        return () => {
+          props.registerSearchHandler?.(props.card.id, null)
+        }
+      },
+      registerNotifyAction: (cb) => {
+        props.registerNotifyActionHandler?.(props.card.id, cb)
+        return () => {
+          props.registerNotifyActionHandler?.(props.card.id, null)
         }
       },
     })

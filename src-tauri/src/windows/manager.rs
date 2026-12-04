@@ -7,8 +7,11 @@ use tauri::{
     AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
 
+use crate::plugins::DispatchedNotification;
 use crate::state::{AppStateSnapshot, ManagedAppState};
-use crate::storage::models::{DockSide, EffectiveTheme, ThemeMode, VisibilityPolicy};
+use crate::storage::models::{
+    DockSide, EffectiveTheme, NotificationMode, NotificationPosition, ThemeMode, VisibilityPolicy,
+};
 use crate::windows::{visibility, win32};
 
 const HANDLE_LOGICAL_WIDTH: f64 = 34.0;
@@ -16,6 +19,8 @@ const HANDLE_LOGICAL_HEIGHT: f64 = 96.0;
 const HANDLE_MENU_LOGICAL_WIDTH: f64 = 288.0;
 const LAUNCHER_LOGICAL_WIDTH: f64 = 600.0;
 const LAUNCHER_LOGICAL_HEIGHT: f64 = 430.0;
+const NOTIFY_LOGICAL_WIDTH: f64 = 384.0;
+const NOTIFY_EDGE_MARGIN: f64 = 16.0;
 const DRAWER_FOCUS_GRACE_MS: u128 = 240;
 const LAUNCHER_FOCUS_GRACE_MS: u128 = 200;
 const DRAWER_HIDE_DELAY_MS: u64 = 150;
@@ -24,6 +29,7 @@ static DRAWER_CLOSE_GEN: AtomicU64 = AtomicU64::new(0);
 static HANDLE_MENU_OPEN: AtomicBool = AtomicBool::new(false);
 static HANDLE_DRAGGING: AtomicBool = AtomicBool::new(false);
 static LAST_HANDLE_DRAG_END_MS: AtomicU64 = AtomicU64::new(0);
+static NOTIFY_LAST_LOGICAL_HEIGHT: AtomicU64 = AtomicU64::new(0);
 static WINDOW_BUILD_LOCK: Mutex<()> = Mutex::new(());
 
 const HANDLE_DRAG_COOLDOWN_MS: u64 = 400;
@@ -304,7 +310,13 @@ pub fn init_windows(app: &AppHandle) {
             let _ = ensure_launcher_window(&app_launcher);
         });
 
-        thread::sleep(Duration::from_millis(700));
+        thread::sleep(Duration::from_millis(240));
+        let app_notify = app_prewarm.clone();
+        let _ = app_prewarm.run_on_main_thread(move || {
+            let _ = ensure_notify_window(&app_notify);
+        });
+
+        thread::sleep(Duration::from_millis(460));
         ensure_handle_drop_wake_target(&app_prewarm);
     });
 }
@@ -811,6 +823,237 @@ pub fn sync_dwm_theme(app: &AppHandle, is_dark: bool) {
     if let Some(uninstall_win) = app.get_webview_window("uninstall") {
         win32::apply_dwm_appearance(&uninstall_win, is_dark, true, true);
     }
+    if let Some(notify_win) = app.get_webview_window("notify") {
+        win32::apply_dwm_appearance(&notify_win, is_dark, false, false);
+    }
+}
+
+pub fn ensure_notify_window(app: &AppHandle) -> Option<WebviewWindow> {
+    let _build_guard = WINDOW_BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = app.get_webview_window("notify") {
+        return Some(existing);
+    }
+
+    let is_dark = current_is_dark(app);
+    let builder = WebviewWindowBuilder::new(app, "notify", WebviewUrl::App("notify.html".into()))
+        .title("SidePocket 通知")
+        .inner_size(NOTIFY_LOGICAL_WIDTH, 120.0)
+        .decorations(false)
+        .transparent(true)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .shadow(false)
+        .focused(false)
+        .visible(false);
+
+    let Ok(notify_win) = builder.build() else {
+        return None;
+    };
+
+    win32::apply_notification_window_style(&notify_win);
+    win32::apply_dwm_appearance(&notify_win, is_dark, false, false);
+
+    let app_handle = app.clone();
+    notify_win.on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            if let Some(w) = app_handle.get_webview_window("notify") {
+                win32::hide_window_immediate(&w);
+                let _ = w.hide();
+            }
+        }
+    });
+
+    Some(notify_win)
+}
+
+pub fn set_notify_window_height(app: &AppHandle, logical_height: f64) {
+    if logical_height <= 1.0 {
+        NOTIFY_LAST_LOGICAL_HEIGHT.store(0, Ordering::SeqCst);
+        if let Some(notify_win) = app.get_webview_window("notify") {
+            win32::hide_window_immediate(&notify_win);
+            let _ = notify_win.hide();
+        }
+        return;
+    }
+
+    let clamped_logical_h = logical_height.max(64.0).min(760.0);
+    NOTIFY_LAST_LOGICAL_HEIGHT.store(clamped_logical_h.round() as u64, Ordering::SeqCst);
+
+    let Some(notify_win) = ensure_notify_window(app) else {
+        return;
+    };
+
+    let (monitor_name, position) = {
+        let state = app.state::<ManagedAppState>();
+        let guard = state.0.lock().expect("app state lock poisoned");
+        (
+            guard.settings.notification_monitor.clone(),
+            guard.settings.notification_position,
+        )
+    };
+
+    let mon = win32::resolve_monitor(monitor_name.as_deref());
+    let margin = (NOTIFY_EDGE_MARGIN * mon.scale).round() as i32;
+    let w = ((NOTIFY_LOGICAL_WIDTH * mon.scale).round() as i32).min(mon.work_width() - margin * 2);
+    let max_h = (mon.work_height() - margin * 2).max(120);
+    let h = ((clamped_logical_h * mon.scale).round() as i32).min(max_h);
+
+    let x = match position {
+        NotificationPosition::BottomLeft | NotificationPosition::TopLeft => mon.work_left + margin,
+        NotificationPosition::BottomRight | NotificationPosition::TopRight => {
+            mon.work_right - w - margin
+        }
+    };
+    let y = match position {
+        NotificationPosition::TopLeft | NotificationPosition::TopRight => mon.work_top + margin,
+        NotificationPosition::BottomLeft | NotificationPosition::BottomRight => {
+            mon.work_bottom - h - margin
+        }
+    };
+
+    win32::apply_notification_window_style(&notify_win);
+    win32::set_window_rect_physical(&notify_win, x, y, w, h);
+    win32::show_window_no_activate(&notify_win);
+}
+
+pub fn reposition_notify_window_if_visible(app: &AppHandle) {
+    let h = NOTIFY_LAST_LOGICAL_HEIGHT.load(Ordering::SeqCst);
+    if h > 0 {
+        set_notify_window_height(app, h as f64);
+    }
+}
+
+fn flatten_notification_for_windows(notif: &DispatchedNotification) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !notif.body.trim().is_empty() {
+        parts.push(notif.body.trim().to_string());
+    }
+    if !notif.badges.is_empty() {
+        let badge_line = notif
+            .badges
+            .iter()
+            .map(|b| format!("[{}]", b.label.trim()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !badge_line.is_empty() {
+            parts.push(badge_line);
+        }
+    }
+    if !notif.fields.is_empty() {
+        let field_line = notif
+            .fields
+            .iter()
+            .map(|f| format!("{}: {}", f.label.trim(), f.value.trim()))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        if !field_line.is_empty() {
+            parts.push(field_line);
+        }
+    }
+    if let Some(p) = notif.progress {
+        if p.is_finite() {
+            parts.push(format!("进度: {:.0}%", p.clamp(0.0, 100.0)));
+        }
+    }
+    if parts.is_empty() {
+        "来自 SidePocket 的系统提示".to_string()
+    } else {
+        parts.join("\n")
+    }
+}
+
+pub fn dispatch_notification(app: &AppHandle, notif: DispatchedNotification) {
+    let mode = {
+        let state = app.state::<ManagedAppState>();
+        let guard = state.0.lock().expect("app state lock poisoned");
+        guard.settings.notification_mode
+    };
+
+    if mode == NotificationMode::Windows {
+        let flat_body = flatten_notification_for_windows(&notif);
+        win32::send_windows_native_toast(&notif.title, &notif.subtitle, &flat_body);
+        return;
+    }
+
+    {
+        let state = app.state::<ManagedAppState>();
+        let mut guard = state.0.lock().expect("app state lock poisoned");
+        guard.active_notifications.retain(|n| n.id != notif.id);
+        guard.active_notifications.push(notif.clone());
+        if guard.active_notifications.len() > 12 {
+            let overflow = guard.active_notifications.len() - 12;
+            guard.active_notifications.drain(0..overflow);
+        }
+    }
+
+    let app_for_win = app.clone();
+    let notif_clone = notif.clone();
+    if app.get_webview_window("notify").is_some() {
+        let _ = app.emit_to("notify", "notify:push", notif_clone);
+    } else {
+        let _ = app.run_on_main_thread(move || {
+            let _ = ensure_notify_window(&app_for_win);
+            let _ = app_for_win.emit_to("notify", "notify:push", notif_clone);
+        });
+    }
+}
+
+pub fn dismiss_notification(app: &AppHandle, id: &str) {
+    {
+        let state = app.state::<ManagedAppState>();
+        let mut guard = state.0.lock().expect("app state lock poisoned");
+        guard.active_notifications.retain(|n| n.id != id);
+    }
+    let _ = app.emit_to("notify", "notify:dismiss", id.to_string());
+}
+
+pub fn set_notification_mode(app: &AppHandle, mode: NotificationMode) -> Result<(), String> {
+    {
+        let state = app.state::<ManagedAppState>();
+        let mut guard = state.0.lock().expect("app state lock poisoned");
+        guard.settings.notification_mode = mode;
+        let s = guard.settings.clone();
+        let w = guard.workspace.clone();
+        guard.storage.save_settings(&s, &w)?;
+    }
+    if mode == NotificationMode::Windows {
+        set_notify_window_height(app, 0.0);
+    }
+    emit_state(app);
+    Ok(())
+}
+
+pub fn set_notification_monitor(app: &AppHandle, monitor: Option<String>) -> Result<(), String> {
+    {
+        let state = app.state::<ManagedAppState>();
+        let mut guard = state.0.lock().expect("app state lock poisoned");
+        guard.settings.notification_monitor = monitor;
+        let s = guard.settings.clone();
+        let w = guard.workspace.clone();
+        guard.storage.save_settings(&s, &w)?;
+    }
+    reposition_notify_window_if_visible(app);
+    emit_state(app);
+    Ok(())
+}
+
+pub fn set_notification_position(
+    app: &AppHandle,
+    position: NotificationPosition,
+) -> Result<(), String> {
+    {
+        let state = app.state::<ManagedAppState>();
+        let mut guard = state.0.lock().expect("app state lock poisoned");
+        guard.settings.notification_position = position;
+        let s = guard.settings.clone();
+        let w = guard.workspace.clone();
+        guard.storage.save_settings(&s, &w)?;
+    }
+    reposition_notify_window_if_visible(app);
+    emit_state(app);
+    Ok(())
 }
 
 pub fn ensure_uninstall_window(app: &AppHandle, exit_on_close: bool) -> Option<WebviewWindow> {

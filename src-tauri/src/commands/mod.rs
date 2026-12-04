@@ -1,7 +1,9 @@
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
-use std::collections::HashMap;
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
@@ -11,9 +13,11 @@ use crate::autostart;
 use crate::hotkey;
 use crate::icons::IconCache;
 use crate::plugins::{
-    self, BuiltinPluginBrief, DnsRecordResult, HttpRequestOptions, HttpResponseResult,
-    InstalledPluginInfo, PluginBundle, PluginFsEntry, PluginImportPreview, PluginVaultFileInfo,
-    ShellExecResult, TcpConnectResult, TcpReadResult, UdpExchangeResult,
+    self, BuiltinPluginBrief, DispatchedNotification, DnsRecordResult, HttpRequestOptions,
+    HttpResponseResult, InstalledPluginInfo, NotificationAction, NotificationBadge,
+    NotificationField, PluginBundle, PluginFsEntry, PluginImportPreview,
+    PluginNotificationPayload, PluginSearchItem, PluginVaultFileInfo, ShellExecResult,
+    StoredPluginSearchItem, TcpConnectResult, TcpReadResult, UdpExchangeResult,
 };
 use crate::space::{ops, watcher::DirWatcherManager};
 use crate::state::{AppStateSnapshot, ManagedAppState};
@@ -22,8 +26,8 @@ use crate::storage::engine::{
 };
 use crate::storage::models::{
     BackupSummary, CardInstance, DirectoryListing, DockSide, FileOpenMode, IngestSummary,
-    RecentEntry, RecoveryReport, RunningWindowInfo, SearchableFile, SpaceTab, ThemeMode,
-    UpdateChannel, VisibilityPolicy,
+    NotificationMode, NotificationPosition, RecentEntry, RecoveryReport, RunningWindowInfo,
+    SearchableFile, SpaceTab, ThemeMode, UpdateChannel, VisibilityPolicy,
 };
 use crate::uninstall::{self, UninstallInfo, UninstallRequest, UninstallResult};
 use crate::updater::{self, UpdateCheckResult};
@@ -399,6 +403,7 @@ pub fn delete_card(
                 .position(|c| c.id == card_id)
                 .unwrap_or(0);
             let card = guard.workspace.cards.remove(global_idx);
+            guard.plugin_search_items.remove(&card_id);
             let s = guard.settings.clone();
             let w = guard.workspace.clone();
             guard.storage.save_workspace(&s, &w)?;
@@ -474,6 +479,8 @@ pub fn restore_backup(app: AppHandle, backup_id: String) -> Result<AppStateSnaps
         guard.settings = settings;
         guard.workspace = workspace;
         guard.recovery = RecoveryReport::default();
+        let active_ids: HashSet<String> = guard.workspace.cards.iter().map(|c| c.id.clone()).collect();
+        guard.plugin_search_items.retain(|cid, _| active_ids.contains(cid));
         let startup = guard.settings.launch_on_startup;
         let shortcut = guard.settings.global_shortcut.clone();
         drop(guard);
@@ -559,6 +566,8 @@ pub async fn import_backup_dialog(app: AppHandle) -> Result<Option<AppStateSnaps
         guard.settings = settings;
         guard.workspace = workspace;
         guard.recovery = RecoveryReport::default();
+        let active_ids: HashSet<String> = guard.workspace.cards.iter().map(|c| c.id.clone()).collect();
+        guard.plugin_search_items.retain(|cid, _| active_ids.contains(cid));
         (
             guard.settings.global_shortcut.clone(),
             guard.settings.launch_on_startup,
@@ -1086,6 +1095,9 @@ pub fn delete_space(
                 }
             }
             guard.workspace.cards = remaining_cards;
+            for rc in &removed_cards {
+                guard.plugin_search_items.remove(&rc.id);
+            }
             if guard.workspace.active_space_id == space_id {
                 guard.workspace.active_space_id = guard
                     .workspace
@@ -1177,13 +1189,25 @@ pub fn set_plugin_enabled(
                 .settings
                 .disabled_plugins
                 .retain(|id| id != &plugin_id);
-        } else if !guard
-            .settings
-            .disabled_plugins
-            .iter()
-            .any(|id| id == &plugin_id)
-        {
-            guard.settings.disabled_plugins.push(plugin_id);
+        } else {
+            if !guard
+                .settings
+                .disabled_plugins
+                .iter()
+                .any(|id| id == &plugin_id)
+            {
+                guard.settings.disabled_plugins.push(plugin_id.clone());
+            }
+            let disabled_cards: HashSet<String> = guard
+                .workspace
+                .cards
+                .iter()
+                .filter(|c| c.plugin_id == plugin_id)
+                .map(|c| c.id.clone())
+                .collect();
+            guard
+                .plugin_search_items
+                .retain(|cid, _| !disabled_cards.contains(cid));
         }
         let s = guard.settings.clone();
         let w = guard.workspace.clone();
@@ -1239,6 +1263,7 @@ pub fn inspect_plugin_dialog(app: AppHandle) -> Result<Option<PluginImportPrevie
 pub fn confirm_import_plugin(
     app: AppHandle,
     source_dir: String,
+    cleanup_dir: Option<String>,
 ) -> Result<InstalledPluginInfo, String> {
     let (plugins_dir, disabled) = {
         let state = app.state::<ManagedAppState>();
@@ -1248,9 +1273,55 @@ pub fn confirm_import_plugin(
             guard.settings.disabled_plugins.clone(),
         )
     };
-    let info = plugins::import_plugin_from_dir(&plugins_dir, Path::new(&source_dir), &disabled)?;
+    let res = plugins::import_plugin_from_dir(&plugins_dir, Path::new(&source_dir), &disabled);
+    plugins::cleanup_plugin_staging_dir(cleanup_dir.as_deref());
+    let info = res?;
     let _ = app.emit("plugins:changed", ());
     Ok(info)
+}
+
+#[tauri::command]
+pub fn inspect_plugin_zip_dialog(app: AppHandle) -> Result<Option<PluginImportPreview>, String> {
+    let picked = app
+        .dialog()
+        .file()
+        .add_filter("SidePocket 扩展压缩包", &["zip"])
+        .blocking_pick_file();
+    let Some(file) = picked else {
+        return Ok(None);
+    };
+    let zip_path = file
+        .into_path()
+        .map_err(|e| format!("无法解析压缩包路径: {e}"))?;
+    let plugins_dir = current_plugins_dir(&app);
+    let preview = plugins::inspect_plugin_zip(&plugins_dir, &zip_path)?;
+    Ok(Some(preview))
+}
+
+#[tauri::command]
+pub fn cancel_import_plugin_staging(cleanup_dir: Option<String>) {
+    plugins::cleanup_plugin_staging_dir(cleanup_dir.as_deref());
+}
+
+#[tauri::command]
+pub fn export_plugin_zip_dialog(app: AppHandle, plugin_id: String) -> Result<Option<String>, String> {
+    let plugins_dir = current_plugins_dir(&app);
+    let manifest = plugins::read_installed_manifest(&plugins_dir, &plugin_id)?;
+    let default_name = format!("{}-v{}.zip", manifest.id, manifest.version);
+    let picked = app
+        .dialog()
+        .file()
+        .set_file_name(&default_name)
+        .add_filter("SidePocket 扩展压缩包", &["zip"])
+        .blocking_save_file();
+    let Some(file) = picked else {
+        return Ok(None);
+    };
+    let dest_path = file
+        .into_path()
+        .map_err(|e| format!("无效导出路径: {e}"))?;
+    plugins::export_plugin_to_zip(&plugins_dir, &plugin_id, &dest_path)?;
+    Ok(Some(dest_path.to_string_lossy().into_owned()))
 }
 
 fn current_plugins_dir(app: &AppHandle) -> PathBuf {
@@ -1474,6 +1545,16 @@ pub fn uninstall_plugin(app: AppHandle, plugin_id: String) -> Result<(), String>
             .settings
             .disabled_plugins
             .retain(|id| id != &plugin_id);
+        let removed_cards: HashSet<String> = guard
+            .workspace
+            .cards
+            .iter()
+            .filter(|c| c.plugin_id == plugin_id)
+            .map(|c| c.id.clone())
+            .collect();
+        guard
+            .plugin_search_items
+            .retain(|cid, _| !removed_cards.contains(cid));
         let s = guard.settings.clone();
         let w = guard.workspace.clone();
         guard.storage.save_settings(&s, &w)?;
@@ -2001,4 +2082,290 @@ pub fn plugin_vault_resolve_path(
         )
     };
     plugins::plugin_vault_resolve_path(&plugins_dir, &vault_path, &plugin_id, &file_name)
+}
+
+// =============================================================================
+// 通用扩展搜索（Shift+Space）与系统级通知接口
+// =============================================================================
+
+static NOTIFY_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginSearchExecuteEvent {
+    pub card_id: String,
+    pub item_id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginNotifyActionEvent {
+    pub id: String,
+    pub plugin_id: String,
+    pub card_id: Option<String>,
+    pub action_id: String,
+}
+
+#[tauri::command]
+pub fn plugin_search_set_items(
+    app: AppHandle,
+    card_id: String,
+    plugin_id: String,
+    items: Vec<PluginSearchItem>,
+) -> Result<(), String> {
+    let state = app.state::<ManagedAppState>();
+    let mut guard = state.0.lock().expect("app state lock poisoned");
+    let card_title = guard
+        .workspace
+        .cards
+        .iter()
+        .find(|c| c.id == card_id)
+        .map(|c| c.title.clone())
+        .unwrap_or_default();
+
+    if items.is_empty() {
+        guard.plugin_search_items.remove(&card_id);
+    } else {
+        let stored: Vec<StoredPluginSearchItem> = items
+            .into_iter()
+            .take(200)
+            .filter(|i| !i.id.trim().is_empty() && !i.title.trim().is_empty())
+            .map(|i| StoredPluginSearchItem {
+                card_id: card_id.clone(),
+                plugin_id: plugin_id.clone(),
+                card_title: card_title.clone(),
+                id: i.id,
+                title: i.title,
+                subtitle: i.subtitle,
+                tag: i.tag,
+                keywords: i.keywords,
+                icon: i.icon,
+                icon_url: i.icon_url,
+            })
+            .collect();
+        if stored.is_empty() {
+            guard.plugin_search_items.remove(&card_id);
+        } else {
+            guard.plugin_search_items.insert(card_id, stored);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn list_plugin_search_items(app: AppHandle) -> Vec<StoredPluginSearchItem> {
+    let state = app.state::<ManagedAppState>();
+    let guard = state.0.lock().expect("app state lock poisoned");
+    let active_cards: HashMap<&str, (&str, &str)> = guard
+        .workspace
+        .cards
+        .iter()
+        .filter(|c| !guard.settings.disabled_plugins.iter().any(|d| d == &c.plugin_id))
+        .map(|c| (c.id.as_str(), (c.plugin_id.as_str(), c.title.as_str())))
+        .collect();
+
+    let mut out = Vec::new();
+    for c in &guard.workspace.cards {
+        if !active_cards.contains_key(c.id.as_str()) {
+            continue;
+        }
+        if let Some(items) = guard.plugin_search_items.get(&c.id) {
+            for item in items {
+                let mut entry = item.clone();
+                entry.card_title = c.title.clone();
+                out.push(entry);
+            }
+        }
+    }
+    out
+}
+
+#[tauri::command]
+pub fn execute_plugin_search_item(
+    app: AppHandle,
+    card_id: String,
+    item_id: String,
+) -> Result<(), String> {
+    let _ = app.emit(
+        "plugin:search-execute",
+        PluginSearchExecuteEvent { card_id, item_id },
+    );
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_notification_mode(app: AppHandle, mode: NotificationMode) -> Result<(), String> {
+    manager::set_notification_mode(&app, mode)
+}
+
+#[tauri::command]
+pub fn set_notification_monitor(app: AppHandle, monitor: Option<String>) -> Result<(), String> {
+    manager::set_notification_monitor(&app, monitor)
+}
+
+#[tauri::command]
+pub fn set_notification_position(
+    app: AppHandle,
+    position: NotificationPosition,
+) -> Result<(), String> {
+    manager::set_notification_position(&app, position)
+}
+
+#[tauri::command]
+pub fn send_test_notification(app: AppHandle) -> Result<(), String> {
+    let seq = NOTIFY_SEQ.fetch_add(1, Ordering::SeqCst);
+    let notif = DispatchedNotification {
+        id: format!("sp-test-{seq}"),
+        plugin_id: "core.system".to_string(),
+        card_id: None,
+        title: "SidePocket 系统级提示测试".to_string(),
+        subtitle: "系统通知引擎".to_string(),
+        body: "这是一条支持任意富内容、进度条与交互按钮的桌面级悬浮提示，不会打断当前全屏应用或游戏焦点。".to_string(),
+        tone: "info".to_string(),
+        icon_url: None,
+        image_url: None,
+        badges: vec![
+            NotificationBadge {
+                label: "自绘浮窗".to_string(),
+                color: Some("#4f46e5".to_string()),
+            },
+            NotificationBadge {
+                label: "不抢焦点".to_string(),
+                color: Some("#059669".to_string()),
+            },
+        ],
+        fields: vec![
+            NotificationField {
+                label: "渲染模式".to_string(),
+                value: "亚克力毛玻璃".to_string(),
+            },
+            NotificationField {
+                label: "扩展接入".to_string(),
+                value: "sdk.notify".to_string(),
+            },
+        ],
+        progress: Some(72.0),
+        rich_html: None,
+        actions: vec![NotificationAction {
+            id: "ack".to_string(),
+            label: "知道了".to_string(),
+            primary: true,
+            danger: false,
+        }],
+        duration_ms: 6000,
+        sound: "chime".to_string(),
+        created_at_ms: now_ms(),
+    };
+    manager::dispatch_notification(&app, notif);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn list_active_notifications(app: AppHandle) -> Vec<DispatchedNotification> {
+    let state = app.state::<ManagedAppState>();
+    let guard = state.0.lock().expect("app state lock poisoned");
+    guard.active_notifications.clone()
+}
+
+#[tauri::command]
+pub fn set_notify_window_height(app: AppHandle, logical_height: f64) {
+    manager::set_notify_window_height(&app, logical_height);
+}
+
+#[tauri::command]
+pub fn notify_item_closed(app: AppHandle, id: String) {
+    let state = app.state::<ManagedAppState>();
+    let mut guard = state.0.lock().expect("app state lock poisoned");
+    guard.active_notifications.retain(|n| n.id != id);
+}
+
+#[tauri::command]
+pub fn notify_action_clicked(
+    app: AppHandle,
+    id: String,
+    plugin_id: String,
+    card_id: Option<String>,
+    action_id: String,
+) {
+    {
+        let state = app.state::<ManagedAppState>();
+        let mut guard = state.0.lock().expect("app state lock poisoned");
+        guard.active_notifications.retain(|n| n.id != id);
+    }
+    let _ = app.emit(
+        "plugin:notify-action",
+        PluginNotifyActionEvent {
+            id,
+            plugin_id,
+            card_id,
+            action_id,
+        },
+    );
+}
+
+#[tauri::command]
+pub fn plugin_notify_send(
+    app: AppHandle,
+    plugin_id: String,
+    card_id: Option<String>,
+    payload: PluginNotificationPayload,
+) -> Result<String, String> {
+    let plugins_dir = current_plugins_dir(&app);
+    let manifest = plugins::ensure_plugin_permission(&plugins_dir, &plugin_id, "notify")?;
+    let seq = NOTIFY_SEQ.fetch_add(1, Ordering::SeqCst);
+    let id = payload
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("{plugin_id}::{s}"))
+        .unwrap_or_else(|| format!("{plugin_id}::n-{seq}"));
+
+    let tone = match payload.tone.as_deref().unwrap_or("info") {
+        "success" | "warning" | "danger" | "info" => payload.tone.unwrap_or_else(|| "info".into()),
+        _ => "info".to_string(),
+    };
+    let sound = match payload.sound.as_deref().unwrap_or("none") {
+        "default" | "chime" | "alert" | "none" => payload.sound.unwrap_or_else(|| "none".into()),
+        _ => "none".to_string(),
+    };
+
+    let notif = DispatchedNotification {
+        id: id.clone(),
+        plugin_id,
+        card_id,
+        title: payload.title,
+        subtitle: payload.subtitle.unwrap_or(manifest.name),
+        body: payload.body.unwrap_or_default(),
+        tone,
+        icon_url: payload.icon_url,
+        image_url: payload.image_url,
+        badges: payload.badges,
+        fields: payload.fields,
+        progress: payload.progress.map(|v| v.clamp(0.0, 100.0)),
+        rich_html: payload.rich_html,
+        actions: payload.actions,
+        duration_ms: payload.duration_ms.unwrap_or(5000),
+        sound,
+        created_at_ms: now_ms(),
+    };
+    manager::dispatch_notification(&app, notif);
+    Ok(id)
+}
+
+#[tauri::command]
+pub fn plugin_notify_dismiss(
+    app: AppHandle,
+    plugin_id: String,
+    id: String,
+) -> Result<(), String> {
+    let plugins_dir = current_plugins_dir(&app);
+    plugins::ensure_plugin_permission(&plugins_dir, &plugin_id, "notify")?;
+    let full_id = if id.starts_with(&format!("{plugin_id}::")) {
+        id
+    } else {
+        format!("{plugin_id}::{id}")
+    };
+    manager::dismiss_notification(&app, &full_id);
+    Ok(())
 }

@@ -4,12 +4,15 @@ import {
   AlertTriangle,
   AppWindow,
   Archive,
+  Bell,
   Check,
   Crosshair,
   Database,
   Download,
   ExternalLink,
   Eye,
+  FileArchive,
+  Folder,
   FolderCog,
   FolderOpen,
   Palette,
@@ -27,6 +30,7 @@ import {
 } from 'lucide-vue-next'
 import SidePocketMark from '@/components/common/SidePocketMark.vue'
 import SpButton from '@/components/ui/SpButton.vue'
+import SpContextMenu from '@/components/ui/SpContextMenu.vue'
 import SpHotkeyRecorder from '@/components/ui/SpHotkeyRecorder.vue'
 import SpIconButton from '@/components/ui/SpIconButton.vue'
 import SpInput from '@/components/ui/SpInput.vue'
@@ -46,9 +50,12 @@ import { formatBackupReason } from '@/utils/backup'
 import type {
   BackupSummary,
   BuiltinPluginBrief,
+  ContextMenuItem,
   DockSide,
   FileOpenMode,
   InstalledPluginInfo,
+  NotificationMode,
+  NotificationPosition,
   PluginImportPreview,
   RunningWindowInfo,
   ThemeMode,
@@ -78,6 +85,22 @@ const missingBuiltins = ref<BuiltinPluginBrief[]>([])
 const pluginsBusy = ref(false)
 const armedUninstallId = ref<string | null>(null)
 const importPreview = ref<PluginImportPreview | null>(null)
+const importMenu = ref<{ visible: boolean; x: number; y: number }>({
+  visible: false,
+  x: 0,
+  y: 0,
+})
+const pluginCardMenu = ref<{
+  visible: boolean
+  x: number
+  y: number
+  plugin: InstalledPluginInfo | null
+}>({
+  visible: false,
+  x: 0,
+  y: 0,
+  plugin: null,
+})
 const vaultMigrating = ref(false)
 const dataMigrating = ref(false)
 const checkingUpdate = ref(false)
@@ -130,6 +153,55 @@ const updateChannelOptions: { value: UpdateChannel; label: string }[] = [
   { value: 'stable', label: '稳定版' },
   { value: 'preview', label: '预览版' },
 ]
+
+const notificationModeOptions: { value: NotificationMode; label: string }[] = [
+  { value: 'custom', label: '自绘浮窗' },
+  { value: 'windows', label: 'Windows 原生' },
+]
+
+const notificationPosOptions: { value: NotificationPosition; label: string }[] = [
+  { value: 'bottom-right', label: '右下角' },
+  { value: 'top-right', label: '右上角' },
+  { value: 'bottom-left', label: '左下角' },
+  { value: 'top-left', label: '左上角' },
+]
+
+const selectedNotifyMonitorValue = computed(
+  () => store.state.notificationMonitor ?? '__primary__',
+)
+
+const importMenuItems: ContextMenuItem[] = [
+  { id: 'import-zip', label: '从 ZIP 压缩包导入', icon: FileArchive },
+  { id: 'import-dir', label: '从文件夹导入', icon: Folder },
+]
+
+const pluginCardMenuItems = computed<ContextMenuItem[]>(() => {
+  const plugin = pluginCardMenu.value.plugin
+  if (!plugin) return []
+  return [
+    {
+      id: 'export-zip',
+      label: '导出为 ZIP 插件包',
+      icon: Download,
+      disabled: Boolean(plugin.error),
+    },
+    { id: 'open-dir', label: '打开扩展目录', icon: FolderOpen },
+    { id: 'div-plugin', label: '', divider: true },
+    {
+      id: 'toggle',
+      label: plugin.enabled ? '停用扩展' : '启用扩展',
+      icon: Power,
+      disabled: Boolean(plugin.error),
+    },
+    {
+      id: 'uninstall',
+      label: '卸载扩展',
+      confirmLabel: '再次点击确认卸载',
+      icon: Trash2,
+      danger: true,
+    },
+  ]
+})
 
 const monitorOptions = computed<SelectOption[]>(() => {
   const list: SelectOption[] = [
@@ -219,6 +291,45 @@ function onMonitorChange(value: string) {
   const next = value === '__primary__' ? null : value
   void store.setDockMonitor(next)
   toast.show('停靠显示器已切换')
+}
+
+async function onNotificationModeChange(mode: NotificationMode) {
+  try {
+    await store.setNotificationMode(mode)
+    toast.show(
+      mode === 'custom'
+        ? '已切换为默认自绘悬浮通知'
+        : '已降级为 Windows 原生系统通知',
+    )
+  } catch (err) {
+    toast.show(String(err), 'danger')
+  }
+}
+
+async function onNotificationMonitorChange(value: string) {
+  const next = value === '__primary__' ? null : value
+  try {
+    await store.setNotificationMonitor(next)
+    toast.show('提示显示屏幕已更新')
+  } catch (err) {
+    toast.show(String(err), 'danger')
+  }
+}
+
+async function onNotificationPositionChange(pos: NotificationPosition) {
+  try {
+    await store.setNotificationPosition(pos)
+  } catch (err) {
+    toast.show(String(err), 'danger')
+  }
+}
+
+async function handleSendTestNotification() {
+  try {
+    await ipc.sendTestNotification()
+  } catch (err) {
+    toast.show(String(err), 'danger')
+  }
 }
 
 function onVisibilityChange(policy: VisibilityPolicy) {
@@ -529,6 +640,23 @@ async function handleTogglePlugin(pluginId: string, enabled: boolean) {
   }
 }
 
+function openImportMenu(e: MouseEvent) {
+  const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
+  importMenu.value = {
+    visible: true,
+    x: rect.left,
+    y: rect.bottom + 6,
+  }
+}
+
+async function onImportMenuSelect(actionId: string) {
+  if (actionId === 'import-zip') {
+    await handleImportPluginZip()
+  } else if (actionId === 'import-dir') {
+    await handleImportPlugin()
+  }
+}
+
 async function handleImportPlugin() {
   pluginsBusy.value = true
   try {
@@ -543,19 +671,82 @@ async function handleImportPlugin() {
   }
 }
 
+async function handleImportPluginZip() {
+  pluginsBusy.value = true
+  try {
+    const preview = await ipc.inspectPluginZipDialog()
+    if (preview) {
+      importPreview.value = preview
+    }
+  } catch (err) {
+    toast.show(String(err), 'danger')
+  } finally {
+    pluginsBusy.value = false
+  }
+}
+
+function closeImportPreview() {
+  const cleanupDir = importPreview.value?.cleanupDir
+  importPreview.value = null
+  if (cleanupDir) {
+    void ipc.cancelImportPluginStaging(cleanupDir)
+  }
+}
+
 async function confirmImportPreview() {
   const preview = importPreview.value
   if (!preview) return
   pluginsBusy.value = true
   try {
-    const info = await ipc.confirmImportPlugin(preview.sourceDir)
+    const info = await ipc.confirmImportPlugin(preview.sourceDir, preview.cleanupDir)
     importPreview.value = null
     await refreshInstalledPlugins()
     toast.show(`已导入扩展「${info.manifest.name}」v${info.manifest.version}`, 'success')
   } catch (err) {
+    importPreview.value = null
     toast.show(String(err), 'danger')
   } finally {
     pluginsBusy.value = false
+  }
+}
+
+function openPluginCardMenu(e: MouseEvent, plugin: InstalledPluginInfo) {
+  e.preventDefault()
+  pluginCardMenu.value = {
+    visible: true,
+    x: e.clientX,
+    y: e.clientY,
+    plugin,
+  }
+}
+
+async function handleExportPluginZip(pluginId: string) {
+  try {
+    const saved = await ipc.exportPluginZipDialog(pluginId)
+    if (saved) {
+      toast.show('已导出为 ZIP 插件包', 'success')
+    }
+  } catch (err) {
+    toast.show(String(err), 'danger')
+  }
+}
+
+async function onPluginCardMenuSelect(actionId: string) {
+  const plugin = pluginCardMenu.value.plugin
+  if (!plugin) return
+  if (actionId === 'export-zip') {
+    await handleExportPluginZip(plugin.manifest.id)
+  } else if (actionId === 'open-dir') {
+    try {
+      await ipc.openFileEntry(plugin.dirPath, false, false)
+    } catch (err) {
+      toast.show(String(err), 'danger')
+    }
+  } else if (actionId === 'toggle') {
+    await handleTogglePlugin(plugin.manifest.id, !plugin.enabled)
+  } else if (actionId === 'uninstall') {
+    armedUninstallId.value = plugin.manifest.id
+    await handleUninstallPlugin(plugin)
   }
 }
 
@@ -772,6 +963,74 @@ onBeforeUnmount(() => {
                   {{ store.state.shortcutError }}
                 </div>
               </div>
+            </div>
+
+            <!-- 系统级通知 -->
+            <div class="sp-glass-card divide-y divide-[var(--sp-card-border)] rounded-[var(--sp-radius-card)]">
+              <div class="flex items-center justify-between gap-4 p-4">
+                <div>
+                  <div class="flex items-center gap-2 text-[13px] font-medium text-[var(--sp-text-primary)]">
+                    <Bell class="h-4 w-4 text-[var(--sp-accent)]" />
+                    <span>系统级提示</span>
+                  </div>
+                  <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
+                    默认使用不抢焦点的自绘浮窗，支持任意富内容与交互操作
+                  </div>
+                </div>
+                <SpButton size="sm" variant="secondary" @click="handleSendTestNotification">
+                  发送测试提示
+                </SpButton>
+              </div>
+
+              <div class="flex items-center justify-between gap-4 p-4">
+                <div>
+                  <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
+                    提示展示方式
+                  </div>
+                  <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
+                    可切换为系统原生 Toast 提示（富内容与按钮将自动简化展示）
+                  </div>
+                </div>
+                <SpSegmented
+                  :model-value="store.state.notificationMode"
+                  :options="notificationModeOptions"
+                  @update:model-value="onNotificationModeChange($event as NotificationMode)"
+                />
+              </div>
+
+              <template v-if="store.state.notificationMode === 'custom'">
+                <div class="flex items-center justify-between gap-4 p-4">
+                  <div>
+                    <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
+                      提示显示屏幕
+                    </div>
+                    <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
+                      指定自绘系统提示浮窗弹出在哪一块物理显示器
+                    </div>
+                  </div>
+                  <SpSelect
+                    :model-value="selectedNotifyMonitorValue"
+                    :options="monitorOptions"
+                    @update:model-value="onNotificationMonitorChange"
+                  />
+                </div>
+
+                <div class="flex items-center justify-between gap-4 p-4">
+                  <div>
+                    <div class="text-[13px] font-medium text-[var(--sp-text-primary)]">
+                      浮窗弹出位置
+                    </div>
+                    <div class="mt-0.5 text-xs text-[var(--sp-text-muted)]">
+                      多条提示将自动按屏幕边缘方向错峰堆叠
+                    </div>
+                  </div>
+                  <SpSegmented
+                    :model-value="store.state.notificationPosition"
+                    :options="notificationPosOptions"
+                    @update:model-value="onNotificationPositionChange($event as NotificationPosition)"
+                  />
+                </div>
+              </template>
             </div>
 
             <!-- 版本与更新 -->
@@ -1284,7 +1543,7 @@ onBeforeUnmount(() => {
                   size="sm"
                   variant="secondary"
                   :disabled="pluginsBusy"
-                  @click="handleImportPlugin"
+                  @click="openImportMenu($event)"
                 >
                   <Upload class="h-3.5 w-3.5" />
                   <span>导入扩展</span>
@@ -1304,13 +1563,17 @@ onBeforeUnmount(() => {
                 <span class="text-[13px] font-medium text-[var(--sp-text-primary)]">
                   已安装（{{ installedPlugins.length }}）
                 </span>
+                <span class="text-[11px] text-[var(--sp-text-muted)]">
+                  支持 ZIP / 文件夹导入 · 右键扩展可导出 ZIP 包
+                </span>
               </div>
 
               <div v-if="installedPlugins.length > 0" class="space-y-2">
                 <div
                   v-for="plugin in installedPlugins"
                   :key="plugin.manifest.id"
-                  class="flex items-center justify-between gap-3 rounded-[var(--sp-radius-control)] border border-[var(--sp-card-border)] bg-[var(--sp-surface-subtle)] p-3"
+                  class="flex items-center justify-between gap-3 rounded-[var(--sp-radius-control)] border border-[var(--sp-card-border)] bg-[var(--sp-surface-subtle)] p-3 transition-colors hover:border-[var(--sp-accent)]/35"
+                  @contextmenu.prevent="openPluginCardMenu($event, plugin)"
                 >
                   <div class="min-w-0 flex-1 space-y-1">
                     <div class="flex flex-wrap items-center gap-1.5">
@@ -1510,7 +1773,7 @@ onBeforeUnmount(() => {
           : ''
       "
       width-class="max-w-[460px]"
-      @close="importPreview = null"
+      @close="closeImportPreview"
     >
       <div v-if="importPreview" class="space-y-3 text-xs">
         <div class="rounded-[var(--sp-radius-control)] border border-[var(--sp-card-border)] bg-[var(--sp-surface-subtle)] p-3 space-y-1">
@@ -1600,7 +1863,7 @@ onBeforeUnmount(() => {
       </div>
 
       <template #footer>
-        <SpButton variant="ghost" :disabled="pluginsBusy" @click="importPreview = null">
+        <SpButton variant="ghost" :disabled="pluginsBusy" @click="closeImportPreview">
           取消
         </SpButton>
         <SpButton variant="primary" :disabled="pluginsBusy" @click="confirmImportPreview">
@@ -1608,6 +1871,24 @@ onBeforeUnmount(() => {
         </SpButton>
       </template>
     </SpModal>
+
+    <SpContextMenu
+      :visible="importMenu.visible"
+      :x="importMenu.x"
+      :y="importMenu.y"
+      :items="importMenuItems"
+      @close="importMenu.visible = false"
+      @select="onImportMenuSelect"
+    />
+
+    <SpContextMenu
+      :visible="pluginCardMenu.visible"
+      :x="pluginCardMenu.x"
+      :y="pluginCardMenu.y"
+      :items="pluginCardMenuItems"
+      @close="pluginCardMenu.visible = false"
+      @select="onPluginCardMenuSelect"
+    />
 
     <SpRecoveryModal
       :report="store.state.recovery"

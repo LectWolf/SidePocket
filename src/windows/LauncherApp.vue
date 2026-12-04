@@ -1,14 +1,25 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
+  Bell,
   Clock,
+  Code,
+  Copy,
   CornerDownLeft,
   FileText,
+  Film,
   Folder,
+  Globe,
+  Image,
+  Inbox,
   Monitor,
+  Music,
   PanelRightOpen,
+  Puzzle,
   Search,
+  Server,
   Settings,
+  Terminal,
 } from 'lucide-vue-next'
 import SidePocketMark from '@/components/common/SidePocketMark.vue'
 import SpContextMenu from '@/components/ui/SpContextMenu.vue'
@@ -17,16 +28,23 @@ import SpScrollArea from '@/components/ui/SpScrollArea.vue'
 import { useFileIcons } from '@/composables/useFileIcons'
 import { ipc } from '@/services/ipc'
 import { useAppStore } from '@/stores/app'
-import type { ContextMenuItem, RecentEntry, SearchableFile } from '@/types/app'
+import type {
+  ContextMenuItem,
+  RecentEntry,
+  SearchableFile,
+  StoredPluginSearchItem,
+} from '@/types/app'
 import { scoreSearchMatch } from '@/utils/search'
 
 interface LauncherEntry {
   id: string
-  kind: 'recent' | 'file' | 'desktop'
+  kind: 'recent' | 'file' | 'desktop' | 'plugin'
   title: string
   subtitle: string
   tag: string
   filePath?: string
+  iconUrl?: string
+  keywords?: string[]
   isDir?: boolean
   icon: unknown
   run: () => Promise<void> | void
@@ -53,7 +71,36 @@ function onCompositionEnd() {
 const gridEl = ref<HTMLElement | null>(null)
 const recentItems = ref<RecentEntry[]>([])
 const searchableFiles = ref<SearchableFile[]>([])
+const pluginSearchItems = ref<StoredPluginSearchItem[]>([])
+const failedThumbUrls = ref<Set<string>>(new Set())
 const itemElMap = new Map<number, HTMLElement>()
+
+const PLUGIN_ICON_MAP: Record<string, unknown> = {
+  image: Image,
+  video: Film,
+  music: Music,
+  text: FileText,
+  file: FileText,
+  copy: Copy,
+  server: Server,
+  globe: Globe,
+  terminal: Terminal,
+  bell: Bell,
+  inbox: Inbox,
+  code: Code,
+  puzzle: Puzzle,
+}
+
+function resolvePluginSearchIcon(iconKey?: string | null) {
+  if (!iconKey) return Puzzle
+  return PLUGIN_ICON_MAP[iconKey] ?? Puzzle
+}
+
+function markThumbFailed(url: string) {
+  const next = new Set(failedThumbUrls.value)
+  next.add(url)
+  failedThumbUrls.value = next
+}
 const desktopMenu = ref<{ visible: boolean; x: number; y: number }>({
   visible: false,
   x: 0,
@@ -103,12 +150,14 @@ function onDesktopMenuSelect(actionId: string) {
 }
 
 async function refreshData() {
-  const [recents, files] = await Promise.all([
+  const [recents, files, pluginItems] = await Promise.all([
     ipc.getRecentItems(),
     ipc.listSearchableFiles(),
+    ipc.listPluginSearchItems(),
   ])
   recentItems.value = recents
   searchableFiles.value = files
+  pluginSearchItems.value = pluginItems
   const iconPaths = [
     ...recents.slice(0, 30).map((r) => r.path),
     ...files.slice(0, 40).map((f) => f.path),
@@ -220,6 +269,23 @@ const searchableAllEntries = computed<LauncherEntry[]>(() => {
     })
   }
 
+  for (const item of pluginSearchItems.value) {
+    list.push({
+      id: `plugin-${item.cardId}-${item.id}`,
+      kind: 'plugin',
+      title: item.title,
+      subtitle: item.subtitle || item.cardTitle,
+      tag: item.tag || item.cardTitle || '扩展',
+      iconUrl: item.iconUrl ?? undefined,
+      keywords: item.keywords,
+      icon: resolvePluginSearchIcon(item.icon),
+      run: async () => {
+        await store.closeLauncher()
+        await ipc.executePluginSearchItem(item.cardId, item.id)
+      },
+    })
+  }
+
   list.push(...desktopSearchEntries.value)
   return list
 })
@@ -232,7 +298,15 @@ const visibleEntries = computed<LauncherEntry[]>(() => {
 
   const scored: { entry: LauncherEntry; score: number }[] = []
   for (const entry of searchableAllEntries.value) {
-    const score = scoreSearchMatch(entry.title, q, entry.subtitle)
+    let score = scoreSearchMatch(entry.title, q, entry.subtitle)
+    if (score === 0 && entry.keywords && entry.keywords.length > 0) {
+      for (const kw of entry.keywords) {
+        const kwScore = scoreSearchMatch(kw, q)
+        if (kwScore > 0) {
+          score = Math.max(score, Math.round(kwScore * 0.85))
+        }
+      }
+    }
     if (score > 0) {
       const recentBoost = entry.kind === 'recent' ? 18 : 0
       scored.push({ entry, score: score + recentBoost })
@@ -471,7 +545,7 @@ onBeforeUnmount(() => {
         ref="inputEl"
         v-model="query"
         type="text"
-        placeholder="搜索文件、文件夹或应用..."
+        placeholder="搜索文件、应用或扩展内容..."
         class="w-full min-w-0 bg-transparent text-[15px] font-normal text-[var(--sp-text-primary)] outline-none select-text"
         @focus="gridNavFocused = false"
         @compositionstart="onCompositionStart"
@@ -525,13 +599,21 @@ onBeforeUnmount(() => {
             @mouseenter="activeIndex = idx"
             @click="entry.run()"
           >
-            <div class="flex h-9 w-9 items-center justify-center rounded-xl">
+            <div class="flex h-9 w-9 items-center justify-center rounded-xl overflow-hidden">
               <img
                 v-if="entry.filePath && getIcon(entry.filePath)"
                 :src="getIcon(entry.filePath)"
                 alt=""
                 class="h-8 w-8 object-contain transition-transform duration-150 group-hover:scale-105"
                 draggable="false"
+              />
+              <img
+                v-else-if="entry.iconUrl && !failedThumbUrls.has(entry.iconUrl)"
+                :src="entry.iconUrl"
+                alt=""
+                class="h-8 w-8 rounded-lg object-cover transition-transform duration-150 group-hover:scale-105"
+                draggable="false"
+                @error="markThumbFailed(entry.iconUrl)"
               />
               <component
                 :is="entry.icon"
@@ -540,7 +622,9 @@ onBeforeUnmount(() => {
                 :class="
                   entry.kind === 'desktop' || entry.isDir
                     ? 'text-[var(--sp-accent)]'
-                    : 'text-[var(--sp-text-secondary)]'
+                    : entry.kind === 'plugin'
+                      ? 'text-[var(--sp-accent-text)]'
+                      : 'text-[var(--sp-text-secondary)]'
                 "
               />
             </div>

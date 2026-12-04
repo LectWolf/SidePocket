@@ -8,16 +8,23 @@ import type {
   ClipboardImportResult,
   ClipboardPayload,
   DirectoryListing,
+  DispatchedNotification,
   DnsRecordResult,
   DockSide,
   FileOpenMode,
   IngestSummary,
   InstalledPluginInfo,
+  NotificationMode,
+  NotificationPosition,
   PluginBundle,
   PluginFsEntry,
   PluginHttpRequest,
   PluginHttpResponse,
   PluginImportPreview,
+  PluginNotificationPayload,
+  PluginNotifyActionEvent,
+  PluginSearchExecuteEvent,
+  PluginSearchItemInput,
   PluginVaultFileInfo,
   RecentEntry,
   RichDropPayload,
@@ -25,6 +32,7 @@ import type {
   SearchableFile,
   ShellExecResult,
   SpaceTab,
+  StoredPluginSearchItem,
   TcpConnectResult,
   TcpReadResult,
   ThemeMode,
@@ -177,8 +185,16 @@ export const ipc = {
     invoke<void>('set_plugin_enabled', { pluginId, enabled }),
   importPluginDialog: () => invoke<InstalledPluginInfo | null>('import_plugin_dialog'),
   inspectPluginDialog: () => invoke<PluginImportPreview | null>('inspect_plugin_dialog'),
-  confirmImportPlugin: (sourceDir: string) =>
-    invoke<InstalledPluginInfo>('confirm_import_plugin', { sourceDir }),
+  inspectPluginZipDialog: () => invoke<PluginImportPreview | null>('inspect_plugin_zip_dialog'),
+  confirmImportPlugin: (sourceDir: string, cleanupDir?: string | null) =>
+    invoke<InstalledPluginInfo>('confirm_import_plugin', {
+      sourceDir,
+      cleanupDir: cleanupDir ?? null,
+    }),
+  cancelImportPluginStaging: (cleanupDir?: string | null) =>
+    invoke<void>('cancel_import_plugin_staging', { cleanupDir: cleanupDir ?? null }),
+  exportPluginZipDialog: (pluginId: string) =>
+    invoke<string | null>('export_plugin_zip_dialog', { pluginId }),
   uninstallPlugin: (pluginId: string) =>
     invoke<void>('uninstall_plugin', { pluginId }),
   listMissingBuiltinPlugins: () =>
@@ -345,4 +361,54 @@ export const ipc = {
     invoke<string>('start_external_text_drag', { text, html: html ?? null }),
   onUninstallProgress: (handler: (ev: UninstallProgressEvent) => void): Promise<UnlistenFn> =>
     listen<UninstallProgressEvent>('uninstall:progress', (event) => handler(event.payload)),
+
+  pluginSearchSetItems: (
+    cardId: string,
+    pluginId: string,
+    items: PluginSearchItemInput[],
+  ) => invoke<void>('plugin_search_set_items', { cardId, pluginId, items }),
+  listPluginSearchItems: () =>
+    invoke<StoredPluginSearchItem[]>('list_plugin_search_items'),
+  executePluginSearchItem: (cardId: string, itemId: string) =>
+    invoke<void>('execute_plugin_search_item', { cardId, itemId }),
+  onPluginSearchExecute: (
+    handler: (ev: PluginSearchExecuteEvent) => void,
+  ): Promise<UnlistenFn> =>
+    listen<PluginSearchExecuteEvent>('plugin:search-execute', (event) => handler(event.payload)),
+
+  setNotificationMode: (mode: NotificationMode) =>
+    invoke<void>('set_notification_mode', { mode }),
+  setNotificationMonitor: (monitor: string | null) =>
+    invoke<void>('set_notification_monitor', { monitor }),
+  setNotificationPosition: (position: NotificationPosition) =>
+    invoke<void>('set_notification_position', { position }),
+  sendTestNotification: () => invoke<void>('send_test_notification'),
+  listActiveNotifications: () =>
+    invoke<DispatchedNotification[]>('list_active_notifications'),
+  setNotifyWindowHeight: (logicalHeight: number) =>
+    invoke<void>('set_notify_window_height', { logicalHeight }),
+  notifyItemClosed: (id: string) => invoke<void>('notify_item_closed', { id }),
+  notifyActionClicked: (
+    id: string,
+    pluginId: string,
+    cardId: string | null,
+    actionId: string,
+  ) => invoke<void>('notify_action_clicked', { id, pluginId, cardId, actionId }),
+  pluginNotifySend: (
+    pluginId: string,
+    cardId: string | null,
+    payload: PluginNotificationPayload,
+  ) => invoke<string>('plugin_notify_send', { pluginId, cardId, payload }),
+  pluginNotifyDismiss: (pluginId: string, id: string) =>
+    invoke<void>('plugin_notify_dismiss', { pluginId, id }),
+  onPluginNotifyAction: (
+    handler: (ev: PluginNotifyActionEvent) => void,
+  ): Promise<UnlistenFn> =>
+    listen<PluginNotifyActionEvent>('plugin:notify-action', (event) => handler(event.payload)),
+  onNotifyPush: (
+    handler: (notif: DispatchedNotification) => void,
+  ): Promise<UnlistenFn> =>
+    listen<DispatchedNotification>('notify:push', (event) => handler(event.payload)),
+  onNotifyDismiss: (handler: (id: string) => void): Promise<UnlistenFn> =>
+    listen<string>('notify:dismiss', (event) => handler(event.payload)),
 }

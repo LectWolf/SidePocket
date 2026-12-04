@@ -105,7 +105,9 @@ mod imp {
     use std::collections::{HashMap, HashSet};
     use std::ffi::{c_void, OsString};
     use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::process::CommandExt;
     use std::path::Path;
+    use std::process::{Command, Stdio};
     use std::sync::{Mutex, OnceLock};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -166,10 +168,12 @@ mod imp {
         GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
         GetWindowTextW, GetWindowThreadProcessId, IsChild, IsIconic, IsWindow, IsWindowVisible,
         PostMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow, WindowFromPoint, GA_ROOT,
-        GWL_EXSTYLE, MONITORINFOF_PRIMARY, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_RESTORE, WM_COMMAND, WS_EX_APPWINDOW,
-        WS_EX_TOOLWINDOW,
+        GWL_EXSTYLE, HWND_TOPMOST, MONITORINFOF_PRIMARY, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE,
+        SW_SHOWNOACTIVATE, WM_COMMAND, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     };
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     fn extract_monitor_info(hmonitor: HMONITOR) -> Option<MonitorInfo> {
         let mut mi = MONITORINFOEXW::default();
@@ -495,6 +499,81 @@ mod imp {
                 );
             }
         }
+    }
+
+    pub fn apply_notification_window_style(window: &WebviewWindow) {
+        let Ok(raw_hwnd) = window.hwnd() else {
+            return;
+        };
+        let hwnd = HWND(raw_hwnd.0);
+        unsafe {
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let updated = (ex_style | WS_EX_TOOLWINDOW.0 as isize | WS_EX_NOACTIVATE.0 as isize)
+                & !(WS_EX_APPWINDOW.0 as isize);
+            if updated != ex_style {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, updated);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+
+    pub fn show_window_no_activate(window: &WebviewWindow) {
+        let Ok(raw_hwnd) = window.hwnd() else {
+            return;
+        };
+        let hwnd = HWND(raw_hwnd.0);
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+
+    pub fn send_windows_native_toast(title: &str, subtitle: &str, body: &str) {
+        let full_title = if subtitle.trim().is_empty() || subtitle.trim() == title.trim() {
+            title.trim().to_string()
+        } else {
+            format!("{} · {}", title.trim(), subtitle.trim())
+        };
+        let full_body = body.trim().to_string();
+        thread::spawn(move || {
+            let ps_script = r#"
+$ErrorActionPreference = 'Stop'
+$t = [System.Security.SecurityElement]::Escape($env:SP_TOAST_TITLE)
+$b = [System.Security.SecurityElement]::Escape($env:SP_TOAST_BODY)
+[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
+$xmlStr = "<toast><visual><binding template='ToastGeneric'><text>$t</text><text>$b</text></binding></visual></toast>"
+$xml = New-Object Windows.Data.Xml.Dom.XmlDocument
+$xml.LoadXml($xmlStr)
+$toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
+$appId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId).Show($toast)
+"#;
+            let _ = Command::new("powershell")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_script])
+                .env("SP_TOAST_TITLE", full_title)
+                .env("SP_TOAST_BODY", full_body)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        });
     }
 
     pub fn apply_dwm_appearance(
@@ -2144,6 +2223,12 @@ mod imp {
 
     pub fn apply_tool_window_style(_window: &WebviewWindow) {}
 
+    pub fn apply_notification_window_style(_window: &WebviewWindow) {}
+
+    pub fn show_window_no_activate(_window: &WebviewWindow) {}
+
+    pub fn send_windows_native_toast(_title: &str, _subtitle: &str, _body: &str) {}
+
     pub fn apply_dwm_appearance(
         _window: &WebviewWindow,
         _is_dark: bool,
@@ -2275,6 +2360,18 @@ pub fn is_cursor_inside_window(window: &WebviewWindow, padding_px: i32) -> bool 
 
 pub fn apply_tool_window_style(window: &WebviewWindow) {
     imp::apply_tool_window_style(window);
+}
+
+pub fn apply_notification_window_style(window: &WebviewWindow) {
+    imp::apply_notification_window_style(window);
+}
+
+pub fn show_window_no_activate(window: &WebviewWindow) {
+    imp::show_window_no_activate(window);
+}
+
+pub fn send_windows_native_toast(title: &str, subtitle: &str, body: &str) {
+    imp::send_windows_native_toast(title, subtitle, body);
 }
 
 pub fn apply_dwm_appearance(

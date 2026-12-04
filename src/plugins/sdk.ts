@@ -11,6 +11,9 @@ import type {
   PluginFsEntry,
   PluginHttpRequest,
   PluginHttpResponse,
+  PluginNotificationPayload,
+  PluginNotifyActionEvent,
+  PluginSearchItemInput,
   PluginVaultFileInfo,
   RichDropPayload,
   ShellExecResult,
@@ -129,6 +132,15 @@ export interface CardSDK {
       action?: ToastAction,
     ) => void
   }
+  search: {
+    setItems: (items: PluginSearchItemInput[]) => Promise<void>
+    onExecute: (cb: (itemId: string) => void | Promise<void>) => () => void
+  }
+  notify: {
+    send: (payload: PluginNotificationPayload) => Promise<string>
+    dismiss: (id: string) => Promise<void>
+    onAction: (cb: (event: PluginNotifyActionEvent) => void | Promise<void>) => () => void
+  }
   getConfig: () => Record<string, unknown>
   onConfigChange: (cb: (config: Record<string, unknown>) => void) => () => void
   updateConfig: (patch: Record<string, unknown>) => Promise<void>
@@ -172,6 +184,8 @@ export function createCardSdk(opts: {
   ) => void
   startDrag: (payload: PluginDragStartPayload) => void
   registerExternalDrop: (handler: (payload: RichDropPayload) => void | Promise<void>) => () => void
+  registerSearchExecute?: (cb: (itemId: string) => void | Promise<void>) => () => void
+  registerNotifyAction?: (cb: (event: PluginNotifyActionEvent) => void | Promise<void>) => () => void
 }): CardSDK {
   const hasPerm = (perm: string) => opts.permissions.includes(perm)
   const scopedKey = (key: string) => `${opts.cardId}::${key}`
@@ -462,6 +476,33 @@ export function createCardSdk(opts: {
       ) {
         if (!hasPerm('toast')) return
         opts.showToast(message, tone, durationMs, action)
+      },
+    },
+    search: {
+      async setItems(items: PluginSearchItemInput[]): Promise<void> {
+        await ipc.pluginSearchSetItems(opts.cardId, opts.pluginId, items)
+      },
+      onExecute(cb: (itemId: string) => void | Promise<void>): () => void {
+        if (!opts.registerSearchExecute) return () => {}
+        return opts.registerSearchExecute(cb)
+      },
+    },
+    notify: {
+      async send(payload: PluginNotificationPayload): Promise<string> {
+        if (!hasPerm('notify')) {
+          throw new Error(`插件 ${opts.pluginId} 未声明 notify 权限`)
+        }
+        return ipc.pluginNotifySend(opts.pluginId, opts.cardId, payload)
+      },
+      async dismiss(id: string): Promise<void> {
+        if (!hasPerm('notify')) {
+          throw new Error(`插件 ${opts.pluginId} 未声明 notify 权限`)
+        }
+        return ipc.pluginNotifyDismiss(opts.pluginId, id)
+      },
+      onAction(cb: (event: PluginNotifyActionEvent) => void | Promise<void>): () => void {
+        if (!opts.registerNotifyAction) return () => {}
+        return opts.registerNotifyAction(cb)
       },
     },
     getConfig: opts.getConfig,

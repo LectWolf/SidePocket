@@ -311,18 +311,140 @@
   background: var(--sp-surface-subtle);
 }
 
+.sp-stash-media-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  width: 266px;
+}
+
+.sp-stash-media-wrap.is-audio {
+  width: 256px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--sp-surface-subtle);
+}
+
 .sp-stash-preview-video {
   display: block;
-  max-width: 266px;
+  width: 266px;
   max-height: 204px;
   border-radius: 7px;
   background: #000;
+  cursor: pointer;
 }
 
-.sp-stash-preview-audio {
-  display: block;
-  width: 244px;
-  height: 36px;
+.sp-stash-preview-audio-el {
+  display: none;
+}
+
+.sp-stash-audio-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sp-stash-audio-badge {
+  flex-shrink: 0;
+  border-radius: 4px;
+  padding: 1px 5px;
+  font-size: 9px;
+  font-weight: 700;
+  background: var(--sp-accent-soft);
+  color: var(--sp-accent-text);
+}
+
+.sp-stash-audio-name {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--sp-text-primary);
+}
+
+.sp-stash-media-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 7px;
+  background: var(--sp-surface-subtle);
+  border: 1px solid var(--sp-card-border);
+}
+
+.sp-stash-media-wrap.is-audio .sp-stash-media-bar {
+  padding: 2px 0 0 0;
+  background: transparent;
+  border: 0;
+}
+
+.sp-stash-media-btn {
+  width: 20px;
+  height: 20px;
+  flex-shrink: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--sp-text-primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.sp-stash-media-btn:hover {
+  background: var(--sp-surface-subtle-hover);
+}
+
+.sp-stash-media-track,
+.sp-stash-vol-track {
+  position: relative;
+  height: 12px;
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+}
+
+.sp-stash-media-track {
+  flex: 1;
+  min-width: 56px;
+}
+
+.sp-stash-vol-track {
+  width: 34px;
+  flex-shrink: 0;
+}
+
+.sp-stash-media-track::before,
+.sp-stash-vol-track::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--sp-card-border);
+}
+
+.sp-stash-media-fill,
+.sp-stash-vol-fill {
+  position: relative;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--sp-accent);
+  pointer-events: none;
+}
+
+.sp-stash-media-time {
+  flex-shrink: 0;
+  font-size: 9.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--sp-text-muted);
 }
 
 .sp-stash-preview-rich {

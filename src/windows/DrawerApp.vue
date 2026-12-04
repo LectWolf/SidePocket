@@ -16,6 +16,7 @@ import {
   Copy,
   Cpu,
   Database,
+  Download,
   ExternalLink,
   FileText,
   Folder,
@@ -73,6 +74,7 @@ import type {
   PluginContextMenuItem,
   PluginDragStartPayload,
   PluginFormModalOptions,
+  PluginNotifyActionEvent,
   RecentEntry,
   RichDropPayload,
   SpaceTab,
@@ -132,6 +134,11 @@ const externalHoverSpaceId = ref<string | null>(null)
 const ctrlHeld = ref(false)
 const pluginDropHandlers = new Map<string, (payload: RichDropPayload) => void | Promise<void>>()
 const pluginActionHandlers = new Map<string, (actionId: string) => void | Promise<void>>()
+const pluginSearchHandlers = new Map<string, (itemId: string) => void | Promise<void>>()
+const pluginNotifyActionHandlers = new Map<
+  string,
+  (ev: PluginNotifyActionEvent) => void | Promise<void>
+>()
 const pluginDropCapableIds = ref<Set<string>>(new Set())
 const pluginContextMenus = ref<Record<string, PluginContextMenuItem[]>>({})
 const pluginPopupMenu = ref<{
@@ -802,6 +809,9 @@ const cardMenuItems = computed<ContextMenuItem[]>(() => {
       items.push({ id: 'div-plugin-end', label: '', divider: true })
     }
     items.push({ id: 'rename', label: '重命名卡片', icon: Pencil })
+    if (!card.pluginId.startsWith('core.') && extPlugin) {
+      items.push({ id: 'export-plugin-zip', label: '导出插件 (.zip)', icon: Download })
+    }
     if (card.pluginId === 'core.recent') {
       items.push({
         id: 'clear-recent',
@@ -960,6 +970,15 @@ async function onCardMenuSelect(actionId: string) {
       mode: 'card',
       targetIdOrPath: card.id,
       title: card.title,
+    }
+  } else if (actionId === 'export-plugin-zip') {
+    try {
+      const saved = await ipc.exportPluginZipDialog(card.pluginId)
+      if (saved) {
+        toast.show('已导出为 ZIP 插件包', 'success')
+      }
+    } catch (err) {
+      toast.show(String(err), 'danger')
     }
   } else if (actionId === 'new-folder') {
     newFolderDialog.value = { visible: true, cardId: card.id, name: '新建文件夹' }
@@ -1343,6 +1362,28 @@ function registerPluginActionHandler(
     pluginActionHandlers.set(cardId, handler)
   } else {
     pluginActionHandlers.delete(cardId)
+  }
+}
+
+function registerPluginSearchHandler(
+  cardId: string,
+  handler: ((itemId: string) => void | Promise<void>) | null,
+) {
+  if (handler) {
+    pluginSearchHandlers.set(cardId, handler)
+  } else {
+    pluginSearchHandlers.delete(cardId)
+  }
+}
+
+function registerPluginNotifyActionHandler(
+  cardId: string,
+  handler: ((ev: PluginNotifyActionEvent) => void | Promise<void>) | null,
+) {
+  if (handler) {
+    pluginNotifyActionHandlers.set(cardId, handler)
+  } else {
+    pluginNotifyActionHandlers.delete(cardId)
   }
 }
 
@@ -2104,6 +2145,8 @@ let unlistenDir: (() => void) | null = null
 let unlistenRecent: (() => void) | null = null
 let unlistenPlugins: (() => void) | null = null
 let unlistenDrop: (() => void) | null = null
+let unlistenPluginSearch: (() => void) | null = null
+let unlistenPluginNotifyAction: (() => void) | null = null
 
 onMounted(async () => {
   await store.init()
@@ -2118,6 +2161,29 @@ onMounted(async () => {
   unlistenPlugins = await ipc.onPluginsChanged(() => {
     clearPluginCache()
     void refreshInstalledPlugins()
+  })
+  unlistenPluginSearch = await ipc.onPluginSearchExecute((ev) => {
+    const handler = pluginSearchHandlers.get(ev.cardId)
+    if (handler) {
+      void handler(ev.itemId)
+    }
+  })
+  unlistenPluginNotifyAction = await ipc.onPluginNotifyAction((ev) => {
+    if (ev.cardId) {
+      const handler = pluginNotifyActionHandlers.get(ev.cardId)
+      if (handler) {
+        void handler(ev)
+      }
+      return
+    }
+    for (const c of store.state.workspace.cards) {
+      if (c.pluginId === ev.pluginId) {
+        const handler = pluginNotifyActionHandlers.get(c.id)
+        if (handler) {
+          void handler(ev)
+        }
+      }
+    }
   })
   unlistenDrop = await ipc.onDrawerRichDrop(async (payload) => {
     if (payload.type === 'enter' || payload.type === 'over') {
@@ -2200,6 +2266,8 @@ onBeforeUnmount(() => {
   unlistenRecent?.()
   unlistenPlugins?.()
   unlistenDrop?.()
+  unlistenPluginSearch?.()
+  unlistenPluginNotifyAction?.()
   window.removeEventListener('keydown', handleKeydown)
   window.removeEventListener('keyup', handleKeyup)
   window.removeEventListener('pointerdown', handleOutsidePicker)
@@ -2693,6 +2761,8 @@ onBeforeUnmount(() => {
                   :register-drop-handler="registerPluginDropHandler"
                   :register-action-handler="registerPluginActionHandler"
                   :register-context-menu="registerPluginContextMenu"
+                  :register-search-handler="registerPluginSearchHandler"
+                  :register-notify-action-handler="registerPluginNotifyActionHandler"
                   :open-popup-menu="openPluginPopupMenu"
                   :open-form-modal="openPluginFormModal"
                   @plugin-drag-start="onPluginDragStart"

@@ -4,6 +4,8 @@ export type EffectiveTheme = 'dark' | 'light'
 export type VisibilityPolicy = 'non-fullscreen' | 'desktop-only' | 'hidden'
 export type FileOpenMode = 'single' | 'double'
 export type UpdateChannel = 'stable' | 'preview'
+export type NotificationMode = 'custom' | 'windows'
+export type NotificationPosition = 'bottom-right' | 'top-right' | 'bottom-left' | 'top-left'
 
 export interface UpdateCheckResult {
   currentVersion: string
@@ -163,6 +165,9 @@ export interface AppStateSnapshot {
   gitSha: string
   disabledPlugins: string[]
   handleSuppressed: boolean
+  notificationMode: NotificationMode
+  notificationMonitor: string | null
+  notificationPosition: NotificationPosition
   workspace: WorkspaceData
   recovery: RecoveryReport
 }
@@ -203,6 +208,96 @@ export interface PluginImportPreview {
   manifest: PluginManifest
   alreadyInstalled: boolean
   existingVersion: string | null
+  cleanupDir?: string | null
+}
+
+export interface PluginSearchItemInput {
+  id: string
+  title: string
+  subtitle?: string
+  tag?: string
+  keywords?: string[]
+  icon?: string
+  iconUrl?: string
+}
+
+export interface StoredPluginSearchItem {
+  cardId: string
+  pluginId: string
+  cardTitle: string
+  id: string
+  title: string
+  subtitle: string
+  tag: string
+  keywords: string[]
+  icon: string | null
+  iconUrl: string | null
+}
+
+export interface PluginSearchExecuteEvent {
+  cardId: string
+  itemId: string
+}
+
+export interface NotificationBadge {
+  label: string
+  color?: string
+}
+
+export interface NotificationField {
+  label: string
+  value: string
+}
+
+export interface NotificationAction {
+  id: string
+  label: string
+  primary?: boolean
+  danger?: boolean
+}
+
+export interface PluginNotificationPayload {
+  id?: string
+  title: string
+  subtitle?: string
+  body?: string
+  tone?: 'info' | 'success' | 'warning' | 'danger'
+  iconUrl?: string
+  imageUrl?: string
+  badges?: NotificationBadge[]
+  fields?: NotificationField[]
+  progress?: number
+  richHtml?: string
+  actions?: NotificationAction[]
+  durationMs?: number
+  sound?: 'default' | 'chime' | 'alert' | 'none'
+}
+
+export interface DispatchedNotification {
+  id: string
+  pluginId: string
+  cardId: string | null
+  title: string
+  subtitle: string
+  body: string
+  tone: 'info' | 'success' | 'warning' | 'danger'
+  iconUrl: string | null
+  imageUrl: string | null
+  badges: NotificationBadge[]
+  fields: NotificationField[]
+  progress: number | null
+  richHtml: string | null
+  actions: NotificationAction[]
+  durationMs: number
+  sound: 'default' | 'chime' | 'alert' | 'none'
+  createdAtMs: number
+}
+
+export interface PluginNotifyActionEvent {
+  id: string
+  pluginId: string
+  cardId: string | null
+  actionId: string
 }
 
 export interface PluginContextMenuItem {

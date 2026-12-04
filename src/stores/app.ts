@@ -6,6 +6,8 @@ import type {
   CardInstance,
   DockSide,
   FileOpenMode,
+  NotificationMode,
+  NotificationPosition,
   SpaceTab,
   ThemeMode,
   VisibilityPolicy,
@@ -39,6 +41,9 @@ const DEFAULT_SNAPSHOT: AppStateSnapshot = {
   gitSha: 'dev',
   disabledPlugins: [],
   handleSuppressed: false,
+  notificationMode: 'custom',
+  notificationMonitor: null,
+  notificationPosition: 'bottom-right',
   workspace: {
     schemaVersion: 1,
     activeSpaceId: 'common',
@@ -104,6 +109,10 @@ export const useAppStore = defineStore('app', () => {
   const setFileOpenMode = (mode: FileOpenMode) => ipc.setFileOpenMode(mode)
   const setDefaultCopyOnDrop = (enabled: boolean) => ipc.setDefaultCopyOnDrop(enabled)
   const setThemeMode = (mode: ThemeMode) => ipc.setThemeMode(mode)
+  const setNotificationMode = (mode: NotificationMode) => ipc.setNotificationMode(mode)
+  const setNotificationMonitor = (monitor: string | null) => ipc.setNotificationMonitor(monitor)
+  const setNotificationPosition = (position: NotificationPosition) =>
+    ipc.setNotificationPosition(position)
   const openSettings = () => ipc.openSettings()
   const exitApp = () => ipc.exitApp()
   const showDesktop = (monitorName?: string | null) => ipc.showDesktop(monitorName)
@@ -167,6 +176,9 @@ export const useAppStore = defineStore('app', () => {
     setFileOpenMode,
     setDefaultCopyOnDrop,
     setThemeMode,
+    setNotificationMode,
+    setNotificationMonitor,
+    setNotificationPosition,
     openSettings,
     exitApp,
     showDesktop,

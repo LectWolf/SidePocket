@@ -188,6 +188,7 @@ export default {
     let previewState = null // { itemId, x, y }
     let previewTimer = null
     let hidePreviewTimer = null
+    let previewCleanup = null
     let disposed = false
 
     const resolvedPaths = new Map() // fileName -> absolute disk path
@@ -198,6 +199,7 @@ export default {
     let unlistenDrop = null
     let unlistenConfig = null
     let unlistenAction = null
+    let unlistenSearchExec = null
 
     function normalizeConfig(raw) {
       if (!raw || typeof raw !== 'object') return null
@@ -272,8 +274,63 @@ export default {
       ])
     }
 
+    function buildSearchItems() {
+      return items.map((item) => {
+        const typeLabel =
+          item.kind === 'image'
+            ? '暂存 · 图片'
+            : item.kind === 'video'
+              ? '暂存 · 视频'
+              : item.kind === 'audio'
+                ? '暂存 · 音频'
+                : item.kind === 'text'
+                  ? item.html
+                    ? '暂存 · 富文本'
+                    : '暂存 · 文本'
+                  : '暂存 · 文件'
+        const iconKey =
+          item.kind === 'image'
+            ? 'image'
+            : item.kind === 'video'
+              ? 'video'
+              : item.kind === 'audio'
+                ? 'music'
+                : item.kind === 'text'
+                  ? 'text'
+                  : 'file'
+        const snippet =
+          item.kind === 'text'
+            ? String(item.text || '')
+                .replace(/\s+/g, ' ')
+                .trim()
+                .slice(0, 120)
+            : `${formatSize(item.sizeBytes) || '已暂存'} · 点击复制`
+        const kws = [item.title]
+        if (item.fileName) kws.push(item.fileName)
+        if (item.text) kws.push(String(item.text).slice(0, 400))
+        return {
+          id: item.id,
+          title: item.title || '未命名条目',
+          subtitle: snippet,
+          tag: typeLabel,
+          keywords: kws.filter(Boolean),
+          icon: iconKey,
+          iconUrl:
+            item.kind === 'image' && item.fileName && !failedMedia.has(item.fileName)
+              ? sdk.vault.mediaUrl(item.fileName)
+              : undefined,
+        }
+      })
+    }
+
+    function syncSearchIndex() {
+      if (disposed || !sdk.search?.setItems) return
+      void sdk.search.setItems(buildSearchItems()).catch(() => {})
+    }
+
     async function persistItems() {
       await sdk.storage.set(STORAGE_ITEMS, items)
+      syncSearchIndex()
     }
 
     async function purgeVaultFiles(list) {
@@ -445,44 +502,99 @@ export default {
       })
     }
 
-    async function copyItem(item, plainOnly = false) {
+    async function copyItem(item, plainOnly = false, notifyFromLauncher = false) {
       try {
         if (item.kind === 'text') {
           const htmlToCopy = !plainOnly && item.html ? item.html : undefined
           await sdk.clipboard.copyText(item.text || '', htmlToCopy)
-          sdk.toast.show(htmlToCopy ? '已复制文本（含格式）' : '已复制文本', 'success')
+          const label = htmlToCopy ? '已复制文本（含格式）' : '已复制文本'
+          if (notifyFromLauncher && sdk.notify?.send) {
+            void sdk.notify.send({
+              title: label,
+              subtitle: '随手暂存篮 · 快捷搜索',
+              body: String(item.text || item.title).slice(0, 160),
+              tone: 'success',
+              badges: [{ label: htmlToCopy ? '富文本' : '纯文本' }],
+              durationMs: 3600,
+              sound: 'chime',
+            })
+          } else {
+            sdk.toast.show(label, 'success')
+          }
           return
         }
 
         const fullPath = await resolveItemPath(item)
         if (!fullPath) {
-          sdk.toast.show('文件不存在或已被移除', 'danger')
+          if (notifyFromLauncher && sdk.notify?.send) {
+            void sdk.notify.send({
+              title: '复制失败：文件已被移动或删除',
+              subtitle: '随手暂存篮',
+              body: item.title,
+              tone: 'danger',
+              durationMs: 4000,
+            })
+          } else {
+            sdk.toast.show('文件不存在或已被移除', 'danger')
+          }
           return
         }
 
         if (item.kind === 'image') {
           if (item.mime === 'image/png' || item.mime === 'image/apng') {
             await sdk.clipboard.copyImageFile(fullPath)
-            sdk.toast.show('已复制图片到剪贴板', 'success')
-            return
+          } else {
+            try {
+              const mediaUrl = sdk.vault.mediaUrl(item.fileName)
+              const pngBuf = await imageUrlToPngArrayBuffer(mediaUrl)
+              await sdk.clipboard.copyImageBytes(pngBuf, fullPath)
+            } catch {
+              await sdk.clipboard.copyFiles([fullPath])
+            }
           }
-          try {
-            const mediaUrl = sdk.vault.mediaUrl(item.fileName)
-            const pngBuf = await imageUrlToPngArrayBuffer(mediaUrl)
-            await sdk.clipboard.copyImageBytes(pngBuf, fullPath)
+          if (notifyFromLauncher && sdk.notify?.send) {
+            void sdk.notify.send({
+              title: '已复制图片到剪贴板',
+              subtitle: '随手暂存篮 · 快捷搜索',
+              body: item.title,
+              iconUrl: sdk.vault.mediaUrl(item.fileName),
+              tone: 'success',
+              badges: [{ label: extBadge(item.fileName || item.title) }],
+              durationMs: 3600,
+              sound: 'chime',
+            })
+          } else {
             sdk.toast.show('已复制图片到剪贴板', 'success')
-          } catch {
-            // SVG 或特殊编码无法走画布转 PNG 时，回退为复制原始文件引用
-            await sdk.clipboard.copyFiles([fullPath])
-            sdk.toast.show(`已复制图片文件「${item.title}」`, 'success')
           }
           return
         }
 
         await sdk.clipboard.copyFiles([fullPath])
-        sdk.toast.show(`已复制文件「${item.title}」`, 'success')
+        if (notifyFromLauncher && sdk.notify?.send) {
+          void sdk.notify.send({
+            title: `已复制文件「${item.title}」`,
+            subtitle: '随手暂存篮 · 快捷搜索',
+            body: formatSize(item.sizeBytes) ? `文件大小：${formatSize(item.sizeBytes)}` : '文件已写入剪贴板',
+            tone: 'success',
+            badges: [{ label: extBadge(item.title) }],
+            durationMs: 3600,
+            sound: 'chime',
+          })
+        } else {
+          sdk.toast.show(`已复制文件「${item.title}」`, 'success')
+        }
       } catch (err) {
-        sdk.toast.show(`复制失败: ${String(err)}`, 'danger')
+        if (notifyFromLauncher && sdk.notify?.send) {
+          void sdk.notify.send({
+            title: '复制暂存条目失败',
+            subtitle: '随手暂存篮',
+            body: String(err),
+            tone: 'danger',
+            durationMs: 4200,
+          })
+        } else {
+          sdk.toast.show(`复制失败: ${String(err)}`, 'danger')
+        }
       }
     }
 
@@ -673,7 +785,17 @@ export default {
       }
     }
 
+    function formatDurationClock(sec) {
+      if (!Number.isFinite(sec) || sec < 0) return '0:00'
+      const total = Math.floor(sec)
+      const m = Math.floor(total / 60)
+      const s = total % 60
+      return `${m}:${String(s).padStart(2, '0')}`
+    }
+
     function renderPreviewEl() {
+      previewCleanup?.()
+      previewCleanup = null
       const prevEl = container.querySelector('.sp-stash-preview')
       if (prevEl) prevEl.remove()
       if (!previewState) return
@@ -681,19 +803,59 @@ export default {
       if (!item) return
 
       const mediaUrl = item.fileName ? sdk.vault.mediaUrl(item.fileName) : ''
+      const playSvg =
+        '<svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor"><path d="M4 2.75a.75.75 0 0 1 1.14-.64l8.5 5.25a.75.75 0 0 1 0 1.28l-8.5 5.25A.75.75 0 0 1 4 13.25V2.75z"/></svg>'
+      const pauseSvg =
+        '<svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor"><rect x="3.5" y="2.5" width="3.2" height="11" rx="1"/><rect x="9.3" y="2.5" width="3.2" height="11" rx="1"/></svg>'
+      const volOnSvg =
+        '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="2.5,6 5.5,6 9,3 9,13 5.5,10 2.5,10" fill="currentColor" stroke="none"/><path d="M11.3 5.3a3.8 3.8 0 0 1 0 5.4"/><path d="M13.2 3.6a6.2 6.2 0 0 1 0 8.8"/></svg>'
+      const volOffSvg =
+        '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="2.5,6 5.5,6 9,3 9,13 5.5,10 2.5,10" fill="currentColor" stroke="none"/><line x1="11.5" y1="5.8" x2="14.5" y2="10.2"/><line x1="14.5" y1="5.8" x2="11.5" y2="10.2"/></svg>'
+
+      const buildMediaControlsBar = (initialMuted) => `
+        <div class="sp-stash-media-bar" data-media-bar>
+          <button type="button" class="sp-stash-media-btn" data-media-toggle aria-label="播放或暂停">${playSvg}</button>
+          <div class="sp-stash-media-track" data-media-seek>
+            <div class="sp-stash-media-fill" data-media-fill style="width:0%"></div>
+          </div>
+          <span class="sp-stash-media-time" data-media-time>0:00 / 0:00</span>
+          <button type="button" class="sp-stash-media-btn" data-media-mute aria-label="静音或取消静音">${initialMuted ? volOffSvg : volOnSvg}</button>
+          <div class="sp-stash-vol-track" data-vol-seek title="音量">
+            <div class="sp-stash-vol-fill" data-vol-fill style="width:${initialMuted ? '0%' : '80%'}"></div>
+          </div>
+        </div>`
+
       let bodyHtml = ''
+      let hasCustomPlayer = false
       if (item.kind === 'image') {
         bodyHtml =
           mediaUrl && !failedMedia.has(item.fileName)
             ? `<img class="sp-stash-preview-img" src="${escapeHtml(mediaUrl)}" alt="" />`
             : `<div class="sp-stash-preview-rich">图片文件不存在或无法预览</div>`
       } else if (item.kind === 'video') {
-        bodyHtml =
-          mediaUrl && !failedMedia.has(item.fileName)
-            ? `<video class="sp-stash-preview-video" src="${escapeHtml(mediaUrl)}" autoplay muted loop playsinline controls></video>`
-            : `<div class="sp-stash-preview-rich">视频文件不存在或无法播放</div>`
+        if (mediaUrl && !failedMedia.has(item.fileName)) {
+          hasCustomPlayer = true
+          bodyHtml = `<div class="sp-stash-media-wrap">
+            <video class="sp-stash-preview-video" src="${escapeHtml(mediaUrl)}" autoplay muted loop playsinline></video>
+            ${buildMediaControlsBar(true)}
+          </div>`
+        } else {
+          bodyHtml = `<div class="sp-stash-preview-rich">视频文件不存在或无法播放</div>`
+        }
       } else if (item.kind === 'audio') {
-        bodyHtml = `<audio class="sp-stash-preview-audio" src="${escapeHtml(mediaUrl)}" controls preload="metadata"></audio>`
+        if (mediaUrl && !failedMedia.has(item.fileName)) {
+          hasCustomPlayer = true
+          bodyHtml = `<div class="sp-stash-media-wrap is-audio">
+            <audio class="sp-stash-preview-audio-el" src="${escapeHtml(mediaUrl)}" preload="metadata"></audio>
+            <div class="sp-stash-audio-head">
+              <span class="sp-stash-audio-badge">${escapeHtml(extBadge(item.title))}</span>
+              <span class="sp-stash-audio-name">${escapeHtml(item.title)}</span>
+            </div>
+            ${buildMediaControlsBar(false)}
+          </div>`
+        } else {
+          bodyHtml = `<div class="sp-stash-preview-rich">音频文件不存在或无法播放</div>`
+        }
       } else if (item.kind === 'text') {
         const inner = item.html
           ? sanitizeRichHtml(item.html)
@@ -721,12 +883,136 @@ export default {
       const root = container.querySelector('.sp-stash')
       if (root) {
         root.appendChild(box)
+        box.addEventListener('pointerdown', (e) => {
+          e.stopPropagation()
+        })
         box.addEventListener('mouseenter', () => {
           clearTimeout(hidePreviewTimer)
         })
         box.addEventListener('mouseleave', () => {
           scheduleHideHoverPreview()
         })
+
+        if (hasCustomPlayer) {
+          const media = box.querySelector('video, audio')
+          const toggleBtn = box.querySelector('[data-media-toggle]')
+          const seekTrack = box.querySelector('[data-media-seek]')
+          const seekFill = box.querySelector('[data-media-fill]')
+          const timeEl = box.querySelector('[data-media-time]')
+          const muteBtn = box.querySelector('[data-media-mute]')
+          const volTrack = box.querySelector('[data-vol-seek]')
+          const volFill = box.querySelector('[data-vol-fill]')
+          if (media) {
+            if (item.kind === 'audio') {
+              media.volume = 0.8
+            }
+            const syncUi = () => {
+              const dur = Number.isFinite(media.duration) && media.duration > 0 ? media.duration : 0
+              const cur = Number.isFinite(media.currentTime) ? media.currentTime : 0
+              const pct = dur > 0 ? Math.min(100, Math.max(0, (cur / dur) * 100)) : 0
+              if (seekFill) seekFill.style.width = `${pct.toFixed(2)}%`
+              if (timeEl) {
+                timeEl.textContent = `${formatDurationClock(cur)} / ${formatDurationClock(dur)}`
+              }
+              if (toggleBtn) {
+                toggleBtn.innerHTML = media.paused ? playSvg : pauseSvg
+              }
+              if (muteBtn) {
+                muteBtn.innerHTML = media.muted || media.volume === 0 ? volOffSvg : volOnSvg
+              }
+              if (volFill) {
+                const vPct = media.muted ? 0 : Math.round((media.volume || 0) * 100)
+                volFill.style.width = `${vPct}%`
+              }
+            }
+
+            const togglePlay = () => {
+              if (media.paused) {
+                void media.play().catch(() => {})
+              } else {
+                media.pause()
+              }
+              syncUi()
+            }
+
+            if (item.kind === 'video') {
+              media.addEventListener('click', (e) => {
+                e.stopPropagation()
+                togglePlay()
+              })
+            }
+            toggleBtn?.addEventListener('click', (e) => {
+              e.stopPropagation()
+              togglePlay()
+            })
+            muteBtn?.addEventListener('click', (e) => {
+              e.stopPropagation()
+              if (media.muted || media.volume === 0) {
+                media.muted = false
+                if (media.volume === 0) media.volume = 0.8
+              } else {
+                media.muted = true
+              }
+              syncUi()
+            })
+
+            let draggingMode = null
+            const applySeekAtClientX = (clientX) => {
+              if (!seekTrack) return
+              const dur = Number.isFinite(media.duration) && media.duration > 0 ? media.duration : 0
+              if (dur <= 0) return
+              const rect = seekTrack.getBoundingClientRect()
+              const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / Math.max(1, rect.width)))
+              media.currentTime = ratio * dur
+              syncUi()
+            }
+            const applyVolAtClientX = (clientX) => {
+              if (!volTrack) return
+              const rect = volTrack.getBoundingClientRect()
+              const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / Math.max(1, rect.width)))
+              media.muted = ratio === 0
+              media.volume = ratio
+              syncUi()
+            }
+
+            seekTrack?.addEventListener('pointerdown', (e) => {
+              e.stopPropagation()
+              draggingMode = 'seek'
+              applySeekAtClientX(e.clientX)
+            })
+            volTrack?.addEventListener('pointerdown', (e) => {
+              e.stopPropagation()
+              draggingMode = 'vol'
+              applyVolAtClientX(e.clientX)
+            })
+
+            const onWinMove = (e) => {
+              if (draggingMode === 'seek') applySeekAtClientX(e.clientX)
+              else if (draggingMode === 'vol') applyVolAtClientX(e.clientX)
+            }
+            const onWinUp = () => {
+              draggingMode = null
+            }
+            window.addEventListener('pointermove', onWinMove)
+            window.addEventListener('pointerup', onWinUp)
+            media.addEventListener('timeupdate', syncUi)
+            media.addEventListener('loadedmetadata', syncUi)
+            media.addEventListener('play', syncUi)
+            media.addEventListener('pause', syncUi)
+            media.addEventListener('volumechange', syncUi)
+            syncUi()
+
+            previewCleanup = () => {
+              window.removeEventListener('pointermove', onWinMove)
+              window.removeEventListener('pointerup', onWinUp)
+              try {
+                media.pause()
+              } catch {
+                // ignore
+              }
+            }
+          }
+        }
 
         const richEl = box.querySelector('.sp-stash-preview-rich')
         if (richEl && richEl.scrollHeight > richEl.clientHeight + 2) {
@@ -1051,7 +1337,14 @@ export default {
     window.addEventListener('keydown', onDocKeyDown)
     window.addEventListener('wheel', onWindowWheel, { passive: false })
 
+    unlistenSearchExec = sdk.search?.onExecute(async (itemId) => {
+      const target = items.find((i) => i.id === itemId)
+      if (!target) return
+      await copyItem(target, false, true)
+    })
+
     syncCardMenu()
+    syncSearchIndex()
     hydrateAllPaths()
     render()
 
@@ -1059,9 +1352,12 @@ export default {
       disposed = true
       clearTimeout(previewTimer)
       clearTimeout(hidePreviewTimer)
+      previewCleanup?.()
+      previewCleanup = null
       unlistenDrop?.()
       unlistenConfig?.()
       unlistenAction?.()
+      unlistenSearchExec?.()
       window.removeEventListener('pointermove', onDocPointerMove)
       window.removeEventListener('pointerup', onDocPointerUp)
       window.removeEventListener('pointercancel', onDocPointerUp)

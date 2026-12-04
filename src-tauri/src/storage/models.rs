@@ -59,6 +59,34 @@ impl Default for UpdateChannel {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NotificationMode {
+    Custom,
+    Windows,
+}
+
+impl Default for NotificationMode {
+    fn default() -> Self {
+        Self::Custom
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NotificationPosition {
+    BottomRight,
+    TopRight,
+    BottomLeft,
+    TopLeft,
+}
+
+impl Default for NotificationPosition {
+    fn default() -> Self {
+        Self::BottomRight
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MonitorDescriptor {
@@ -108,6 +136,12 @@ pub struct SettingsData {
     pub sample_plugins_seeded: bool,
     #[serde(default)]
     pub seeded_builtin_plugins: Vec<String>,
+    #[serde(default)]
+    pub notification_mode: NotificationMode,
+    #[serde(default)]
+    pub notification_monitor: Option<String>,
+    #[serde(default)]
+    pub notification_position: NotificationPosition,
 }
 
 impl Default for SettingsData {
@@ -139,6 +173,9 @@ impl Default for SettingsData {
             disabled_plugins: Vec::new(),
             sample_plugins_seeded: false,
             seeded_builtin_plugins: Vec::new(),
+            notification_mode: NotificationMode::Custom,
+            notification_monitor: None,
+            notification_position: NotificationPosition::BottomRight,
         }
     }
 }

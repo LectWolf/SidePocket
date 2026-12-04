@@ -38,6 +38,12 @@ export const PLUGIN_PERMISSION_META: Record<string, PluginPermissionMeta> = {
     description: '在侧栏或设置窗口中弹出通知与可撤回提示条',
     risk: 'normal',
   },
+  notify: {
+    key: 'notify',
+    label: '系统通知',
+    description: '发送自绘悬浮或系统级桌面消息提示（支持富文本、图片、进度条与交互按钮）',
+    risk: 'normal',
+  },
   net: {
     key: 'net',
     label: '网络访问',

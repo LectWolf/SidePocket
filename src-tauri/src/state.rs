@@ -1,10 +1,13 @@
 use serde::Serialize;
+use std::collections::HashMap;
 use std::sync::Mutex;
 
+use crate::plugins::{DispatchedNotification, StoredPluginSearchItem};
 use crate::storage::engine::StorageEngine;
 use crate::storage::models::{
-    DockSide, EffectiveTheme, FileOpenMode, MonitorDescriptor, RecoveryReport, SettingsData,
-    ThemeMode, UpdateChannel, VisibilityPolicy, WorkspaceData,
+    DockSide, EffectiveTheme, FileOpenMode, MonitorDescriptor, NotificationMode,
+    NotificationPosition, RecoveryReport, SettingsData, ThemeMode, UpdateChannel, VisibilityPolicy,
+    WorkspaceData,
 };
 use crate::windows::win32;
 
@@ -38,6 +41,9 @@ pub struct AppStateSnapshot {
     pub git_sha: String,
     pub disabled_plugins: Vec<String>,
     pub handle_suppressed: bool,
+    pub notification_mode: NotificationMode,
+    pub notification_monitor: Option<String>,
+    pub notification_position: NotificationPosition,
     pub workspace: WorkspaceData,
     pub recovery: RecoveryReport,
 }
@@ -57,6 +63,8 @@ pub struct AppRuntimeState {
     pub handle_suppressed: bool,
     pub last_drawer_open_ms: u128,
     pub storage: StorageEngine,
+    pub plugin_search_items: HashMap<String, Vec<StoredPluginSearchItem>>,
+    pub active_notifications: Vec<DispatchedNotification>,
 }
 
 impl AppRuntimeState {
@@ -78,6 +86,8 @@ impl AppRuntimeState {
             handle_suppressed: false,
             last_drawer_open_ms: 0,
             storage,
+            plugin_search_items: HashMap::new(),
+            active_notifications: Vec::new(),
         }
     }
 
@@ -130,6 +140,9 @@ impl AppRuntimeState {
             git_sha: env!("SIDEPOCKET_GIT_SHA").to_string(),
             disabled_plugins: self.settings.disabled_plugins.clone(),
             handle_suppressed: self.handle_suppressed,
+            notification_mode: self.settings.notification_mode,
+            notification_monitor: self.settings.notification_monitor.clone(),
+            notification_position: self.settings.notification_position,
             workspace: self.workspace.clone(),
             recovery: self.recovery.clone(),
         }

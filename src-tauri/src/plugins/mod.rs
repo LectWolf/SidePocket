@@ -438,6 +438,7 @@ pub struct PluginImportPreview {
     pub manifest: PluginManifest,
     pub already_installed: bool,
     pub existing_version: Option<String>,
+    pub cleanup_dir: Option<String>,
 }
 
 pub fn inspect_plugin_dir(plugins_dir: &Path, src_dir: &Path) -> Result<PluginImportPreview, String> {
@@ -455,7 +456,204 @@ pub fn inspect_plugin_dir(plugins_dir: &Path, src_dir: &Path) -> Result<PluginIm
         manifest,
         already_installed: existing_manifest.is_some(),
         existing_version: existing_manifest.map(|m| m.version),
+        cleanup_dir: None,
     })
+}
+
+static PLUGIN_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn resolve_staged_plugin_root(stage_dir: &Path) -> Result<PathBuf, String> {
+    if stage_dir.join("manifest.json").is_file() {
+        return Ok(stage_dir.to_path_buf());
+    }
+    let mut top_dirs = Vec::new();
+    let entries = fs::read_dir(stage_dir).map_err(|e| format!("读取解压目录失败: {e}"))?;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == "__MACOSX" || name == ".DS_Store" || name.eq_ignore_ascii_case("Thumbs.db") {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            top_dirs.push(path);
+        }
+    }
+    if top_dirs.len() == 1 && top_dirs[0].join("manifest.json").is_file() {
+        return Ok(top_dirs.remove(0));
+    }
+    Err("ZIP 压缩包中未找到有效的 manifest.json".to_string())
+}
+
+pub fn inspect_plugin_zip(plugins_dir: &Path, zip_path: &Path) -> Result<PluginImportPreview, String> {
+    if !zip_path.is_file() {
+        return Err("请选择有效的 ZIP 扩展压缩包".to_string());
+    }
+    let file = File::open(zip_path).map_err(|e| format!("打开 ZIP 文件失败: {e}"))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("解析 ZIP 压缩包失败: {e}"))?;
+
+    if archive.len() > 512 {
+        return Err("ZIP 文件条目过多（最多 512 个）".to_string());
+    }
+
+    let seq = PLUGIN_STAGE_SEQ.fetch_add(1, Ordering::SeqCst);
+    let stage_dir = std::env::temp_dir().join(format!(
+        "sidepocket-plugin-stage-{}-{seq}",
+        now_millis()
+    ));
+    fs::create_dir_all(&stage_dir).map_err(|e| format!("创建临时解压目录失败: {e}"))?;
+
+    let extract_res: Result<PluginImportPreview, String> = (|| {
+        let mut total_uncompressed: u64 = 0;
+        const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+
+        for idx in 0..archive.len() {
+            let mut entry = archive
+                .by_index(idx)
+                .map_err(|e| format!("读取压缩包条目失败: {e}"))?;
+            let Some(rel_path) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+                return Err(format!("检测到非法压缩包路径越界: {}", entry.name()));
+            };
+            if rel_path.as_os_str().is_empty() {
+                continue;
+            }
+            if rel_path.components().any(|c| match c {
+                Component::Normal(seg) => seg == "__MACOSX",
+                Component::CurDir => false,
+                _ => true,
+            }) {
+                continue;
+            }
+
+            let dest_path = stage_dir.join(&rel_path);
+            if entry.is_dir() {
+                fs::create_dir_all(&dest_path).map_err(|e| format!("创建解压目录失败: {e}"))?;
+                continue;
+            }
+
+            total_uncompressed = total_uncompressed.saturating_add(entry.size());
+            if total_uncompressed > MAX_TOTAL_BYTES {
+                return Err("ZIP 解压后体积超过 64 MB 上限".to_string());
+            }
+
+            if let Some(parent) = dest_path.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("创建父目录失败: {e}"))?;
+            }
+            let mut out = File::create(&dest_path).map_err(|e| format!("写入解压文件失败: {e}"))?;
+            let mut limited = (&mut entry).take(MAX_TOTAL_BYTES + 1);
+            let written =
+                std::io::copy(&mut limited, &mut out).map_err(|e| format!("解压文件内容失败: {e}"))?;
+            if written > MAX_TOTAL_BYTES {
+                return Err("ZIP 解压后体积超过 64 MB 上限".to_string());
+            }
+        }
+
+        let plugin_root = resolve_staged_plugin_root(&stage_dir)?;
+        let mut preview = inspect_plugin_dir(plugins_dir, &plugin_root)?;
+        preview.cleanup_dir = Some(stage_dir.to_string_lossy().into_owned());
+        Ok(preview)
+    })();
+
+    if extract_res.is_err() {
+        let _ = fs::remove_dir_all(&stage_dir);
+    }
+    extract_res
+}
+
+pub fn cleanup_plugin_staging_dir(cleanup_dir: Option<&str>) {
+    let Some(raw) = cleanup_dir.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let path = Path::new(raw);
+    let temp_root = std::env::temp_dir();
+    if path.parent() == Some(temp_root.as_path())
+        && path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("sidepocket-plugin-stage-"))
+    {
+        let _ = fs::remove_dir_all(path);
+    }
+}
+
+fn append_dir_to_zip<W: Write + Seek>(
+    writer: &mut zip::ZipWriter<W>,
+    base_dir: &Path,
+    cur_dir: &Path,
+    prefix: &str,
+    options: zip::write::SimpleFileOptions,
+) -> Result<(), String> {
+    for entry in fs::read_dir(cur_dir).map_err(|e| format!("读取插件目录失败: {e}"))? {
+        let entry = entry.map_err(|e| format!("读取目录项失败: {e}"))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == ".git" || name == "node_modules" || name == ".DS_Store" || name.eq_ignore_ascii_case("Thumbs.db") {
+            continue;
+        }
+        let path = entry.path();
+        let rel = path
+            .strip_prefix(base_dir)
+            .map_err(|e| format!("计算相对路径失败: {e}"))?;
+        let rel_norm = rel
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        let zip_name = if prefix.is_empty() {
+            rel_norm
+        } else {
+            format!("{prefix}/{rel_norm}")
+        };
+
+        if path.is_dir() {
+            writer
+                .add_directory(format!("{zip_name}/"), options)
+                .map_err(|e| format!("写入压缩包目录失败: {e}"))?;
+            append_dir_to_zip(writer, base_dir, &path, prefix, options)?;
+        } else if path.is_file() {
+            writer
+                .start_file(&zip_name, options)
+                .map_err(|e| format!("创建压缩包文件项失败: {e}"))?;
+            let mut f = File::open(&path).map_err(|e| format!("读取插件文件失败: {e}"))?;
+            std::io::copy(&mut f, writer).map_err(|e| format!("写入压缩包数据失败: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+pub fn export_plugin_to_zip(
+    plugins_dir: &Path,
+    plugin_id: &str,
+    dest_zip: &Path,
+) -> Result<PluginManifest, String> {
+    validate_plugin_id(plugin_id)?;
+    let plugin_dir = plugins_dir.join(plugin_id);
+    if !plugin_dir.is_dir() {
+        return Err(format!("插件「{plugin_id}」不存在或已卸载"));
+    }
+    let manifest = read_manifest(&plugin_dir)?;
+    if let Some(parent) = dest_zip.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建导出目录失败: {e}"))?;
+        }
+    }
+    let out_file = File::create(dest_zip).map_err(|e| format!("创建导出 ZIP 失败: {e}"))?;
+    let mut writer = zip::ZipWriter::new(out_file);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    append_dir_to_zip(&mut writer, &plugin_dir, &plugin_dir, &manifest.id, options)?;
+    writer
+        .finish()
+        .map_err(|e| format!("完成 ZIP 打包失败: {e}"))?;
+    Ok(manifest)
+}
+
+pub fn read_installed_manifest(plugins_dir: &Path, plugin_id: &str) -> Result<PluginManifest, String> {
+    validate_plugin_id(plugin_id)?;
+    let plugin_dir = plugins_dir.join(plugin_id);
+    read_manifest(&plugin_dir)
 }
 
 pub fn uninstall_plugin(plugins_dir: &Path, plugin_id: &str) -> Result<(), String> {
@@ -472,6 +670,14 @@ pub fn ensure_permission(
     plugin_id: &str,
     required_perm: &str,
 ) -> Result<(), String> {
+    ensure_plugin_permission(plugins_dir, plugin_id, required_perm).map(|_| ())
+}
+
+pub fn ensure_plugin_permission(
+    plugins_dir: &Path,
+    plugin_id: &str,
+    required_perm: &str,
+) -> Result<PluginManifest, String> {
     validate_plugin_id(plugin_id)?;
     let plugin_dir = plugins_dir.join(plugin_id);
     let manifest = read_manifest(&plugin_dir)?;
@@ -481,7 +687,7 @@ pub fn ensure_permission(
             manifest.name
         ));
     }
-    Ok(())
+    Ok(manifest)
 }
 
 fn load_plugin_kv(plugin_data_dir: &Path, plugin_id: &str) -> HashMap<String, serde_json::Value> {
@@ -1728,6 +1934,118 @@ pub fn plugin_fs_exists(
     Ok(Path::new(path.trim()).exists())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginSearchItem {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: String,
+    #[serde(default)]
+    pub tag: String,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub icon_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredPluginSearchItem {
+    pub card_id: String,
+    pub plugin_id: String,
+    pub card_title: String,
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub tag: String,
+    pub keywords: Vec<String>,
+    pub icon: Option<String>,
+    pub icon_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationBadge {
+    pub label: String,
+    #[serde(default)]
+    pub color: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationField {
+    pub label: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationAction {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub primary: bool,
+    #[serde(default)]
+    pub danger: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginNotificationPayload {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: Option<String>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub tone: Option<String>,
+    #[serde(default)]
+    pub icon_url: Option<String>,
+    #[serde(default)]
+    pub image_url: Option<String>,
+    #[serde(default)]
+    pub badges: Vec<NotificationBadge>,
+    #[serde(default)]
+    pub fields: Vec<NotificationField>,
+    #[serde(default)]
+    pub progress: Option<f64>,
+    #[serde(default)]
+    pub rich_html: Option<String>,
+    #[serde(default)]
+    pub actions: Vec<NotificationAction>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub sound: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DispatchedNotification {
+    pub id: String,
+    pub plugin_id: String,
+    pub card_id: Option<String>,
+    pub title: String,
+    pub subtitle: String,
+    pub body: String,
+    pub tone: String,
+    pub icon_url: Option<String>,
+    pub image_url: Option<String>,
+    pub badges: Vec<NotificationBadge>,
+    pub fields: Vec<NotificationField>,
+    pub progress: Option<f64>,
+    pub rich_html: Option<String>,
+    pub actions: Vec<NotificationAction>,
+    pub duration_ms: u64,
+    pub sound: String,
+    pub created_at_ms: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1984,6 +2302,78 @@ mod tests {
         assert!(plugin_net_dns_query(&plugins_dir, "sample.stash", "example.com", "A").is_err());
         assert!(plugin_shell_exec(&plugins_dir, "sample.stash", "cmd", vec![], None, None, None).is_err());
         assert!(plugin_fs_exists(&plugins_dir, "sample.stash", "C:\\").is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_zip_export_import_and_notify_permission() {
+        let root = temp_dir("zip-notify");
+        let plugins_dir = root.join("plugins");
+        let mut seeded_flag = false;
+        let mut seeded_ids = Vec::new();
+        seed_sample_plugins_if_needed(&plugins_dir, &mut seeded_flag, &mut seeded_ids);
+
+        // notify permission enforcement
+        assert!(ensure_plugin_permission(&plugins_dir, "sample.stash", "notify").is_ok());
+
+        let no_notify_dir = plugins_dir.join("temp.no-notify");
+        fs::create_dir_all(&no_notify_dir).unwrap();
+        fs::write(
+            no_notify_dir.join("manifest.json"),
+            r#"{"id":"temp.no-notify","name":"No Notify","version":"1.0.0","entry":"index.js","permissions":["storage"]}"#,
+        )
+        .unwrap();
+        fs::write(no_notify_dir.join("index.js"), "export function mount() {}").unwrap();
+        assert!(ensure_plugin_permission(&plugins_dir, "temp.no-notify", "notify").is_err());
+
+        // Export sample.stash as ZIP and inspect it (single top-level folder layout)
+        let exported_zip = root.join("sample.stash.zip");
+        let exported_manifest =
+            export_plugin_to_zip(&plugins_dir, "sample.stash", &exported_zip).unwrap();
+        assert_eq!(exported_manifest.id, "sample.stash");
+        assert!(exported_zip.is_file());
+
+        let preview = inspect_plugin_zip(&plugins_dir, &exported_zip).unwrap();
+        assert_eq!(preview.manifest.id, "sample.stash");
+        assert!(preview.already_installed);
+        assert!(preview.cleanup_dir.is_some());
+        cleanup_plugin_staging_dir(preview.cleanup_dir.as_deref());
+        if let Some(cd) = &preview.cleanup_dir {
+            assert!(!Path::new(cd).exists());
+        }
+
+        // Root-level manifest.json ZIP layout
+        let root_zip = root.join("root-layout.zip");
+        {
+            let f = File::create(&root_zip).unwrap();
+            let mut w = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            w.start_file("manifest.json", opts).unwrap();
+            w.write_all(
+                br#"{"id":"zip.root","name":"Root Zip","version":"1.2.0","entry":"index.js","permissions":[]}"#,
+            )
+            .unwrap();
+            w.start_file("index.js", opts).unwrap();
+            w.write_all(b"export default { mount() {} }").unwrap();
+            w.finish().unwrap();
+        }
+        let root_preview = inspect_plugin_zip(&plugins_dir, &root_zip).unwrap();
+        assert_eq!(root_preview.manifest.id, "zip.root");
+        assert!(!root_preview.already_installed);
+        cleanup_plugin_staging_dir(root_preview.cleanup_dir.as_deref());
+
+        // Reject Zip Slip path traversal
+        let slip_zip = root.join("slip.zip");
+        {
+            let f = File::create(&slip_zip).unwrap();
+            let mut w = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            w.start_file("../evil.txt", opts).unwrap();
+            w.write_all(b"evil").unwrap();
+            w.finish().unwrap();
+        }
+        assert!(inspect_plugin_zip(&plugins_dir, &slip_zip).is_err());
+
         let _ = fs::remove_dir_all(&root);
     }
 }
