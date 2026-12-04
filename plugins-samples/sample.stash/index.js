@@ -198,22 +198,43 @@ async function imageUrlToPngArrayBuffer(srcUrl) {
   return blob.arrayBuffer()
 }
 
-function extractHtmlFragment(rawHtml) {
+function parseCfHtml(rawHtml) {
   const s = String(rawHtml || '').trim()
-  if (!s) return ''
+  if (!s) return { fragment: '', sourceUrl: null }
+  let sourceUrl = null
+  const srcMatch = s.match(/^SourceURL:\s*(https?:\/\/\S+)/im)
+  if (srcMatch && srcMatch[1]) {
+    sourceUrl = srcMatch[1].trim()
+  }
   const startMarker = '<!--StartFragment-->'
   const endMarker = '<!--EndFragment-->'
   const idx = s.indexOf(startMarker)
   if (idx >= 0) {
     const after = s.slice(idx + startMarker.length)
     const endIdx = after.indexOf(endMarker)
-    return (endIdx >= 0 ? after.slice(0, endIdx) : after).trim()
+    return {
+      fragment: (endIdx >= 0 ? after.slice(0, endIdx) : after).trim(),
+      sourceUrl,
+    }
   }
-  return s
+  const lines = s.split(/\r?\n/)
+  let bodyStart = 0
+  while (
+    bodyStart < lines.length &&
+    /^(Version|StartHTML|EndHTML|StartFragment|EndFragment|StartSelection|EndSelection|SourceURL):/i.test(
+      lines[bodyStart].trim(),
+    )
+  ) {
+    bodyStart += 1
+  }
+  return {
+    fragment: (bodyStart > 0 ? lines.slice(bodyStart).join('\n') : s).trim(),
+    sourceUrl,
+  }
 }
 
 function sanitizeRichHtml(rawHtml) {
-  const frag = extractHtmlFragment(rawHtml)
+  const { fragment: frag } = parseCfHtml(rawHtml)
   if (!frag) return ''
   try {
     const parser = new DOMParser()
@@ -227,6 +248,7 @@ function sanitizeRichHtml(rawHtml) {
       'font-style',
       'text-decoration',
       'text-decoration-line',
+      'text-align',
     ])
     doc.body.querySelectorAll('*').forEach((el) => {
       for (const attr of Array.from(el.attributes)) {
@@ -245,7 +267,23 @@ function sanitizeRichHtml(rawHtml) {
               const colon = part.indexOf(':')
               if (colon <= 0) return false
               const prop = part.slice(0, colon).trim().toLowerCase()
+              const val = part.slice(colon + 1).trim()
+              if (prop === 'font-size') {
+                return /^([\d.]+(px|em|rem|%))$/i.test(val)
+              }
               return allowedStyleProps.has(prop)
+            })
+            .map((part) => {
+              const colon = part.indexOf(':')
+              const prop = part.slice(0, colon).trim().toLowerCase()
+              const val = part.slice(colon + 1).trim()
+              if (prop === 'font-size') {
+                const px = val.match(/^([\d.]+)px$/i)
+                if (px) {
+                  return `font-size: ${Math.min(22, Math.max(10, Number(px[1])))}px`
+                }
+              }
+              return part
             })
             .join('; ')
           if (kept) el.setAttribute('style', kept)
@@ -958,6 +996,7 @@ export default {
           <button type="button" class="sp-stash-media-btn" data-media-expand title="放大/全屏查看" aria-label="放大查看">${expandSvg}</button>
         </div>`
 
+      let textSourceUrl = null
       let bodyHtml = ''
       let hasCustomPlayer = false
       if (item.kind === 'image') {
@@ -990,10 +1029,22 @@ export default {
           bodyHtml = `<div class="sp-stash-preview-rich">音频文件不存在或无法播放</div>`
         }
       } else if (item.kind === 'text') {
-        const inner = item.html
+        const parsed = item.html ? parseCfHtml(item.html) : { fragment: '', sourceUrl: null }
+        textSourceUrl = parsed.sourceUrl
+        const inner = parsed.fragment
           ? sanitizeRichHtml(item.html)
           : escapeHtml(item.text || '').replace(/\r?\n/g, '<br>')
-        bodyHtml = `<div class="sp-stash-preview-rich">${inner}</div>`
+        let hostBadge = ''
+        if (textSourceUrl) {
+          let label = textSourceUrl
+          try {
+            label = new URL(textSourceUrl).host
+          } catch {
+            // keep raw
+          }
+          hostBadge = `<button type="button" class="sp-stash-source-pill" data-preview-source title="${escapeHtml(textSourceUrl)}">来源：${escapeHtml(label)}</button>`
+        }
+        bodyHtml = `${hostBadge}<div class="sp-stash-preview-rich">${inner}</div>`
       } else {
         bodyHtml = `<div class="sp-stash-preview-rich">${escapeHtml(item.title)}</div>`
       }
@@ -1033,6 +1084,10 @@ export default {
         })
 
         box.querySelector('[data-preview-expand]')?.addEventListener('click', (e) => {
+          e.stopPropagation()
+          void openEnlargedPreview(item)
+        })
+        box.querySelector('[data-preview-source]')?.addEventListener('click', (e) => {
           e.stopPropagation()
           void openEnlargedPreview(item)
         })

@@ -2,6 +2,7 @@
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import {
   Copy,
+  ExternalLink,
   FileText,
   Film,
   Image as ImageIcon,
@@ -42,6 +43,8 @@ const imgOffsetX = ref(0)
 const imgOffsetY = ref(0)
 const imgFitMode = ref<'fit' | 'actual'>('fit')
 const imgPanning = ref(false)
+const imgWheelActive = ref(false)
+let imgWheelTimer: number | undefined
 let panStartX = 0
 let panStartY = 0
 let panOriginX = 0
@@ -236,11 +239,18 @@ function toggleImageFit() {
 function onImageWheel(e: WheelEvent) {
   if (payload.value?.kind !== 'image') return
   e.preventDefault()
+  imgWheelActive.value = true
+  window.clearTimeout(imgWheelTimer)
+  imgWheelTimer = window.setTimeout(() => {
+    imgWheelActive.value = false
+  }, 140)
   zoomImage(e.deltaY < 0 ? 1.14 : 0.88)
 }
 
 function onImagePointerDown(e: PointerEvent) {
   if (e.button !== 0 || payload.value?.kind !== 'image') return
+  const target = e.currentTarget as HTMLElement | null
+  target?.setPointerCapture?.(e.pointerId)
   imgPanning.value = true
   panStartX = e.clientX
   panStartY = e.clientY
@@ -268,42 +278,178 @@ function onWindowPointerUp() {
   imgPanning.value = false
 }
 
-// 文本净化与统计
-function sanitizePreviewHtml(rawHtml: string | null | undefined): string {
-  if (!rawHtml) return ''
+// 解析 Windows CF_HTML 元数据头（提取 SourceURL 与纯片段，消除 Version:0.9 StartHTML:...）
+function parseCfHtml(rawHtml: string | null | undefined): {
+  fragment: string
+  sourceUrl: string | null
+} {
+  const s = String(rawHtml || '').trim()
+  if (!s) return { fragment: '', sourceUrl: null }
+
+  let sourceUrl: string | null = null
+  const srcMatch = s.match(/^SourceURL:\s*(https?:\/\/\S+)/im)
+  if (srcMatch && srcMatch[1]) {
+    sourceUrl = srcMatch[1].trim()
+  }
+
+  const startMarker = '<!--StartFragment-->'
+  const endMarker = '<!--EndFragment-->'
+  const idx = s.indexOf(startMarker)
+  if (idx >= 0) {
+    const after = s.slice(idx + startMarker.length)
+    const endIdx = after.indexOf(endMarker)
+    return {
+      fragment: (endIdx >= 0 ? after.slice(0, endIdx) : after).trim(),
+      sourceUrl,
+    }
+  }
+
+  // 若无注释标记但带有 CF_HTML 文本头，逐行剥离头部键值对
+  const lines = s.split(/\r?\n/)
+  let bodyStart = 0
+  while (
+    bodyStart < lines.length &&
+    /^(Version|StartHTML|EndHTML|StartFragment|EndFragment|StartSelection|EndSelection|SourceURL):/i.test(
+      lines[bodyStart].trim(),
+    )
+  ) {
+    bodyStart += 1
+  }
+  return {
+    fragment: (bodyStart > 0 ? lines.slice(bodyStart).join('\n') : s).trim(),
+    sourceUrl,
+  }
+}
+
+function parseRgbColor(raw: string): { r: number; g: number; b: number; a: number } | null {
+  const s = raw.trim().toLowerCase()
+  const hex = s.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i)
+  if (hex) {
+    const h = hex[1]
+    if (h.length === 3) {
+      return {
+        r: parseInt(h[0] + h[0], 16),
+        g: parseInt(h[1] + h[1], 16),
+        b: parseInt(h[2] + h[2], 16),
+        a: 1,
+      }
+    }
+    return {
+      r: parseInt(h.slice(0, 2), 16),
+      g: parseInt(h.slice(2, 4), 16),
+      b: parseInt(h.slice(4, 6), 16),
+      a: 1,
+    }
+  }
+  const rgb = s.match(/^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*[,/]\s*([\d.]+))?\s*\)$/)
+  if (rgb) {
+    return {
+      r: Math.min(255, Math.max(0, Number(rgb[1]))),
+      g: Math.min(255, Math.max(0, Number(rgb[2]))),
+      b: Math.min(255, Math.max(0, Number(rgb[3]))),
+      a: rgb[4] !== undefined ? Math.min(1, Math.max(0, Number(rgb[4]))) : 1,
+    }
+  }
+  return null
+}
+
+function sanitizeInlineFontSize(raw: string): string | null {
+  const s = raw.trim().toLowerCase()
+  const px = s.match(/^([\d.]+)px$/)
+  if (px) {
+    const v = Math.min(44, Math.max(11, Number(px[1])))
+    return Number.isFinite(v) ? `${v}px` : null
+  }
+  const pt = s.match(/^([\d.]+)pt$/)
+  if (pt) {
+    const v = Math.min(44, Math.max(11, Math.round(Number(pt[1]) * 1.333)))
+    return Number.isFinite(v) ? `${v}px` : null
+  }
+  const em = s.match(/^([\d.]+)(em|rem)$/)
+  if (em) {
+    const v = Math.min(2.6, Math.max(0.75, Number(em[1])))
+    return Number.isFinite(v) ? `${v}em` : null
+  }
+  const pct = s.match(/^([\d.]+)%$/)
+  if (pct) {
+    const v = Math.min(260, Math.max(75, Number(pct[1])))
+    return Number.isFinite(v) ? `${v}%` : null
+  }
+  return null
+}
+
+// 文本净化与排版保留
+function sanitizePreviewHtml(rawFragment: string, isDark: boolean): string {
+  if (!rawFragment) return ''
   try {
     const parser = new DOMParser()
-    const doc = parser.parseFromString(rawHtml, 'text/html')
+    const doc = parser.parseFromString(rawFragment, 'text/html')
     doc
-      .querySelectorAll('script, style, iframe, object, embed, link, meta, base')
+      .querySelectorAll('script, style, iframe, object, embed, link, meta, base, form, input, button')
       .forEach((el) => el.remove())
-    const allowedStyleProps = new Set([
+
+    const passthroughProps = new Set([
       'font-weight',
       'font-style',
       'text-decoration',
       'text-decoration-line',
+      'text-align',
+      'white-space',
     ])
+
     doc.body.querySelectorAll('*').forEach((el) => {
       for (const attr of Array.from(el.attributes)) {
         const name = attr.name.toLowerCase()
-        if (name.startsWith('on')) {
+        if (name.startsWith('on') || name === 'class' || name === 'id') {
           el.removeAttribute(attr.name)
         } else if (name === 'href' || name === 'src') {
-          if (/^\s*(javascript|data:text\/html|vbscript):/i.test(attr.value)) {
+          const val = attr.value.trim()
+          if (
+            /^\s*(javascript|data:text\/html|vbscript):/i.test(val) ||
+            (name === 'src' && !/^(https?:|data:image\/)/i.test(val))
+          ) {
             el.removeAttribute(attr.name)
           }
         } else if (name === 'style') {
-          const kept = attr.value
-            .split(';')
-            .map((p) => p.trim())
-            .filter((p) => {
-              const idx = p.indexOf(':')
-              return idx > 0 && allowedStyleProps.has(p.slice(0, idx).trim().toLowerCase())
-            })
-            .join('; ')
-          if (kept) el.setAttribute('style', kept)
+          const outStyles: string[] = []
+          for (const part of attr.value.split(';')) {
+            const idx = part.indexOf(':')
+            if (idx <= 0) continue
+            const prop = part.slice(0, idx).trim().toLowerCase()
+            const val = part.slice(idx + 1).trim()
+            if (!val) continue
+
+            if (passthroughProps.has(prop)) {
+              if (val.length < 48 && !/url\(|expression\(/i.test(val)) {
+                outStyles.push(`${prop}: ${val}`)
+              }
+            } else if (prop === 'font-size') {
+              const safeSize = sanitizeInlineFontSize(val)
+              if (safeSize) outStyles.push(`font-size: ${safeSize}`)
+            } else if (prop === 'color') {
+              const c = parseRgbColor(val)
+              if (c && c.a > 0.25) {
+                const lum = (0.299 * c.r + 0.587 * c.g + 0.114 * c.b) / 255
+                if ((isDark && lum >= 0.28) || (!isDark && lum <= 0.78)) {
+                  outStyles.push(`color: ${val}`)
+                }
+              }
+            } else if (prop === 'background-color') {
+              const c = parseRgbColor(val)
+              if (c && c.a > 0.08) {
+                const lum = (0.299 * c.r + 0.587 * c.g + 0.114 * c.b) / 255
+                const maxCh = Math.max(c.r, c.g, c.b)
+                const minCh = Math.min(c.r, c.g, c.b)
+                const isNeutralBackdrop = maxCh - minCh < 18 && (lum > 0.86 || lum < 0.16)
+                if (!isNeutralBackdrop) {
+                  outStyles.push(`background-color: rgba(${Math.round(c.r)}, ${Math.round(c.g)}, ${Math.round(c.b)}, ${Math.min(c.a, 0.26).toFixed(2)})`)
+                }
+              }
+            }
+          }
+          if (outStyles.length > 0) el.setAttribute('style', outStyles.join('; '))
           else el.removeAttribute('style')
-        } else if (name !== 'href' && name !== 'colspan' && name !== 'rowspan') {
+        } else if (name !== 'href' && name !== 'colspan' && name !== 'rowspan' && name !== 'alt' && name !== 'title') {
           el.removeAttribute(attr.name)
         }
       }
@@ -311,6 +457,38 @@ function sanitizePreviewHtml(rawHtml: string | null | undefined): string {
     return doc.body.innerHTML
   } catch {
     return ''
+  }
+}
+
+const parsedRich = computed(() => parseCfHtml(payload.value?.html))
+
+const formattedSourceLabel = computed(() => {
+  const urlStr = parsedRich.value.sourceUrl
+  if (!urlStr) return ''
+  try {
+    const u = new URL(urlStr)
+    const path = u.pathname === '/' ? '' : u.pathname
+    const combined = `${u.host}${path}`
+    return combined.length > 36 ? `${combined.slice(0, 35)}…` : combined
+  } catch {
+    return urlStr.length > 36 ? `${urlStr.slice(0, 35)}…` : urlStr
+  }
+})
+
+function openSourceUrl(url: string | null | undefined) {
+  if (!url) return
+  void ipc.openExternalUrl(url).catch((err) => {
+    toast.show(`打开链接失败: ${String(err)}`, 'danger')
+  })
+}
+
+function onRichContentClick(e: MouseEvent) {
+  const anchor = (e.target as HTMLElement | null)?.closest('a[href]') as HTMLAnchorElement | null
+  if (!anchor) return
+  const href = anchor.getAttribute('href') || ''
+  if (/^https?:\/\//i.test(href)) {
+    e.preventDefault()
+    openSourceUrl(href)
   }
 }
 
@@ -459,6 +637,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   pauseMedia()
+  window.clearTimeout(imgWheelTimer)
   unlistenUpdate?.()
   unlistenClosed?.()
   window.removeEventListener('pointermove', onWindowPointerMove)
@@ -542,8 +721,11 @@ onBeforeUnmount(() => {
             :src="payload.mediaUrl"
             alt=""
             draggable="false"
-            class="transition-transform duration-75"
-            :class="imgFitMode === 'fit' ? 'max-h-full max-w-full object-contain' : 'max-h-none max-w-none'"
+            class="will-change-transform"
+            :class="[
+              imgPanning || imgWheelActive ? 'transition-none' : 'transition-transform duration-150 ease-out',
+              imgFitMode === 'fit' ? 'max-h-full max-w-full object-contain' : 'max-h-none max-w-none',
+            ]"
             :style="{
               transform: `translate3d(${imgOffsetX}px, ${imgOffsetY}px, 0) scale(${imgScale}) rotate(${imgRotation}deg)`,
             }"
@@ -737,11 +919,23 @@ onBeforeUnmount(() => {
 
       <!-- 文本 / 富文本 -->
       <template v-else-if="payload?.kind === 'text'">
-        <div class="flex items-center justify-between border-b border-[var(--sp-card-border)] px-4 py-2 text-xs">
-          <span class="text-[var(--sp-text-muted)]">{{ textStats }}</span>
-          <div class="flex items-center gap-1.5">
+        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--sp-card-border)] px-4 py-2 text-xs">
+          <div class="flex min-w-0 items-center gap-2">
+            <span class="shrink-0 text-[var(--sp-text-muted)]">{{ textStats }}</span>
             <button
-              v-if="payload.html"
+              v-if="parsedRich.sourceUrl"
+              type="button"
+              :title="`在外部浏览器打开来源：${parsedRich.sourceUrl}`"
+              class="inline-flex max-w-[280px] items-center gap-1 rounded-full border border-[var(--sp-accent)]/45 bg-transparent px-2.5 py-[1px] text-[11px] font-medium text-[var(--sp-accent-text)] transition-colors hover:bg-[var(--sp-accent-soft)] cursor-pointer"
+              @click="openSourceUrl(parsedRich.sourceUrl)"
+            >
+              <ExternalLink class="h-3 w-3 shrink-0" />
+              <span class="truncate">{{ formattedSourceLabel }}</span>
+            </button>
+          </div>
+          <div class="flex shrink-0 items-center gap-1.5">
+            <button
+              v-if="parsedRich.fragment"
               type="button"
               class="rounded-md border border-[var(--sp-card-border)] bg-[var(--sp-surface-subtle)] px-2 py-0.5 text-[11px] text-[var(--sp-text-primary)] hover:bg-[var(--sp-surface-subtle-hover)] cursor-pointer"
               @click="textPlainOnly = !textPlainOnly"
@@ -775,10 +969,11 @@ onBeforeUnmount(() => {
         <SpScrollArea>
           <div class="p-6">
             <div
-              v-if="payload.html && !textPlainOnly"
-              class="select-text break-words leading-relaxed text-[var(--sp-text-primary)]"
+              v-if="parsedRich.fragment && !textPlainOnly"
+              class="sp-rich-content select-text break-words leading-relaxed text-[var(--sp-text-primary)]"
               :style="{ fontSize: `${textFontSize}px` }"
-              v-html="sanitizePreviewHtml(payload.html)"
+              @click="onRichContentClick"
+              v-html="sanitizePreviewHtml(parsedRich.fragment, store.state.effectiveTheme === 'dark')"
             />
             <pre
               v-else
@@ -800,3 +995,142 @@ onBeforeUnmount(() => {
     <SpToastHost />
   </div>
 </template>
+
+<style scoped>
+.sp-rich-content :deep(h1) {
+  margin: 0.7em 0 0.45em;
+  padding-bottom: 0.25em;
+  border-bottom: 1px solid var(--sp-card-border);
+  font-size: 1.7em;
+  font-weight: 700;
+  line-height: 1.3;
+}
+
+.sp-rich-content :deep(h2) {
+  margin: 0.65em 0 0.4em;
+  padding-bottom: 0.2em;
+  border-bottom: 1px solid var(--sp-card-border);
+  font-size: 1.4em;
+  font-weight: 700;
+  line-height: 1.35;
+}
+
+.sp-rich-content :deep(h3) {
+  margin: 0.55em 0 0.35em;
+  font-size: 1.2em;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.sp-rich-content :deep(h4),
+.sp-rich-content :deep(h5),
+.sp-rich-content :deep(h6) {
+  margin: 0.5em 0 0.3em;
+  font-size: 1.06em;
+  font-weight: 600;
+}
+
+.sp-rich-content :deep(:first-child) {
+  margin-top: 0;
+}
+
+.sp-rich-content :deep(p) {
+  margin: 0.45em 0;
+}
+
+.sp-rich-content :deep(ul) {
+  margin: 0.45em 0;
+  padding-left: 1.55em;
+  list-style: disc;
+}
+
+.sp-rich-content :deep(ol) {
+  margin: 0.45em 0;
+  padding-left: 1.55em;
+  list-style: decimal;
+}
+
+.sp-rich-content :deep(li) {
+  margin: 0.2em 0;
+}
+
+.sp-rich-content :deep(blockquote) {
+  margin: 0.55em 0;
+  padding: 0.35em 0.85em;
+  border-left: 3px solid var(--sp-accent);
+  border-radius: 0 6px 6px 0;
+  background: var(--sp-surface-subtle);
+  color: var(--sp-text-secondary);
+}
+
+.sp-rich-content :deep(code) {
+  padding: 0.12em 0.38em;
+  border-radius: 5px;
+  background: var(--sp-surface-subtle);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 0.88em;
+}
+
+.sp-rich-content :deep(pre) {
+  margin: 0.55em 0;
+  padding: 0.75em 0.9em;
+  border-radius: 8px;
+  border: 1px solid var(--sp-card-border);
+  background: var(--sp-surface-subtle);
+  overflow-x: auto;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 0.88em;
+  line-height: 1.5;
+}
+
+.sp-rich-content :deep(pre code) {
+  padding: 0;
+  background: transparent;
+  font-size: inherit;
+}
+
+.sp-rich-content :deep(a) {
+  color: var(--sp-accent-text);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.sp-rich-content :deep(table) {
+  margin: 0.6em 0;
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.92em;
+}
+
+.sp-rich-content :deep(th),
+.sp-rich-content :deep(td) {
+  padding: 0.4em 0.65em;
+  border: 1px solid var(--sp-card-border);
+  text-align: left;
+}
+
+.sp-rich-content :deep(th) {
+  background: var(--sp-surface-subtle);
+  font-weight: 600;
+}
+
+.sp-rich-content :deep(hr) {
+  margin: 0.8em 0;
+  border: 0;
+  border-top: 1px solid var(--sp-card-border);
+}
+
+.sp-rich-content :deep(img) {
+  max-width: 100%;
+  height: auto;
+  border-radius: 8px;
+}
+
+.sp-rich-content :deep(mark) {
+  padding: 0.08em 0.28em;
+  border-radius: 4px;
+  background: rgba(245, 158, 11, 0.24);
+  color: inherit;
+}
+</style>
