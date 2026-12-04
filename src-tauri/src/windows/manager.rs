@@ -1074,7 +1074,7 @@ pub fn dispatch_notification(app: &AppHandle, notif: DispatchedNotification) {
     if app.get_webview_window("notify").is_some() {
         let _ = app.emit_to("notify", "notify:push", notif_clone);
     } else {
-        let _ = app.run_on_main_thread(move || {
+        thread::spawn(move || {
             let _ = ensure_notify_window(&app_for_win);
             let _ = app_for_win.emit_to("notify", "notify:push", notif_clone);
         });

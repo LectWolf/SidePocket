@@ -1282,12 +1282,15 @@ pub fn confirm_import_plugin(
 }
 
 #[tauri::command]
-pub fn inspect_plugin_zip_dialog(app: AppHandle) -> Result<Option<PluginImportPreview>, String> {
-    let picked = app
-        .dialog()
+pub async fn inspect_plugin_zip_dialog(app: AppHandle) -> Result<Option<PluginImportPreview>, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.dialog()
         .file()
         .add_filter("SidePocket 扩展压缩包", &["zip"])
-        .blocking_pick_file();
+        .pick_file(move |file_path| {
+            let _ = tx.send(file_path);
+        });
+    let picked = rx.recv().map_err(|e| e.to_string())?;
     let Some(file) = picked else {
         return Ok(None);
     };
@@ -1295,7 +1298,11 @@ pub fn inspect_plugin_zip_dialog(app: AppHandle) -> Result<Option<PluginImportPr
         .into_path()
         .map_err(|e| format!("无法解析压缩包路径: {e}"))?;
     let plugins_dir = current_plugins_dir(&app);
-    let preview = plugins::inspect_plugin_zip(&plugins_dir, &zip_path)?;
+    let preview = tauri::async_runtime::spawn_blocking(move || {
+        plugins::inspect_plugin_zip(&plugins_dir, &zip_path)
+    })
+    .await
+    .map_err(|e| format!("解析压缩包任务失败: {e}"))??;
     Ok(Some(preview))
 }
 
@@ -1305,24 +1312,35 @@ pub fn cancel_import_plugin_staging(cleanup_dir: Option<String>) {
 }
 
 #[tauri::command]
-pub fn export_plugin_zip_dialog(app: AppHandle, plugin_id: String) -> Result<Option<String>, String> {
+pub async fn export_plugin_zip_dialog(
+    app: AppHandle,
+    plugin_id: String,
+) -> Result<Option<String>, String> {
     let plugins_dir = current_plugins_dir(&app);
     let manifest = plugins::read_installed_manifest(&plugins_dir, &plugin_id)?;
     let default_name = format!("{}-v{}.zip", manifest.id, manifest.version);
-    let picked = app
-        .dialog()
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.dialog()
         .file()
         .set_file_name(&default_name)
         .add_filter("SidePocket 扩展压缩包", &["zip"])
-        .blocking_save_file();
+        .save_file(move |file_path| {
+            let _ = tx.send(file_path);
+        });
+    let picked = rx.recv().map_err(|e| e.to_string())?;
     let Some(file) = picked else {
         return Ok(None);
     };
     let dest_path = file
         .into_path()
         .map_err(|e| format!("无效导出路径: {e}"))?;
-    plugins::export_plugin_to_zip(&plugins_dir, &plugin_id, &dest_path)?;
-    Ok(Some(dest_path.to_string_lossy().into_owned()))
+    let dest_str = dest_path.to_string_lossy().into_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        plugins::export_plugin_to_zip(&plugins_dir, &plugin_id, &dest_path)
+    })
+    .await
+    .map_err(|e| format!("导出压缩包任务失败: {e}"))??;
+    Ok(Some(dest_str))
 }
 
 fn current_plugins_dir(app: &AppHandle) -> PathBuf {
@@ -2213,7 +2231,7 @@ pub fn set_notification_position(
 }
 
 #[tauri::command]
-pub fn send_test_notification(app: AppHandle) -> Result<(), String> {
+pub async fn send_test_notification(app: AppHandle) -> Result<(), String> {
     let seq = NOTIFY_SEQ.fetch_add(1, Ordering::SeqCst);
     let notif = DispatchedNotification {
         id: format!("sp-test-{seq}"),
@@ -2269,7 +2287,7 @@ pub fn list_active_notifications(app: AppHandle) -> Vec<DispatchedNotification> 
 }
 
 #[tauri::command]
-pub fn set_notify_window_height(app: AppHandle, logical_height: f64) {
+pub async fn set_notify_window_height(app: AppHandle, logical_height: f64) {
     manager::set_notify_window_height(&app, logical_height);
 }
 
@@ -2305,7 +2323,7 @@ pub fn notify_action_clicked(
 }
 
 #[tauri::command]
-pub fn plugin_notify_send(
+pub async fn plugin_notify_send(
     app: AppHandle,
     plugin_id: String,
     card_id: Option<String>,
@@ -2372,7 +2390,7 @@ pub fn plugin_notify_dismiss(
 }
 
 #[tauri::command]
-pub fn open_preview_window(app: AppHandle, payload: PluginPreviewPayload) -> Result<(), String> {
+pub async fn open_preview_window(app: AppHandle, payload: PluginPreviewPayload) -> Result<(), String> {
     manager::open_preview_window(&app, payload)
 }
 
@@ -2384,11 +2402,11 @@ pub fn get_preview_payload(app: AppHandle) -> Option<PluginPreviewPayload> {
 }
 
 #[tauri::command]
-pub fn close_preview_window(app: AppHandle) {
+pub async fn close_preview_window(app: AppHandle) {
     manager::close_preview_window(&app);
 }
 
 #[tauri::command]
-pub fn set_preview_fullscreen(app: AppHandle, fullscreen: bool) -> Result<bool, String> {
+pub async fn set_preview_fullscreen(app: AppHandle, fullscreen: bool) -> Result<bool, String> {
     manager::set_preview_fullscreen(&app, fullscreen)
 }
