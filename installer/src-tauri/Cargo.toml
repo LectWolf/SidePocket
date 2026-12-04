@@ -1,6 +1,6 @@
 [package]
 name = "sidepocket-setup"
-version = "0.1.4"
+version = "0.1.5"
 description = "SidePocket 自定义安装与卸载程序"
 authors = ["LectWolf"]
 edition = "2021"
