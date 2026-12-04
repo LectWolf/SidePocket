@@ -3,7 +3,7 @@ import { AlertTriangle, Ban, RefreshCw } from 'lucide-vue-next'
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import SpButton from '@/components/ui/SpButton.vue'
 import { useToast } from '@/composables/useToast'
-import { createCardSdk, importPluginModule, type PluginModule } from '@/plugins/sdk'
+import { loadPluginCached, createCardSdk, type PluginModule } from '@/plugins/sdk'
 import { ipc } from '@/services/ipc'
 import type {
   CardInstance,
@@ -45,14 +45,19 @@ const toast = useToast()
 const hostEl = ref<HTMLElement | null>(null)
 const errorMessage = ref<string | null>(null)
 const loading = ref(true)
+const showLoadingHint = ref(false)
 
 let shadowRoot: ShadowRoot | null = null
 let activeMod: PluginModule | null = null
+let loadingHintTimer: number | undefined
 let themeListeners = new Set<(t: EffectiveTheme) => void>()
 let configListeners = new Set<(cfg: Record<string, unknown>) => void>()
 let visibilityListeners = new Set<(v: boolean) => void>()
 
 async function cleanupActiveModule() {
+  window.clearTimeout(loadingHintTimer)
+  loadingHintTimer = undefined
+  showLoadingHint.value = false
   themeListeners.clear()
   configListeners.clear()
   visibilityListeners.clear()
@@ -84,9 +89,15 @@ async function mountPlugin() {
   if (!host) return
 
   loading.value = true
+  showLoadingHint.value = false
+  window.clearTimeout(loadingHintTimer)
+  loadingHintTimer = window.setTimeout(() => {
+    if (loading.value) {
+      showLoadingHint.value = true
+    }
+  }, 280)
   try {
-    const bundle = await ipc.loadPluginBundle(props.card.pluginId)
-    const mod = await importPluginModule(bundle.jsCode)
+    const { bundle, mod } = await loadPluginCached(props.card.pluginId)
 
     if (!shadowRoot) {
       shadowRoot = host.attachShadow({ mode: 'open' })
@@ -161,7 +172,10 @@ async function mountPlugin() {
     await cleanupActiveModule()
     errorMessage.value = err instanceof Error ? err.message : String(err)
   } finally {
+    window.clearTimeout(loadingHintTimer)
+    loadingHintTimer = undefined
     loading.value = false
+    showLoadingHint.value = false
   }
 }
 
@@ -256,9 +270,9 @@ onBeforeUnmount(() => {
   </div>
 
   <!-- Shadow DOM 隔离挂载容器 -->
-  <div v-show="!disabled && !errorMessage" class="relative min-h-[36px]">
+  <div v-show="!disabled && !errorMessage" class="relative" :class="{ 'min-h-[36px]': loading }">
     <div
-      v-if="loading"
+      v-if="showLoadingHint"
       class="py-2 text-center text-[11px] text-[var(--sp-text-muted)]"
     >
       正在加载插件...

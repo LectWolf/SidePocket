@@ -60,6 +60,7 @@ import SpSelect from '@/components/ui/SpSelect.vue'
 import SpToastHost from '@/components/ui/SpToastHost.vue'
 import { useFileIcons } from '@/composables/useFileIcons'
 import { useToast } from '@/composables/useToast'
+import { clearPluginCache } from '@/plugins/sdk'
 import { ipc } from '@/services/ipc'
 import { useAppStore } from '@/stores/app'
 import type {
@@ -329,19 +330,50 @@ function onDesktopMenuSelect(actionId: string) {
   }
 }
 
-// 在显示器边界内做 GPU 滑入/滑出
+// 在显示器边界内做 GPU 滑入/滑出（首帧确保先提交屏外态再过渡滑入）
 const panelVisible = ref(false)
+const drawerAsideEl = ref<HTMLElement | null>(null)
+let hasPresentedOnce = false
+let openAnimToken = 0
+let openAnimTimer: number | undefined
+let openRefreshTimer: number | undefined
+
 watch(
   () => store.state.drawerOpen,
   (isOpen) => {
+    window.clearTimeout(openAnimTimer)
+    window.clearTimeout(openRefreshTimer)
+    const token = ++openAnimToken
+
     if (isOpen) {
       panelVisible.value = false
-      window.requestAnimationFrame(() => {
-        window.requestAnimationFrame(() => {
-          panelVisible.value = true
-        })
+      const startSlide = () => {
+        if (token !== openAnimToken || !store.state.drawerOpen) return
+        void drawerAsideEl.value?.offsetWidth
+        panelVisible.value = true
+        hasPresentedOnce = true
+      }
+
+      void nextTick(() => {
+        if (token !== openAnimToken || !store.state.drawerOpen) return
+        void drawerAsideEl.value?.getBoundingClientRect()
+        if (!hasPresentedOnce) {
+          openAnimTimer = window.setTimeout(() => {
+            window.requestAnimationFrame(() => {
+              window.requestAnimationFrame(startSlide)
+            })
+          }, 32)
+        } else {
+          window.requestAnimationFrame(() => {
+            window.requestAnimationFrame(startSlide)
+          })
+        }
       })
-      void refreshAllVisibleCards()
+
+      openRefreshTimer = window.setTimeout(() => {
+        if (token !== openAnimToken || !store.state.drawerOpen) return
+        void refreshAllVisibleCards()
+      }, 160)
     } else {
       panelVisible.value = false
       editMode.value = false
@@ -633,15 +665,26 @@ const filteredRecentItems = computed(() => {
   return recentItems.value.filter((item) => matchPinyin(item.name, q)).slice(0, 12)
 })
 
-const filteredCards = computed(() => {
+function cardsForSpace(spaceId: string): CardInstance[] {
+  const base = store.state.workspace.cards.filter((c) => c.spaceId === spaceId)
+  if (spaceId !== activeSpaceId.value || !previewOrderIds.value) return base
+  const map = new Map(base.map((c) => [c.id, c]))
+  const ordered = previewOrderIds.value
+    .map((id) => map.get(id))
+    .filter((c): c is CardInstance => Boolean(c))
+  for (const c of base) {
+    if (!ordered.some((o) => o.id === c.id)) ordered.push(c)
+  }
+  return ordered
+}
+
+function cardMatchesSearch(c: CardInstance): boolean {
   const q = searchQuery.value.trim()
-  if (!q) return activeSpaceCards.value
-  return activeSpaceCards.value.filter((c) => {
-    if (matchPinyin(c.title, q)) return true
-    if (c.pluginId === 'core.recent') return filteredRecentItems.value.length > 0
-    return cardVisibleEntries(c).length > 0
-  })
-})
+  if (!q) return true
+  if (matchPinyin(c.title, q)) return true
+  if (c.pluginId === 'core.recent') return filteredRecentItems.value.length > 0
+  return cardVisibleEntries(c).length > 0
+}
 
 async function refreshCardListing(card: CardInstance) {
   if (card.pluginId !== 'core.pocket-group' && card.pluginId !== 'core.folder-mirror') {
@@ -2073,6 +2116,7 @@ onMounted(async () => {
     void refreshRecent()
   })
   unlistenPlugins = await ipc.onPluginsChanged(() => {
+    clearPluginCache()
     void refreshInstalledPlugins()
   })
   unlistenDrop = await ipc.onDrawerRichDrop(async (payload) => {
@@ -2147,6 +2191,8 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   window.clearTimeout(dragArmTimer)
+  window.clearTimeout(openAnimTimer)
+  window.clearTimeout(openRefreshTimer)
   window.clearTimeout(spaceDragArmTimer)
   window.clearTimeout(spaceAutoSwitchTimer)
   window.clearTimeout(recentTooltipTimer)
@@ -2167,7 +2213,8 @@ onBeforeUnmount(() => {
 <template>
   <div class="h-full w-full overflow-hidden">
     <aside
-      class="flex h-full w-full flex-col overflow-hidden rounded-none border-y-0 transition-transform duration-140 ease-[cubic-bezier(0.16,1,0.3,1)]"
+      ref="drawerAsideEl"
+      class="flex h-full w-full flex-col overflow-hidden rounded-none border-y-0 will-change-transform transition-transform duration-140 ease-[cubic-bezier(0.16,1,0.3,1)]"
       :class="[
         store.state.dockSide === 'right'
           ? 'border-l border-r-0 border-[var(--sp-drawer-border)]'
@@ -2350,38 +2397,43 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <!-- 卡片列表区域（仅在拖拽卡片时启用 FLIP 动画，切空间标签瞬间切换） -->
+      <!-- 卡片列表区域（按空间保活，避免切换空间/折叠/搜索时外部插件反复重载闪烁） -->
       <SpScrollArea>
-        <TransitionGroup
-          :key="activeSpaceId"
-          :css="Boolean(draggingCardId)"
-          :name="draggingCardId ? 'sp-sort' : undefined"
-          tag="div"
-          class="space-y-2.5 px-3.5 pb-3.5"
-          :class="{ 'sp-sort-active': Boolean(draggingCardId) }"
+        <div
+          v-for="space in store.state.workspace.spaces"
+          v-show="space.id === activeSpaceId"
+          :key="space.id"
         >
-          <section
-            v-for="card in filteredCards"
-            :key="card.id"
-            :ref="(el) => setCardRef(card.id, el)"
-            :data-card-drop-id="
-              card.pluginId === 'core.pocket-group' || card.pluginId === 'core.folder-mirror'
-                ? card.id
-                : undefined
-            "
-            :data-plugin-drop-id="pluginDropCapableIds.has(card.id) ? card.id : undefined"
-            class="sp-glass-card relative rounded-[var(--sp-radius-card)] p-3"
-            :class="[
-              draggingCardId === card.id
-                ? 'border-dashed border-[var(--sp-accent)] bg-[var(--sp-accent-soft)] opacity-35'
-                : '',
-              (dragActive && dragTargetCardId === card.id) ||
-              internalFileDrag?.targetCardId === card.id
-                ? 'border-[var(--sp-accent)] bg-[var(--sp-accent-soft)] ring-1 ring-[var(--sp-accent)]'
-                : '',
-            ]"
-            @contextmenu="openCardContextMenu($event, card.id)"
+          <TransitionGroup
+            :css="Boolean(draggingCardId && space.id === activeSpaceId)"
+            :name="draggingCardId && space.id === activeSpaceId ? 'sp-sort' : undefined"
+            tag="div"
+            class="space-y-2.5 px-3.5 pb-3.5"
+            :class="{ 'sp-sort-active': Boolean(draggingCardId && space.id === activeSpaceId) }"
           >
+            <section
+              v-for="card in cardsForSpace(space.id)"
+              v-show="cardMatchesSearch(card)"
+              :key="card.id"
+              :ref="(el) => setCardRef(card.id, el)"
+              :data-card-drop-id="
+                card.pluginId === 'core.pocket-group' || card.pluginId === 'core.folder-mirror'
+                  ? card.id
+                  : undefined
+              "
+              :data-plugin-drop-id="pluginDropCapableIds.has(card.id) ? card.id : undefined"
+              class="sp-glass-card relative rounded-[var(--sp-radius-card)] p-3"
+              :class="[
+                draggingCardId === card.id
+                  ? 'border-dashed border-[var(--sp-accent)] bg-[var(--sp-accent-soft)] opacity-35'
+                  : '',
+                (dragActive && dragTargetCardId === card.id) ||
+                internalFileDrag?.targetCardId === card.id
+                  ? 'border-[var(--sp-accent)] bg-[var(--sp-accent-soft)] ring-1 ring-[var(--sp-accent)]'
+                  : '',
+              ]"
+              @contextmenu="openCardContextMenu($event, card.id)"
+            >
             <!-- 拖放悬浮指示徽标 -->
             <div
               v-if="
@@ -2458,8 +2510,8 @@ onBeforeUnmount(() => {
               </button>
             </div>
 
-            <!-- 卡片内容 -->
-            <div v-if="!card.collapsed" class="mt-2.5">
+            <!-- 卡片内容（v-show 保活，避免折叠展开时外部插件重新加载） -->
+            <div v-show="!card.collapsed" class="mt-2.5">
               <!-- 托管空间 & 文件夹映射真实视图 -->
               <template
                 v-if="
@@ -2632,7 +2684,12 @@ onBeforeUnmount(() => {
                   :card="card"
                   :theme="store.state.effectiveTheme"
                   :disabled="store.state.disabledPlugins.includes(card.pluginId)"
-                  :visible="store.state.drawerOpen && !card.collapsed"
+                  :visible="
+                    store.state.drawerOpen &&
+                    !card.collapsed &&
+                    space.id === activeSpaceId &&
+                    cardMatchesSearch(card)
+                  "
                   :register-drop-handler="registerPluginDropHandler"
                   :register-action-handler="registerPluginActionHandler"
                   :register-context-menu="registerPluginContextMenu"
@@ -2645,7 +2702,7 @@ onBeforeUnmount(() => {
           </section>
 
           <div
-            v-if="filteredCards.length === 0"
+            v-if="cardsForSpace(space.id).filter(cardMatchesSearch).length === 0"
             key="__empty__"
             class="flex flex-col items-center justify-center rounded-[var(--sp-radius-card)] border border-dashed border-[var(--sp-card-border)] py-10 text-center"
           >
@@ -2665,6 +2722,7 @@ onBeforeUnmount(() => {
             </SpButton>
           </div>
         </TransitionGroup>
+        </div>
       </SpScrollArea>
 
       <!-- 底部搜索快捷键提示（靠左对齐 + 描边键盘徽章） -->

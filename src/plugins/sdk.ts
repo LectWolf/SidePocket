@@ -4,6 +4,7 @@ import type {
   ClipboardPayload,
   DnsRecordResult,
   EffectiveTheme,
+  PluginBundle,
   PluginContextMenuItem,
   PluginDragStartPayload,
   PluginFormModalOptions,
@@ -491,4 +492,48 @@ export async function importPluginModule(jsCode: string): Promise<PluginModule> 
   } finally {
     URL.revokeObjectURL(url)
   }
+}
+
+const bundleCache = new Map<string, PluginBundle>()
+const moduleCache = new Map<string, PluginModule>()
+const inflightLoads = new Map<string, Promise<{ bundle: PluginBundle; mod: PluginModule }>>()
+
+export function clearPluginCache(pluginId?: string): void {
+  if (pluginId) {
+    bundleCache.delete(pluginId)
+    moduleCache.delete(pluginId)
+    inflightLoads.delete(pluginId)
+  } else {
+    bundleCache.clear()
+    moduleCache.clear()
+    inflightLoads.clear()
+  }
+}
+
+export async function loadPluginCached(
+  pluginId: string,
+): Promise<{ bundle: PluginBundle; mod: PluginModule }> {
+  const cachedBundle = bundleCache.get(pluginId)
+  const cachedMod = moduleCache.get(pluginId)
+  if (cachedBundle && cachedMod) {
+    return { bundle: cachedBundle, mod: cachedMod }
+  }
+
+  const inflight = inflightLoads.get(pluginId)
+  if (inflight) {
+    return inflight
+  }
+
+  const promise = (async () => {
+    const bundle = await ipc.loadPluginBundle(pluginId)
+    const mod = await importPluginModule(bundle.jsCode)
+    bundleCache.set(pluginId, bundle)
+    moduleCache.set(pluginId, mod)
+    return { bundle, mod }
+  })().finally(() => {
+    inflightLoads.delete(pluginId)
+  })
+
+  inflightLoads.set(pluginId, promise)
+  return promise
 }
