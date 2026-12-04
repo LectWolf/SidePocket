@@ -2,7 +2,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use crate::plugins::{DispatchedNotification, StoredPluginSearchItem};
+use crate::plugins::{DispatchedNotification, PluginPreviewPayload, StoredPluginSearchItem};
 use crate::storage::engine::StorageEngine;
 use crate::storage::models::{
     DockSide, EffectiveTheme, FileOpenMode, MonitorDescriptor, NotificationMode,
@@ -65,6 +65,7 @@ pub struct AppRuntimeState {
     pub storage: StorageEngine,
     pub plugin_search_items: HashMap<String, Vec<StoredPluginSearchItem>>,
     pub active_notifications: Vec<DispatchedNotification>,
+    pub current_preview: Option<PluginPreviewPayload>,
 }
 
 impl AppRuntimeState {
@@ -88,6 +89,7 @@ impl AppRuntimeState {
             storage,
             plugin_search_items: HashMap::new(),
             active_notifications: Vec::new(),
+            current_preview: None,
         }
     }
 

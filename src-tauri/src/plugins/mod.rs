@@ -50,6 +50,7 @@ pub struct PluginVaultFileInfo {
     pub path: String,
     pub size_bytes: u64,
     pub is_image: bool,
+    pub is_animated: bool,
     pub media_kind: String,
     pub mime: String,
 }
@@ -832,6 +833,129 @@ pub fn detect_media_by_ext(ext: &str) -> (&'static str, &'static str) {
     }
 }
 
+pub fn is_animated_image_bytes(bytes: &[u8]) -> bool {
+    // WebP (RIFF....WEBP): VP8X animation flag (bit 1 of flags byte) or ANIM chunk
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        let mut off = 12usize;
+        while off + 8 <= bytes.len() {
+            let chunk_id = &bytes[off..off + 4];
+            let chunk_size = u32::from_le_bytes([
+                bytes[off + 4],
+                bytes[off + 5],
+                bytes[off + 6],
+                bytes[off + 7],
+            ]) as usize;
+            let data_start = off + 8;
+            if chunk_id == b"ANIM" {
+                return true;
+            }
+            if chunk_id == b"VP8X" && data_start < bytes.len() && (bytes[data_start] & 0x02) != 0 {
+                return true;
+            }
+            let padded = chunk_size.saturating_add(chunk_size & 1);
+            let Some(next) = data_start.checked_add(padded) else {
+                break;
+            };
+            off = next;
+        }
+        return false;
+    }
+
+    // PNG / APNG: presence of acTL chunk before first IDAT
+    if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        let mut off = 8usize;
+        while off + 12 <= bytes.len() {
+            let chunk_len = u32::from_be_bytes([
+                bytes[off],
+                bytes[off + 1],
+                bytes[off + 2],
+                bytes[off + 3],
+            ]) as usize;
+            let chunk_type = &bytes[off + 4..off + 8];
+            if chunk_type == b"acTL" {
+                return true;
+            }
+            if chunk_type == b"IDAT" || chunk_type == b"IEND" {
+                return false;
+            }
+            let Some(next) = (off + 8).checked_add(chunk_len).and_then(|v| v.checked_add(4)) else {
+                break;
+            };
+            off = next;
+        }
+        return false;
+    }
+
+    // GIF (GIF87a / GIF89a): count >= 2 image descriptors (0x2C)
+    if bytes.len() >= 14 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        let packed = bytes[10];
+        let mut pos = 13usize;
+        if (packed & 0x80) != 0 {
+            let gct_size = 3usize * (1usize << ((packed & 0x07) + 1));
+            pos = pos.saturating_add(gct_size);
+        }
+        let mut frames = 0usize;
+        while pos < bytes.len() {
+            match bytes[pos] {
+                0x3B => break,
+                0x21 => {
+                    pos += 2;
+                    while pos < bytes.len() {
+                        let sub_len = bytes[pos] as usize;
+                        pos += 1;
+                        if sub_len == 0 {
+                            break;
+                        }
+                        pos = pos.saturating_add(sub_len);
+                    }
+                }
+                0x2C => {
+                    frames += 1;
+                    if frames >= 2 {
+                        return true;
+                    }
+                    if pos + 10 > bytes.len() {
+                        break;
+                    }
+                    let lpacked = bytes[pos + 9];
+                    pos += 10;
+                    if (lpacked & 0x80) != 0 {
+                        let lct_size = 3usize * (1usize << ((lpacked & 0x07) + 1));
+                        pos = pos.saturating_add(lct_size);
+                    }
+                    if pos >= bytes.len() {
+                        break;
+                    }
+                    pos += 1; // LZW min code size
+                    while pos < bytes.len() {
+                        let sub_len = bytes[pos] as usize;
+                        pos += 1;
+                        if sub_len == 0 {
+                            break;
+                        }
+                        pos = pos.saturating_add(sub_len);
+                    }
+                }
+                _ => break,
+            }
+        }
+        return false;
+    }
+
+    false
+}
+
+fn is_animated_image_file(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut buf = vec![0u8; 65_536];
+    let Ok(n) = f.read(&mut buf) else {
+        return false;
+    };
+    is_animated_image_bytes(&buf[..n])
+}
+
 pub fn plugin_vault_write_bytes(
     plugins_dir: &Path,
     vault_path: &str,
@@ -848,11 +972,14 @@ pub fn plugin_vault_write_bytes(
         .and_then(|e| e.to_str())
         .unwrap_or("");
     let (media_kind, mime) = detect_media_by_ext(ext);
+    let is_image = media_kind == "image";
+    let is_animated = is_image && is_animated_image_bytes(bytes);
     Ok(PluginVaultFileInfo {
         file_name: safe_name,
         path: dest.to_string_lossy().into_owned(),
         size_bytes: bytes.len() as u64,
-        is_image: media_kind == "image",
+        is_image,
+        is_animated,
         media_kind: media_kind.to_string(),
         mime: mime.to_string(),
     })
@@ -1103,11 +1230,14 @@ pub fn plugin_vault_import_file(
         .and_then(|e| e.to_str())
         .unwrap_or("");
     let (media_kind, mime) = detect_media_by_ext(ext);
+    let is_image = media_kind == "image";
+    let is_animated = is_image && is_animated_image_file(&dest);
     Ok(PluginVaultFileInfo {
         file_name: safe_name,
         path: dest.to_string_lossy().into_owned(),
         size_bytes,
-        is_image: media_kind == "image",
+        is_image,
+        is_animated,
         media_kind: media_kind.to_string(),
         mime: mime.to_string(),
     })
@@ -1183,11 +1313,13 @@ pub fn plugin_vault_fetch_image_url(
     let file_name = validate_safe_filename(&format!("img-{}.{ext}", now_millis()))?;
     let dest = dir.join(&file_name);
     fs::write(&dest, &bytes).map_err(|e| format!("保存图片文件失败: {e}"))?;
+    let is_animated = is_animated_image_bytes(&bytes);
     Ok(PluginVaultFileInfo {
         file_name,
         path: dest.to_string_lossy().into_owned(),
         size_bytes: bytes.len() as u64,
         is_image: true,
+        is_animated,
         media_kind: "image".to_string(),
         mime: mime.to_string(),
     })
@@ -2046,6 +2178,25 @@ pub struct DispatchedNotification {
     pub created_at_ms: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginPreviewPayload {
+    pub kind: String,
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: String,
+    #[serde(default)]
+    pub media_url: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub html: Option<String>,
+    #[serde(default)]
+    pub file_path: Option<String>,
+    #[serde(default)]
+    pub mime: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2375,5 +2526,54 @@ mod tests {
         assert!(inspect_plugin_zip(&plugins_dir, &slip_zip).is_err());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_is_animated_image_bytes() {
+        // Static WebP (RIFF....WEBP + VP8X without animation bit 0x02)
+        let mut static_webp = Vec::new();
+        static_webp.extend_from_slice(b"RIFF\x24\x00\x00\x00WEBP");
+        static_webp.extend_from_slice(b"VP8X\x0a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+        assert!(!is_animated_image_bytes(&static_webp));
+
+        // Animated WebP (VP8X animation bit + ANIM chunk)
+        let mut anim_webp = Vec::new();
+        anim_webp.extend_from_slice(b"RIFF\x24\x00\x00\x00WEBP");
+        anim_webp.extend_from_slice(b"VP8X\x0a\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+        assert!(is_animated_image_bytes(&anim_webp));
+
+        // Static PNG (IHDR + IDAT)
+        let mut static_png = Vec::new();
+        static_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        static_png.extend_from_slice(&0u32.to_be_bytes());
+        static_png.extend_from_slice(b"IHDR\x00\x00\x00\x00");
+        static_png.extend_from_slice(&0u32.to_be_bytes());
+        static_png.extend_from_slice(b"IDAT\x00\x00\x00\x00");
+        assert!(!is_animated_image_bytes(&static_png));
+
+        // APNG (IHDR + acTL + IDAT)
+        let mut anim_png = Vec::new();
+        anim_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        anim_png.extend_from_slice(&0u32.to_be_bytes());
+        anim_png.extend_from_slice(b"IHDR\x00\x00\x00\x00");
+        anim_png.extend_from_slice(&8u32.to_be_bytes());
+        anim_png.extend_from_slice(b"acTL\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00");
+        anim_png.extend_from_slice(&0u32.to_be_bytes());
+        anim_png.extend_from_slice(b"IDAT\x00\x00\x00\x00");
+        assert!(is_animated_image_bytes(&anim_png));
+
+        // Single-frame GIF vs multi-frame GIF
+        let single_gif: Vec<u8> = vec![
+            b'G', b'I', b'F', b'8', b'9', b'a', 1, 0, 1, 0, 0, 0, 0,
+            0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 1, 0x44, 0, 0x3B,
+        ];
+        assert!(!is_animated_image_bytes(&single_gif));
+
+        let multi_gif: Vec<u8> = vec![
+            b'G', b'I', b'F', b'8', b'9', b'a', 1, 0, 1, 0, 0, 0, 0,
+            0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 1, 0x44, 0,
+            0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 1, 0x44, 0, 0x3B,
+        ];
+        assert!(is_animated_image_bytes(&multi_gif));
     }
 }

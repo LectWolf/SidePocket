@@ -403,8 +403,20 @@ export interface PluginVaultFileInfo {
   path: string
   sizeBytes: number
   isImage: boolean
+  isAnimated?: boolean
   mediaKind: MediaKind
   mime: string
+}
+
+export interface PluginPreviewPayload {
+  kind: 'image' | 'video' | 'audio' | 'text'
+  title: string
+  subtitle?: string
+  mediaUrl?: string | null
+  text?: string | null
+  html?: string | null
+  filePath?: string | null
+  mime?: string | null
 }
 
 export interface ClipboardPayload {

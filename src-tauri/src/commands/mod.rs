@@ -16,7 +16,8 @@ use crate::plugins::{
     self, BuiltinPluginBrief, DispatchedNotification, DnsRecordResult, HttpRequestOptions,
     HttpResponseResult, InstalledPluginInfo, NotificationAction, NotificationBadge,
     NotificationField, PluginBundle, PluginFsEntry, PluginImportPreview,
-    PluginNotificationPayload, PluginSearchItem, PluginVaultFileInfo, ShellExecResult,
+    PluginNotificationPayload, PluginPreviewPayload, PluginSearchItem, PluginVaultFileInfo,
+    ShellExecResult,
     StoredPluginSearchItem, TcpConnectResult, TcpReadResult, UdpExchangeResult,
 };
 use crate::space::{ops, watcher::DirWatcherManager};
@@ -2368,4 +2369,26 @@ pub fn plugin_notify_dismiss(
     };
     manager::dismiss_notification(&app, &full_id);
     Ok(())
+}
+
+#[tauri::command]
+pub fn open_preview_window(app: AppHandle, payload: PluginPreviewPayload) -> Result<(), String> {
+    manager::open_preview_window(&app, payload)
+}
+
+#[tauri::command]
+pub fn get_preview_payload(app: AppHandle) -> Option<PluginPreviewPayload> {
+    let state = app.state::<ManagedAppState>();
+    let guard = state.0.lock().expect("app state lock poisoned");
+    guard.current_preview.clone()
+}
+
+#[tauri::command]
+pub fn close_preview_window(app: AppHandle) {
+    manager::close_preview_window(&app);
+}
+
+#[tauri::command]
+pub fn set_preview_fullscreen(app: AppHandle, fullscreen: bool) -> Result<bool, String> {
+    manager::set_preview_fullscreen(&app, fullscreen)
 }

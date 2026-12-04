@@ -53,20 +53,14 @@ const emit = defineEmits<{
 const toast = useToast()
 const hostEl = ref<HTMLElement | null>(null)
 const errorMessage = ref<string | null>(null)
-const loading = ref(true)
-const showLoadingHint = ref(false)
 
 let shadowRoot: ShadowRoot | null = null
 let activeMod: PluginModule | null = null
-let loadingHintTimer: number | undefined
 let themeListeners = new Set<(t: EffectiveTheme) => void>()
 let configListeners = new Set<(cfg: Record<string, unknown>) => void>()
 let visibilityListeners = new Set<(v: boolean) => void>()
 
 async function cleanupActiveModule() {
-  window.clearTimeout(loadingHintTimer)
-  loadingHintTimer = undefined
-  showLoadingHint.value = false
   themeListeners.clear()
   configListeners.clear()
   visibilityListeners.clear()
@@ -94,20 +88,11 @@ async function mountPlugin() {
   errorMessage.value = null
 
   if (props.disabled) {
-    loading.value = false
     return
   }
   const host = hostEl.value
   if (!host) return
 
-  loading.value = true
-  showLoadingHint.value = false
-  window.clearTimeout(loadingHintTimer)
-  loadingHintTimer = window.setTimeout(() => {
-    if (loading.value) {
-      showLoadingHint.value = true
-    }
-  }, 280)
   try {
     const { bundle, mod } = await loadPluginCached(props.card.pluginId)
 
@@ -195,11 +180,6 @@ async function mountPlugin() {
   } catch (err) {
     await cleanupActiveModule()
     errorMessage.value = err instanceof Error ? err.message : String(err)
-  } finally {
-    window.clearTimeout(loadingHintTimer)
-    loadingHintTimer = undefined
-    loading.value = false
-    showLoadingHint.value = false
   }
 }
 
@@ -249,8 +229,9 @@ watch(
 )
 
 watch(
-  () => [props.card.pluginId, props.disabled],
-  () => {
+  [() => props.card.pluginId, () => props.disabled],
+  ([nextId, nextDisabled], [prevId, prevDisabled]) => {
+    if (nextId === prevId && nextDisabled === prevDisabled) return
     void mountPlugin()
   },
 )
@@ -294,13 +275,7 @@ onBeforeUnmount(() => {
   </div>
 
   <!-- Shadow DOM 隔离挂载容器 -->
-  <div v-show="!disabled && !errorMessage" class="relative" :class="{ 'min-h-[36px]': loading }">
-    <div
-      v-if="showLoadingHint"
-      class="py-2 text-center text-[11px] text-[var(--sp-text-muted)]"
-    >
-      正在加载插件...
-    </div>
+  <div v-show="!disabled && !errorMessage" class="relative">
     <div ref="hostEl" class="w-full" />
   </div>
 </template>

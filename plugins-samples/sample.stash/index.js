@@ -39,6 +39,88 @@ function extBadge(name) {
   return ext ? ext.slice(0, 4).toUpperCase() : 'FILE'
 }
 
+function detectAnimatedBytes(u8) {
+  if (!u8 || u8.length < 12) return false
+  // WebP: RIFF....WEBP + ANIM / VP8X animation bit
+  if (
+    u8[0] === 0x52 && u8[1] === 0x49 && u8[2] === 0x46 && u8[3] === 0x46 &&
+    u8[8] === 0x57 && u8[9] === 0x45 && u8[10] === 0x42 && u8[11] === 0x50
+  ) {
+    let off = 12
+    while (off + 8 <= u8.length) {
+      const id = String.fromCharCode(u8[off], u8[off + 1], u8[off + 2], u8[off + 3])
+      const size =
+        u8[off + 4] | (u8[off + 5] << 8) | (u8[off + 6] << 16) | ((u8[off + 7] << 24) >>> 0)
+      if (id === 'ANIM') return true
+      if (id === 'VP8X' && off + 8 < u8.length && (u8[off + 8] & 0x02) !== 0) return true
+      const next = off + 8 + size + (size & 1)
+      if (next <= off + 8) break
+      off = next
+    }
+    return false
+  }
+  // PNG / APNG: acTL chunk before IDAT
+  if (
+    u8[0] === 0x89 && u8[1] === 0x50 && u8[2] === 0x4e && u8[3] === 0x47 &&
+    u8[4] === 0x0d && u8[5] === 0x0a && u8[6] === 0x1a && u8[7] === 0x0a
+  ) {
+    let off = 8
+    while (off + 12 <= u8.length) {
+      const len =
+        ((u8[off] << 24) >>> 0) | (u8[off + 1] << 16) | (u8[off + 2] << 8) | u8[off + 3]
+      const type = String.fromCharCode(u8[off + 4], u8[off + 5], u8[off + 6], u8[off + 7])
+      if (type === 'acTL') return true
+      if (type === 'IDAT' || type === 'IEND') return false
+      off = off + 12 + len
+    }
+    return false
+  }
+  // GIF87a / GIF89a: >= 2 image descriptors (0x2C)
+  if (u8[0] === 0x47 && u8[1] === 0x49 && u8[2] === 0x46 && u8[3] === 0x38) {
+    const packed = u8[10]
+    let pos = 13 + ((packed & 0x80) !== 0 ? 3 * (1 << ((packed & 0x07) + 1)) : 0)
+    let frames = 0
+    while (pos < u8.length) {
+      const blk = u8[pos]
+      if (blk === 0x3b) break
+      if (blk === 0x21) {
+        pos += 2
+        while (pos < u8.length) {
+          const sl = u8[pos++]
+          if (sl === 0) break
+          pos += sl
+        }
+      } else if (blk === 0x2c) {
+        frames += 1
+        if (frames >= 2) return true
+        if (pos + 10 > u8.length) break
+        const lp = u8[pos + 9]
+        pos += 10 + ((lp & 0x80) !== 0 ? 3 * (1 << ((lp & 0x07) + 1)) : 0)
+        if (pos >= u8.length) break
+        pos += 1
+        while (pos < u8.length) {
+          const sl = u8[pos++]
+          if (sl === 0) break
+          pos += sl
+        }
+      } else {
+        break
+      }
+    }
+    return false
+  }
+  return false
+}
+
+function itemKindLabel(item) {
+  if (!item) return '文件'
+  if (item.kind === 'image') return item.animated ? '动图' : '图片'
+  if (item.kind === 'video') return '视频'
+  if (item.kind === 'audio') return '音频'
+  if (item.kind === 'text') return item.html ? '富文本' : '文本'
+  return '文件'
+}
+
 function inferMediaKindFromName(name) {
   const ext = extOf(name)
   if (IMAGE_EXTS.has(ext)) return 'image'
@@ -276,18 +358,7 @@ export default {
 
     function buildSearchItems() {
       return items.map((item) => {
-        const typeLabel =
-          item.kind === 'image'
-            ? '暂存 · 图片'
-            : item.kind === 'video'
-              ? '暂存 · 视频'
-              : item.kind === 'audio'
-                ? '暂存 · 音频'
-                : item.kind === 'text'
-                  ? item.html
-                    ? '暂存 · 富文本'
-                    : '暂存 · 文本'
-                  : '暂存 · 文件'
+        const typeLabel = `暂存 · ${itemKindLabel(item)}`
         const iconKey =
           item.kind === 'image'
             ? 'image'
@@ -436,6 +507,7 @@ export default {
         title: nameOnly,
         fileName: info.fileName,
         mime: info.mime || inferMimeFromName(info.fileName),
+        animated: Boolean(info.isAnimated),
         sizeBytes: info.sizeBytes,
         pinned: false,
         createdAt: Date.now(),
@@ -554,12 +626,12 @@ export default {
           }
           if (notifyFromLauncher && sdk.notify?.send) {
             void sdk.notify.send({
-              title: '已复制图片到剪贴板',
+              title: item.animated ? '已复制动图到剪贴板' : '已复制图片到剪贴板',
               subtitle: '随手暂存篮 · 快捷搜索',
               body: item.title,
               iconUrl: sdk.vault.mediaUrl(item.fileName),
               tone: 'success',
-              badges: [{ label: extBadge(item.fileName || item.title) }],
+              badges: [{ label: itemKindLabel(item) }],
               durationMs: 3600,
               sound: 'chime',
             })
@@ -576,7 +648,7 @@ export default {
             subtitle: '随手暂存篮 · 快捷搜索',
             body: formatSize(item.sizeBytes) ? `文件大小：${formatSize(item.sizeBytes)}` : '文件已写入剪贴板',
             tone: 'success',
-            badges: [{ label: extBadge(item.title) }],
+            badges: [{ label: itemKindLabel(item) }],
             durationMs: 3600,
             sound: 'chime',
           })
@@ -785,6 +857,64 @@ export default {
       }
     }
 
+    async function openEnlargedPreview(item) {
+      if (!item || !sdk.ui?.openPreview) return
+      if (!['image', 'video', 'audio', 'text'].includes(item.kind)) return
+      hideHoverPreview()
+      if (contextMenu) {
+        contextMenu = null
+        render()
+      }
+      const mediaUrl = item.fileName ? sdk.vault.mediaUrl(item.fileName) : undefined
+      const filePath = item.fileName ? await resolveItemPath(item) : undefined
+      const sizeText = formatSize(item.sizeBytes)
+      const subtitle =
+        item.kind === 'text'
+          ? `${itemKindLabel(item)} · ${(item.text || '').length} 字`
+          : `${itemKindLabel(item)}${sizeText ? ` · ${sizeText}` : ''}`
+      await sdk.ui.openPreview({
+        kind: item.kind,
+        title: item.title || itemKindLabel(item),
+        subtitle,
+        mediaUrl: mediaUrl || null,
+        text: item.text ?? null,
+        html: item.html ?? null,
+        filePath: filePath || null,
+        mime: item.mime || null,
+      })
+    }
+
+    async function hydrateAnimatedFlags() {
+      let updated = false
+      for (const it of items) {
+        if (it.kind !== 'image' || typeof it.animated === 'boolean' || !it.fileName) continue
+        const ext = extOf(it.fileName)
+        if (ext !== 'gif' && ext !== 'webp' && ext !== 'png' && ext !== 'apng') {
+          it.animated = false
+          updated = true
+          continue
+        }
+        try {
+          const resp = await fetch(sdk.vault.mediaUrl(it.fileName), {
+            headers: { Range: 'bytes=0-65535' },
+          })
+          if (resp.ok || resp.status === 206) {
+            const buf = new Uint8Array(await resp.arrayBuffer())
+            it.animated = detectAnimatedBytes(buf)
+          } else {
+            it.animated = false
+          }
+          updated = true
+        } catch {
+          // ignore read error for missing files
+        }
+      }
+      if (!disposed && updated) {
+        await persistItems()
+        render()
+      }
+    }
+
     function formatDurationClock(sec) {
       if (!Number.isFinite(sec) || sec < 0) return '0:00'
       const total = Math.floor(sec)
@@ -811,6 +941,8 @@ export default {
         '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="2.5,6 5.5,6 9,3 9,13 5.5,10 2.5,10" fill="currentColor" stroke="none"/><path d="M11.3 5.3a3.8 3.8 0 0 1 0 5.4"/><path d="M13.2 3.6a6.2 6.2 0 0 1 0 8.8"/></svg>'
       const volOffSvg =
         '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="2.5,6 5.5,6 9,3 9,13 5.5,10 2.5,10" fill="currentColor" stroke="none"/><line x1="11.5" y1="5.8" x2="14.5" y2="10.2"/><line x1="14.5" y1="5.8" x2="11.5" y2="10.2"/></svg>'
+      const expandSvg =
+        '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="10,2.5 13.5,2.5 13.5,6"/><polyline points="6,13.5 2.5,13.5 2.5,10"/><line x1="13.5" y1="2.5" x2="9.3" y2="6.7"/><line x1="2.5" y1="13.5" x2="6.7" y2="9.3"/></svg>'
 
       const buildMediaControlsBar = (initialMuted) => `
         <div class="sp-stash-media-bar" data-media-bar>
@@ -823,6 +955,7 @@ export default {
           <div class="sp-stash-vol-track" data-vol-seek title="音量">
             <div class="sp-stash-vol-fill" data-vol-fill style="width:${initialMuted ? '0%' : '80%'}"></div>
           </div>
+          <button type="button" class="sp-stash-media-btn" data-media-expand title="放大/全屏查看" aria-label="放大查看">${expandSvg}</button>
         </div>`
 
       let bodyHtml = ''
@@ -848,7 +981,7 @@ export default {
           bodyHtml = `<div class="sp-stash-media-wrap is-audio">
             <audio class="sp-stash-preview-audio-el" src="${escapeHtml(mediaUrl)}" preload="metadata"></audio>
             <div class="sp-stash-audio-head">
-              <span class="sp-stash-audio-badge">${escapeHtml(extBadge(item.title))}</span>
+              <span class="sp-stash-audio-badge">音频</span>
               <span class="sp-stash-audio-name">${escapeHtml(item.title)}</span>
             </div>
             ${buildMediaControlsBar(false)}
@@ -869,6 +1002,7 @@ export default {
         item.kind === 'text'
           ? `${(item.text || '').length} 字${item.html ? ' · 含格式' : ''}`
           : `${formatSize(item.sizeBytes)}${item.sizeBytes ? ' · ' : ''}${formatTime(item.createdAt)}`
+      const canExpand = ['image', 'video', 'audio', 'text'].includes(item.kind)
 
       const box = document.createElement('div')
       box.className = 'sp-stash-preview'
@@ -878,6 +1012,11 @@ export default {
         <div class="sp-stash-preview-meta">
           <span class="sp-stash-preview-title">${escapeHtml(item.title)}</span>
           <span>${escapeHtml(rightMeta)}</span>
+          ${
+            canExpand
+              ? '<button type="button" class="sp-stash-preview-expand" data-preview-expand title="独立窗口放大/全屏查看">放大</button>'
+              : ''
+          }
         </div>`
 
       const root = container.querySelector('.sp-stash')
@@ -892,6 +1031,22 @@ export default {
         box.addEventListener('mouseleave', () => {
           scheduleHideHoverPreview()
         })
+
+        box.querySelector('[data-preview-expand]')?.addEventListener('click', (e) => {
+          e.stopPropagation()
+          void openEnlargedPreview(item)
+        })
+        box.querySelector('[data-media-expand]')?.addEventListener('click', (e) => {
+          e.stopPropagation()
+          void openEnlargedPreview(item)
+        })
+        if (item.kind === 'image' || item.kind === 'text') {
+          const dblTarget = box.querySelector('.sp-stash-preview-img, .sp-stash-preview-rich')
+          dblTarget?.addEventListener('dblclick', (e) => {
+            e.stopPropagation()
+            void openEnlargedPreview(item)
+          })
+        }
 
         if (hasCustomPlayer) {
           const media = box.querySelector('video, audio')
@@ -1054,11 +1209,9 @@ export default {
                 const pinHtml = item.pinned ? '<span class="sp-stash-tile-pin">钉</span>' : ''
                 if (item.kind === 'image') {
                   const mediaUrl = sdk.vault.mediaUrl(item.fileName)
-                  const ext = extOf(item.fileName)
-                  const animatedTag =
-                    ext === 'gif' || ext === 'webp' || ext === 'apng'
-                      ? `<span class="sp-stash-tile-media-tag">${ext.toUpperCase()}</span>`
-                      : ''
+                  const typeTag = `<span class="sp-stash-tile-media-tag">${
+                    item.animated ? '动图' : '图片'
+                  }</span>`
                   return `<button type="button" class="sp-stash-tile is-image${
                     item.pinned ? ' is-pinned' : ''
                   }" data-item-id="${escapeHtml(item.id)}">
@@ -1068,7 +1221,7 @@ export default {
                         ? `<img class="sp-stash-tile-img" src="${escapeHtml(mediaUrl)}" alt="" draggable="false" />`
                         : '<div class="sp-stash-tile-img-placeholder">丢失</div>'
                     }
-                    ${animatedTag}
+                    ${typeTag}
                   </button>`
                 }
                 if (item.kind === 'video') {
@@ -1082,7 +1235,7 @@ export default {
                         ? `<video class="sp-stash-tile-video" src="${escapeHtml(mediaUrl)}" muted playsinline preload="metadata"></video>`
                         : '<div class="sp-stash-tile-img-placeholder">视频</div>'
                     }
-                    <span class="sp-stash-tile-media-tag">▶ ${escapeHtml(extBadge(item.title))}</span>
+                    <span class="sp-stash-tile-media-tag">▶ 视频</span>
                   </button>`
                 }
                 if (item.kind === 'text') {
@@ -1103,7 +1256,7 @@ export default {
                 }" data-item-id="${escapeHtml(item.id)}">
                   ${pinHtml}
                   <div class="sp-stash-file-box">
-                    <span class="sp-stash-ext">${escapeHtml(extBadge(item.title))}</span>
+                    <span class="sp-stash-ext">${item.kind === 'audio' ? '音频' : '文件'}</span>
                     <span class="sp-stash-fname">${escapeHtml(item.title)}</span>
                   </div>
                 </button>`
@@ -1112,6 +1265,11 @@ export default {
 
       const ctxMenuHtml = ctxItem
         ? `<div class="sp-stash-ctx" style="left:${contextMenu.x}px;top:${contextMenu.y}px;">
+            ${
+              ['image', 'video', 'audio', 'text'].includes(ctxItem.kind)
+                ? '<button type="button" class="sp-stash-ctx-btn" data-ctx="enlarge">放大查看（可全屏）</button>'
+                : ''
+            }
             <button type="button" class="sp-stash-ctx-btn" data-ctx="copy">${
               ctxItem.kind === 'image'
                 ? '复制图片'
@@ -1217,8 +1375,8 @@ export default {
           e.stopPropagation()
           hideHoverPreview()
           pendingDrag = null
-          const menuW = 166
-          const menuH = item.kind === 'text' ? (item.html ? 182 : 148) : 206
+          const menuW = 172
+          const menuH = item.kind === 'text' ? (item.html ? 214 : 180) : 238
           const x = Math.min(Math.max(8, e.clientX), Math.max(8, window.innerWidth - menuW - 8))
           const y = Math.min(Math.max(8, e.clientY), Math.max(8, window.innerHeight - menuH - 8))
           contextMenu = { itemId: item.id, x, y }
@@ -1233,7 +1391,10 @@ export default {
             e.stopPropagation()
             const act = btn.getAttribute('data-ctx')
             contextMenu = null
-            if (act === 'copy') {
+            if (act === 'enlarge') {
+              render()
+              await openEnlargedPreview(ctxItem)
+            } else if (act === 'copy') {
               render()
               await copyItem(ctxItem, false)
             } else if (act === 'copy-plain') {
@@ -1346,6 +1507,7 @@ export default {
     syncCardMenu()
     syncSearchIndex()
     hydrateAllPaths()
+    void hydrateAnimatedFlags()
     render()
 
     this._cleanup = () => {

@@ -23,6 +23,7 @@ import type {
   PluginImportPreview,
   PluginNotificationPayload,
   PluginNotifyActionEvent,
+  PluginPreviewPayload,
   PluginSearchExecuteEvent,
   PluginSearchItemInput,
   PluginVaultFileInfo,
@@ -411,4 +412,17 @@ export const ipc = {
     listen<DispatchedNotification>('notify:push', (event) => handler(event.payload)),
   onNotifyDismiss: (handler: (id: string) => void): Promise<UnlistenFn> =>
     listen<string>('notify:dismiss', (event) => handler(event.payload)),
+
+  openPreviewWindow: (payload: PluginPreviewPayload) =>
+    invoke<void>('open_preview_window', { payload }),
+  getPreviewPayload: () => invoke<PluginPreviewPayload | null>('get_preview_payload'),
+  closePreviewWindow: () => invoke<void>('close_preview_window'),
+  setPreviewFullscreen: (fullscreen: boolean) =>
+    invoke<boolean>('set_preview_fullscreen', { fullscreen }),
+  onPreviewUpdate: (
+    handler: (payload: PluginPreviewPayload) => void,
+  ): Promise<UnlistenFn> =>
+    listen<PluginPreviewPayload>('preview:update', (event) => handler(event.payload)),
+  onPreviewClosed: (handler: () => void): Promise<UnlistenFn> =>
+    listen<void>('preview:closed', () => handler()),
 }

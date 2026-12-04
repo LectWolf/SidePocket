@@ -7,7 +7,7 @@ use tauri::{
     AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
 
-use crate::plugins::DispatchedNotification;
+use crate::plugins::{DispatchedNotification, PluginPreviewPayload};
 use crate::state::{AppStateSnapshot, ManagedAppState};
 use crate::storage::models::{
     DockSide, EffectiveTheme, NotificationMode, NotificationPosition, ThemeMode, VisibilityPolicy,
@@ -826,6 +826,87 @@ pub fn sync_dwm_theme(app: &AppHandle, is_dark: bool) {
     if let Some(notify_win) = app.get_webview_window("notify") {
         win32::apply_dwm_appearance(&notify_win, is_dark, false, false);
     }
+    if let Some(preview_win) = app.get_webview_window("preview") {
+        let is_fs = preview_win.is_fullscreen().unwrap_or(false);
+        win32::apply_dwm_appearance(&preview_win, is_dark, !is_fs, !is_fs);
+    }
+}
+
+pub fn ensure_preview_window(app: &AppHandle) -> Option<WebviewWindow> {
+    let _build_guard = WINDOW_BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = app.get_webview_window("preview") {
+        return Some(existing);
+    }
+
+    let is_dark = current_is_dark(app);
+    let builder = WebviewWindowBuilder::new(app, "preview", WebviewUrl::App("preview.html".into()))
+        .title("SidePocket 预览")
+        .inner_size(940.0, 660.0)
+        .min_inner_size(520.0, 380.0)
+        .center()
+        .decorations(false)
+        .transparent(true)
+        .skip_taskbar(false)
+        .resizable(true)
+        .shadow(false)
+        .visible(false);
+
+    let Ok(preview_win) = builder.build() else {
+        return None;
+    };
+
+    win32::apply_dwm_appearance(&preview_win, is_dark, true, true);
+    let app_handle = app.clone();
+    preview_win.on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            close_preview_window(&app_handle);
+        }
+    });
+
+    Some(preview_win)
+}
+
+pub fn open_preview_window(app: &AppHandle, payload: PluginPreviewPayload) -> Result<(), String> {
+    {
+        let state = app.state::<ManagedAppState>();
+        let mut guard = state.0.lock().expect("app state lock poisoned");
+        guard.current_preview = Some(payload.clone());
+    }
+
+    let preview_win = ensure_preview_window(app).ok_or_else(|| "创建预览窗口失败".to_string())?;
+    let is_fs = preview_win.is_fullscreen().unwrap_or(false);
+    let is_dark = current_is_dark(app);
+    win32::apply_dwm_appearance(&preview_win, is_dark, !is_fs, !is_fs);
+    let _ = preview_win.unminimize();
+    let _ = preview_win.show();
+    let _ = preview_win.set_focus();
+    let _ = app.emit_to("preview", "preview:update", payload);
+    Ok(())
+}
+
+pub fn close_preview_window(app: &AppHandle) {
+    let _ = app.emit_to("preview", "preview:closed", ());
+    if let Some(preview_win) = app.get_webview_window("preview") {
+        if preview_win.is_fullscreen().unwrap_or(false) {
+            let _ = preview_win.set_fullscreen(false);
+        }
+        let is_dark = current_is_dark(app);
+        win32::apply_dwm_appearance(&preview_win, is_dark, true, true);
+        let _ = preview_win.hide();
+    }
+}
+
+pub fn set_preview_fullscreen(app: &AppHandle, fullscreen: bool) -> Result<bool, String> {
+    let Some(preview_win) = app.get_webview_window("preview") else {
+        return Ok(false);
+    };
+    preview_win
+        .set_fullscreen(fullscreen)
+        .map_err(|e| format!("切换全屏失败: {e}"))?;
+    let is_dark = current_is_dark(app);
+    win32::apply_dwm_appearance(&preview_win, is_dark, !fullscreen, !fullscreen);
+    Ok(preview_win.is_fullscreen().unwrap_or(fullscreen))
 }
 
 pub fn ensure_notify_window(app: &AppHandle) -> Option<WebviewWindow> {

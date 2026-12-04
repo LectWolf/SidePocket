@@ -13,6 +13,7 @@ import type {
   PluginHttpResponse,
   PluginNotificationPayload,
   PluginNotifyActionEvent,
+  PluginPreviewPayload,
   PluginSearchItemInput,
   PluginVaultFileInfo,
   RichDropPayload,
@@ -123,6 +124,7 @@ export interface CardSDK {
   }
   ui: {
     openForm: (options: PluginFormModalOptions) => Promise<Record<string, string> | null>
+    openPreview: (payload: PluginPreviewPayload) => Promise<void>
   }
   toast: {
     show: (
@@ -465,6 +467,9 @@ export function createCardSdk(opts: {
     ui: {
       openForm(options: PluginFormModalOptions) {
         return opts.openFormModal(options)
+      },
+      async openPreview(payload: PluginPreviewPayload): Promise<void> {
+        await ipc.openPreviewWindow(payload)
       },
     },
     toast: {

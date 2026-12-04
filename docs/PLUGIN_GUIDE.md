@@ -62,6 +62,7 @@ my.awesome-plugin/
 - `sdk.contextMenu.setItems(items)` — 动态声明卡片标题栏/右键菜单扩展项（支持 `icon`、`header`、`divider`、`checked`、`danger`、`confirmLabel`）
 - `sdk.contextMenu.open(x, y, items, onSelect)` — 在卡片内部任意条目上弹出宿主原生右键菜单
 - `sdk.ui.openForm({ title, description?, submitLabel?, fields })` — 调起宿主通用表单弹窗，返回 `Record<string, string> | null`
+- `await sdk.ui.openPreview({ kind, title, subtitle?, mediaUrl?, text?, html?, filePath?, mime? })` — 打开宿主独立高清全屏预览窗口查看图片、动图、视频、音频或文本/富文本（支持缩放、旋转、全屏及纯自绘媒体播放控制）
 
 ### 全局快捷搜索 (`Shift+Space`) 与系统级通知 (`notify`)
 - `sdk.search.setItems(items)` — 向 `Shift+Space` 启动器注册可搜索条目（支持 `id`、`title`、`subtitle`、`tag`、`keywords`、`icon`、`iconUrl`）
