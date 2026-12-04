@@ -1,28 +1,28 @@
 {
   "schemaVersion": 1,
   "stable": {
-    "version": "0.1.4",
-    "tag": "v0.1.4",
-    "commit": "c98d083",
-    "publishedAt": "2026-12-03T20:01:39Z",
-    "publishedTs": 1796328099,
-    "notes": "SidePocket v0.1.4 正式稳定版",
-    "releaseUrl": "https://github.com/LectWolf/SidePocket/releases/tag/v0.1.4",
+    "version": "0.1.5",
+    "tag": "v0.1.5",
+    "commit": "7491166",
+    "publishedAt": "2026-12-04T06:10:14Z",
+    "publishedTs": 1796364614,
+    "notes": "SidePocket v0.1.5 正式稳定版",
+    "releaseUrl": "https://github.com/LectWolf/SidePocket/releases/tag/v0.1.5",
     "installer": {
-      "name": "SidePocket-Setup-0.1.4-x64.exe",
-      "size": 8210432,
-      "sha256": "30201441a6c72a4e8b0d8db2dfcedb8653c9b05bc930866d7ce5c4baa5a0a6bc",
-      "url": "https://github.com/LectWolf/SidePocket/releases/download/v0.1.4/SidePocket-Setup-0.1.4-x64.exe",
+      "name": "SidePocket-Setup-0.1.5-x64.exe",
+      "size": 8386048,
+      "sha256": "a53a1b67741b07ce72ca2407e2ad8788933e14bd679a6860cc2019ceebfb98df",
+      "url": "https://github.com/LectWolf/SidePocket/releases/download/v0.1.5/SidePocket-Setup-0.1.5-x64.exe",
       "mirrors": [
-        "https://ghfast.top/https://github.com/LectWolf/SidePocket/releases/download/v0.1.4/SidePocket-Setup-0.1.4-x64.exe",
-        "https://gh-proxy.com/https://github.com/LectWolf/SidePocket/releases/download/v0.1.4/SidePocket-Setup-0.1.4-x64.exe"
+        "https://ghfast.top/https://github.com/LectWolf/SidePocket/releases/download/v0.1.5/SidePocket-Setup-0.1.5-x64.exe",
+        "https://gh-proxy.com/https://github.com/LectWolf/SidePocket/releases/download/v0.1.5/SidePocket-Setup-0.1.5-x64.exe"
       ]
     },
     "portable": {
-      "name": "SidePocket-0.1.4-win-x64-portable.zip",
-      "size": 2430346,
-      "sha256": "a65e0d4baaf8833746e1afd5e48583d0212d9cac28509fbe653c7d27d8c6129d",
-      "url": "https://github.com/LectWolf/SidePocket/releases/download/v0.1.4/SidePocket-0.1.4-win-x64-portable.zip"
+      "name": "SidePocket-0.1.5-win-x64-portable.zip",
+      "size": 2609973,
+      "sha256": "0c60d5eedeedc9d7447cd70fe23e82b5cf290916946a552c25bc0ffd1a4b0d34",
+      "url": "https://github.com/LectWolf/SidePocket/releases/download/v0.1.5/SidePocket-0.1.5-win-x64-portable.zip"
     }
   },
   "preview": {
